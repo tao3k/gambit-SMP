@@ -36,6 +36,7 @@ CBMC_WAVE13_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave13_faa_mpmc_
 CBMC_WAVE14_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave14_ttas_cas_ticketlock_remset_split_and_imm_sentinel_pso.c"
 CBMC_WAVE15_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave15_fill_rest_yield_pso.c"
 CBMC_WAVE16_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave16_futex_mutex_rest_and_concurrent_pso.c"
+CBMC_WAVE17_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave17_futex_cond_gc_barrier_cas_and_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -771,6 +772,45 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w16["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w16["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w16["unifiedMulticoreMatrixAndStress"]["passed"], 148)
+
+        # Wave 17 8-thread CBMC PSO weak-memory mutants + OS-futex sync_part condvar & decoupled
+        # sync_bar_lock, 4-barrier Minor GC fusion, zero-frame 3-arg leaf ws-deque & concurrent-table,
+        # universal Acquire-TTAS CAS, atomic ___UNCHECKEDSTRUCTUREREF, and atomic major_remote_inbox.count
+        cbmc_w17 = CBMC_WAVE17_PATH.read_text()
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w17)
+            self.assertIn(macro, blueprint)
+
+        for sym in (
+            "___gc_futex_cond_wait",
+            "___gc_futex_cond_bump_locked",
+            "___gc_futex_cond_wake_all_unlocked",
+            "sync_part_lock_u32",
+            "sync_part_cv_seq_u32",
+            "sync_bar_lock_u32",
+        ):
+            self.assertIn(sym, life_h)
+        for sym in ("SYNC_PART_LOCK", "SYNC_PART_WAIT", "SYNC_BAR_LOCK"):
+            self.assertIn(sym, setup_src)
+        self.assertIn("%ct-ref-slow", conc_src)
+        self.assertIn(
+            "#define ___UNCHECKEDSTRUCTUREREF(x,i,type,proc)___WORD_LOAD_RELAXED(___FXINDX_WORD(___BODY_AS(x,___tSTRUCTURE),i))",
+            gvm_ops,
+        )
+        self.assertIn("___WORD_STORE_RELEASE(&ib->count", cm_src)
+
+        w17 = receipt["verificationResults"]["wave17FutexCondFusedMinorBarriersLeafStealAndTtasCas"]
+        self.assertEqual(w17["cbmcWave17PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
+        self.assertEqual(w17["cbmcWave17PsoSafe"]["threads"], 8)
+        self.assertEqual(w17["cbmcWave17PsoSafe"]["totalChecks"], 64)
+        self.assertEqual(w17["cbmcWave17PsoSafe"]["failedChecks"], 0)
+        self.assertEqual(w17["cbmcWave17PsoMutants"]["killed"], 5)
+        self.assertEqual(w17["runtimeTsanQualification"]["passed"], 24)
+        self.assertEqual(w17["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w17["runtimeAsanUbsanQualification"]["passed"], 24)
+        self.assertEqual(w17["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w17["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w17["unifiedMulticoreMatrixAndStress"]["passed"], 152)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
