@@ -1286,3 +1286,42 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Waiter-bit =fiber-rwlock= uncontended write lock+unlock*: *36.53 Mops/s* (*27.4 ns/op*) single-core; *257.98 Mops/s* (*3.9 ns/op* aggregate) across 12 cores.
   - *Lazy =fiber-promise= alloc+deliver+await*: *14.11 Mops/s* (*70.9 ns/op*) single-core vs eager =make-fiber-channel 0= + close alone *7.91 Mops/s* (*126.4 ns/op*) — *1.78x faster (-44% latency)* at ~8x smaller footprint; *71.94 Mops/s* (*13.9 ns/op* aggregate) across 12 cores.
   - *Lazy =fiber-async= + =fiber-await= end-to-end*: *1.73 Mops/s* (*577.6 ns/op*) single-core; *7.59 Mops/s* (*131.8 ns/op* aggregate) across 12 cores.
+
+* Section 91: Stage M30 (Phase C83) — Lock-Free Single-Word 3-State =fiber-notify=, Lazy =done-ch= + Single-Waiter =fiber-latch=, & Structured Dynamic =fiber-join-set=
+:PROPERTIES:
+:CUSTOM_ID: sec-91-stage-m30-notify-latch-joinset
+:END:
+
+** 91.1 Lock-Free Single-Word 3-State =fiber-notify= & Lazy =done-ch= =fiber-latch=
+
+1. *Lock-Free Single-Word 3-State =fiber-notify=* (=barriers.scm=):
+   - Replaced the mutex + condvar + 6-field =fiber-notify= implementation with a Tokio =Notify=-style single-word 3-state machine in =n.state= (=0=EMPTY=, =1=NOTIFIED=, =2=WAITING=), removing both =fiber-mutex= and =fiber-condvar= allocations completely.
+   - Uncontended =fiber-notify-one!= (=%fnot-notify-one-fast-c!=) executes one release =CAS(0 -> 1)= (or an idempotent acquire load when already =1=); uncontended =fiber-notify-wait!= (=%fnot-try-consume-c!=) executes one acquire =CAS(1 -> 0)= with zero spinlocks, zero =seq_cst= fences, and zero heap allocations.
+   - =fiber-notify-waiters!= returns in a single acquire load when =state != 2= (preserving any stored permit in =1= and never storing a lingering permit from =0=); contended waits reuse the 5-state timer-safe entry protocol so concurrent timeout vs =notify-one!= races never double-wake and always fall back to storing the permit (=state = 1=) if all queued waiters already timed out.
+2. *Lazy =done-ch= + Direct Single-Waiter =fiber-latch=* (=barriers.scm=):
+   - Eliminated eager =make-fiber-channel 0= allocation from =make-fiber-latch=; single-waiter =fiber-latch-wait!= parks directly in =waiter-fk= (via =%flatch-park-cont!=) while multi-waiter broadcast and =fiber-latch-channel= lazily materialize =done-ch= outside the spinlock and close it immediately if =count == 0=.
+   - Added fused C helper =%flatch-countdown-c!= using pure release CAS on intermediate decrements (=nxt > 0=) and =seq_cst= CAS only on the unique =>0 -> 0= zero crossing.
+
+** 91.2 Structured Dynamic Task Set (=fiber-join-set=)
+
+- Added =make-fiber-join-set=, =fiber-join-set?=, =fiber-join-set-cancel-token=, =fiber-join-set-len=, =fiber-join-set-empty?=, =fiber-join-set-spawn!=, =fiber-join-set-try-join-next!=, =fiber-join-set-join-next!=, =fiber-join-set-abort-all!=, and =with-fiber-join-set= in =sync.scm= (exported via =fiber.sld=, =fiber#.scm=, and =_internal#.scm=).
+- Uses an unbounded FIFO completion queue + intrusive =wait-q= (so spawning arbitrarily many tasks before calling =join-next!= never deadlocks), streams results in exact completion order (preserving =#f= payloads and isolating per-task exceptions), wakes all concurrent =join-next!= waiters cleanly when =pending= hits =0=, and guarantees zero-orphan cooperative cancellation + full drain on =fiber-join-set-abort-all!= / =with-fiber-join-set= scope exit.
+
+** 91.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_notify_latch_joinset_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =354ms=, =seed=0x12e9da367d0d3be7=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberNotifyLatchJoinSetRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (fast-path =notify-one!= soundness, contended =notify-one!= wait-bit preservation, =notify-waiters!= zero-lingering-permit safety, clamped latch countdown exactness, and =fiber-join-set= zero-orphan task conservation).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-notify-latch-joinset-smp/harness.c=): *0 of 22 failed* + *4/4 negative mutants caught* (=MUTANT_NOTIFY_FAST_OVERWRITES_WAITING=, =MUTANT_NOTIFY_TIMEOUT_DROPS_PERMIT=, =MUTANT_LATCH_LATE_CH_NOT_CLOSED=, =MUTANT_JOINSET_ABORT_SKIPS_ACTIVE=).
+
+** 91.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings* (=barriers.scm= 1,162 lines, =sync.scm= 864 lines).
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =srfi/230= (*121/121*), =gambit/effect= (*701/701*), =gambit/concurrent= (*79/79*), =gambit/fiber= (*818/818*, +44 new assertions covering lock-free 3-state =fiber-notify= timeout-vs-signal zero-loss races, lazy =fiber-latch= single/multi-waiter + late channel close, and =fiber-join-set= completion-order streaming, concurrent multi-consumer drain, and =with-fiber-join-set= zero-orphan abort), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M30 Microbenchmarks (Apple M2 Pro, captured under heavy host load average ~21.7--27.8)*:
+  - *Lock-free 3-state =fiber-notify= uncontended notify+wait*: *27.26 Mops/s* (*36.7 ns/op*) single-core; *100.03 Mops/s* (*10.0 ns/op* aggregate) across 12 cores.
+  - *Lazy =fiber-latch= fast countdown*: *20.34 Mops/s* (*49.2 ns/op*) single-core; full alloc+countdown+wait *5.16 Mops/s* single-core / *14.61 Mops/s* (*68.4 ns/op*) across 12 cores.
+  - *Structured =fiber-join-set= spawn + =join-next!=*: *0.52 Mops/s* (*1.93 us/op*) single-core; *1.68 Mops/s* (*595.6 ns/op* aggregate, *3.23x* 12-core scaling).
