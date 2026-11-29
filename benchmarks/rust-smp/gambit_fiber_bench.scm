@@ -16,6 +16,11 @@
 (import (gambit effect))
 (import (srfi 230))
 
+(declare
+  (standard-bindings)
+  (extended-bindings)
+  (block))
+
 (c-declare "#include <sys/resource.h>")
 (define get-peak-rss-mib
   (c-lambda () double

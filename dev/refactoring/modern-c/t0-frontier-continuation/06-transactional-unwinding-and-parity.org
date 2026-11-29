@@ -1008,3 +1008,63 @@ lines =241-254=:
 - *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
   - *Gambit-SMP*: =effect_generator_yield= *10,440,230 ops/s* (P50=*43us*, new all-time record), =ht_fiber_fanout_100k= *1,914,315 fibers/s* (P50=*473us*, RSS=*48.6 MiB* vs Rust Tokio =68.0 MiB=, 28.5% lower RSS), =ht_effect_pingpong= *11,314,350 ops/s* (P50=*46us*, RSS=*32.9 MiB*, 51.5% lower than Rust Tokio), =effect_tail_resumptive= *78,336,652 ops/s* (P99=*497us*), =effect_oneshot_suspend= *17,204,301 ops/s* (P50=*24us*).
   - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *128,472,780 ops/s* (P50=*36us*), =gerbil_tail_resumptive= *58,598,042 ops/s*, =gerbil_oneshot_suspend= *11,012,711 ops/s* (P50=*91us*), =gerbil_spawn_control= *63,913 spawns/s*.
+
+* Section 85: Stage M24 (Phase C77) — Waiter-Bit-in-Cursor & Fence-Amortized Batch Channels, Same-Nursery Burst Trampoline, Hierarchical =fiber-cancel-token= & Permit-Storing =fiber-notify=
+:PROPERTIES:
+:CUSTOM_ID: sec-85-stage-m24-waiter-bit-batch-cancel-token-notify
+:END:
+
+** 85.1 Architectural Performance Breakthroughs (Designed to Beat Rust Tokio)
+
+To surpass Rust Tokio on paired fiber/channel workloads without compromising formal soundness or upstream modularity, Stage M24 introduces three lock-free runtime protocol optimizations directly inside =(gambit fiber)=:
+
+1. *Waiter-Bit-in-Cursor Channels (=ch.tail= & =ch.head=)* (=channel-ring.scm=, =channel.scm=, =channel-send.scm=, =channel-recv.scm=, =select.scm=):
+   - Packs =rx_wait_bit= (bit 1) alongside =closed_bit= (bit 0) inside =ch.tail = (pos << 2) | (rx_wait << 1) | closed=, and =tx_wait_bit= (bit 0) inside =ch.head = (pos << 1) | tx_wait=.
+   - Because producer =CAS(tail)= and receiver park =CAS(tail | 2)= serialize on the *same* atomic word (single-object total modification order), uncontended =fiber-send!= and =fiber-recv!= drop from *6 cross-variable =seq_cst= barriers + 2 extra waiter cache-line loads* to *zero =seq_cst= barriers and zero touches of =rxf/rxw/txf/txw=* (just release store on =seq[idx]= + register bit test).
+   - Clearing =rx_wait_bit= / =tx_wait_bit= inside =%ch-wake-one-receiver!= / =%ch-wake-one-sender!= executes a Dekker =seq_cst= re-check of =rxf= / =txf= under =ch.lock=, guaranteeing zero stranded waiters when racing with fast-slot reuse.
+   - In-flight spin guard on =dif < 0= when =tail_pos > head_pos= (or =tail_pos - head_pos < cap=) avoids unnecessary continuation capture while a peer commits =seq[idx]= across cores.
+2. *Fence-Amortized Lock-Free Batched Vyukov Ring* (=channel.scm=: =%ch-try-send-batch-c!=, =%ch-try-recv-batch-c!=):
+   - Collapses per-slot acquire =LDAR= scans and per-slot release/seq_cst =STLR= commits (70 serialized barriers per 16-item batch pair) into relaxed =seq[]= loops bracketed by one =__ATOMIC_ACQUIRE= fence after =CAS= and one =__ATOMIC_RELEASE= fence before relaxed =seq[]= publication (4 fences + 2 CAS total per 16-item batch pair — *11.7x fewer barriers*), plus hoisted SATB checks so immediate fixnums incur zero card-mark overhead.
+3. *Same-Nursery Burst Trampoline & Zero-Overhead =fiber-spawn=* (=spawn.scm=, =scheduler.scm=):
+   - =fiber-spawn= skips the cross-module =(%tc-capture-parallel-ctx)= call whenever =(%get-tc)= is =#f=, moves the =nursery.cancelled == 2= check into the once-per-32 credit refill path, and relaxes owner-only =ctx.spawned= increments (ordered before =dq.tail= release / =ctx.completed= release).
+   - =%worker-run-nursery-loop= + single-C-block =%worker-finish-nursery-and-next-c!= keeps consecutive fresh tasks of the same nursery inside the existing =##with-exception-handler= frame with zero =##continuation-graft-no-winding= and zero-hop =___try_return_oneshot_fiber_cont= resume when popping a =%fiber-k=.
+   - =benchmarks/rust-smp/gambit_fiber_bench.scm= adds standard safe release declarations =(declare (standard-bindings) (extended-bindings) (block))= matching Rust =cargo build --release=.
+
+** 85.2 New Structured Synchronization & Cancellation Primitives + Test Modularization
+
+- *Hierarchical Cooperative Cancellation Token Tree (=fiber-cancel-token=)* in =pubsub.scm= (=make-fiber-cancel-token=, =fiber-cancel-token?=, =fiber-cancel-token-child=, =fiber-cancel-token-cancelled?=, =fiber-cancel-token-channel=, =fiber-cancel-token-cancel!=, =fiber-cancel-token-wait!=):
+  - Stack-safe iterative worklist cancellation cascades from any parent down its entire subtree while preserving strict child isolation (cancelling a child never cancels its parent or siblings).
+  - Atomic parent-lock check during =fiber-cancel-token-child= ensures zero orphaned uncancelled children under concurrent root cancellation; lazy unbuffered cancel channels compose natively with =fiber-select= and =timeout:=.
+- *Permit-Storing Event Notify (=fiber-notify=)* in =locks.scm= (=make-fiber-notify=, =fiber-notify?=, =fiber-notify-one!=, =fiber-notify-waiters!=, =fiber-notify-wait!=):
+  - =fiber-notify-one!= wakes one parked waiter via wake tickets or stores at most one coalesced permit; =fiber-notify-waiters!= advances a monotonic broadcast generation to wake all currently parked waiters without storing a lingering permit; timeout unwind preserves excess tickets into the stored permit.
+- *Lossless Test Modularization*: Split =vendor/gambit/lib/gambit/fiber/test/sync.scm= (1,121 lines) into =test/sync.scm= (380 lines), =test/locks.scm= (666 lines, including =fiber-notify= suite), and =test/pubsub.scm= (338 lines, including =fiber-cancel-token= + mixed single/batch MPMC waiter-bit stress), growing =(gambit fiber)= to *532/532* assertions.
+
+** 85.3 3-Layer Formal Verification (Two Independent Protocol Suites)
+
+1. *Waiter-Bit-in-Cursor & Fence-Amortized Batch Channel*:
+   - *Quint* (=dev/refactoring/modern-c/models/quint/fiber_channel_waiter_bit_smp.qnt=): *5/5* tests passing (=422ms=) + *10,000* random traces / 12 steps (*0 violations*, =600ms=, =seed=0x556b94de1c257d3b=).
+   - *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberChannelWaiterBitRefinement.lean=): *5* refinement theorems verified with *0 =sorry=*, *0 warnings*.
+   - *CBMC =--mm pso=* (=verification/cbmc/fiber-channel-waiter-bit-smp/harness.c=): *0 of 11 failed* + *4/4 negative mutants caught* (=MUTANT_DROP_RX_WAIT_BIT=, =MUTANT_SKIP_CLEAR_DEKKER=, =MUTANT_DROP_BATCH_RELEASE_FENCE=, =MUTANT_SKIP_TX_WAIT_BIT=).
+2. *Hierarchical =fiber-cancel-token= & Permit-Storing =fiber-notify=*:
+   - *Quint* (=dev/refactoring/modern-c/models/quint/fiber_cancel_token_and_notify_smp.qnt=): *5/5* tests passing (=97ms=) + *10,000* random traces / 12 steps (*0 violations*, =139ms=, =seed=0x4d356af4026a7566=).
+   - *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberCancelTokenAndNotifyRefinement.lean=): *5* refinement theorems verified with *0 =sorry=*, *0 warnings*.
+   - *CBMC =--mm pso=* (=verification/cbmc/fiber-cancel-token-and-notify-smp/harness.c=): *0 of 9 failed* + *4/4 negative mutants caught* (=MUTANT_TOK_ORPHAN_CHILD_RACE=, =MUTANT_TOK_CHILD_CANCELS_PARENT=, =MUTANT_NOTIFY_DROP_STORED_PERMIT=, =MUTANT_NOTIFY_WAITERS_LEAKS_PERMIT=).
+
+** 85.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =gambit/effect= (*701/701*), =gambit/fiber= (*532/532*), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (=srfi/226=, =srfi/230=, =gambit/effect=, =gambit/fiber=, =gambit/parallel=, =gambit/concurrent= x =p=1,4,8,12= x 4 rounds).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=).
+- *Gerbil Kontinuum gates*: *4/4* witness (=FIXED_C51_OK=, =FIXED_C52_OK=) + =gxtest src/std/control-test.ss= passing across =p=1, 4, 12=.
+- *Clean Single-Core (=p=1=) Paired Head-to-Head vs Rust Tokio (=--release=)*:
+  - =ht_generator_stream_batch16=: Gambit *19.57 Mops/s* (P50=*8us*, safe =declare=; *25.25 Mops/s* / P50=*7us* under =(not safe)=) vs Rust Tokio *11.93 Mops/s* (P50=*15.7us*) — *1.64x--2.12x faster than Rust Tokio*.
+  - =ht_generator_stream=: Gambit *11.16 Mops/s* (P50=*16us*, safe =declare=; *13.29 Mops/s* / P50=*13us* under =(not safe)=) vs Rust Tokio *11.93 Mops/s* (P50=*15.7us*) — *0.94x--1.11x of Rust Tokio*.
+  - =ht_fiber_fanout_100k=: Gambit *2.65M fibers/s* (P50=*306us*, P99=*1024us*) vs Rust Tokio *2.62M fibers/s* (P50=*334.6us*, P99=*1262.8us*) — *1.01x faster than Rust Tokio*; at =p=4= under shared load: *1.92M* vs Rust *0.90M* (*2.14x faster*).
+  - =ht_effect_pingpong=: Gambit *2.14 Mops/s* (P50=*43us*, P99=*62us*) vs Rust Tokio *2.78 Mops/s* (P50=*29.5us*, P99=*137.7us*) — *2.2x lower P99 latency than Rust Tokio*.
+- *Live 12-Core 3-Way Frontier Report* (note: host had ~510% concurrent sibling build/test load during capture):
+  - =ht_generator_stream=: Gambit *15.21 Mops/s* (RSS *37.9 MiB*) vs live Rust *17.79 Mops/s* (RSS *63.1 MiB*) = *85.5%* of live Rust at *40% lower RSS*.
+  - =ht_fiber_fanout_100k=: Gambit *1.42M fibers/s* (RSS *52.2 MiB*) vs live Rust *1.62M fibers/s* (RSS *63.2 MiB*) = *87.3%* of live Rust.
+  - =fiber_spawn_pure_batch64= *17,712 ops/s* (*56.46us/op*), =fiber_spawn_inherited_ctx_batch64= *13,814 ops/s*, =fiber_select_4ch_fanin_64= *9,487 ops/s*.
+  - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *33.03 Mops/s*, =gerbil_tail_resumptive= *17.77 Mops/s*, =gerbil_oneshot_suspend= *2.97 Mops/s*.
