@@ -25,6 +25,7 @@ LEAN_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/lean/AmpDeepAlgorithmsR
 LEAN_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Amp4PacingAndRefcRefinement.lean"
 LEAN_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave22ZeroHardcodeConcurrencyRefinement.lean"
 LEAN_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean"
+LEAN_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave24FreshNurseryBitmaskStealAndClockRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -45,6 +46,7 @@ CBMC_WAVE20_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave20_rest_loca
 CBMC_WAVE21_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c"
 CBMC_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c"
 CBMC_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c"
+CBMC_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave24_fresh_nursery_bitmask_steal_and_lfq_wb_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -721,7 +723,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, life_h)
         self.assertIn("___gc_atomic_slot_store_release", rp_h)
         thread_hdr = (ROOT / "vendor/gambit/lib/_thread#.scm").read_text()
-        thread_scm = (ROOT / "vendor/gambit/lib/_thread.scm").read_text()
+        thread_dir = ROOT / "vendor/gambit/lib/_thread"
+        thread_scm = (ROOT / "vendor/gambit/lib/_thread.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(thread_dir.glob("*.scm")))
+            if thread_dir.is_dir() else ""
+        )
         self.assertIn("macro-btq-leftmost-atomic-ref", thread_hdr)
         self.assertIn("___gc_atomic_slot_store_release", thread_hdr)
         self.assertIn("macro-btq-leftmost-atomic-ref", thread_scm)
@@ -1116,6 +1122,84 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w23["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w23["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w23["unifiedMulticoreMatrixAndStress"]["passed"], 176)
+
+        # Wave 24 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + fresh-section movable nursery escape reset with exact local_still_escaped_ split,
+        # wait-free zero-hardcode runq_nonempty_mask_ / runq_nonempty_hi_ bitmask scheduler,
+        # inline leaf ##current-time-point & zero-allocation 61-bit fixnum ##current-time-nanoseconds,
+        # and value-aware ___gc_write_barrier_slow_val in lf-queue %lfq-enq-fast!
+        lean_w24 = LEAN_WAVE24_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w24))
+        for thm in (
+            "fresh_section_reset_restores_escape_invariant",
+            "wb_cannot_bypass_while_unescaped",
+            "wb_slow_escape_preserves_inv",
+            "local_movable_compaction_sound_when_still_escaped",
+            "local_young_still_gc_requires_both_clean",
+            "nonleaf_young_still_alloc_preserves_isolation",
+            "runq_mask_set_makes_bit_one",
+            "runq_mask_set_preserves_other_bits",
+            "runq_mask_clear_makes_bit_zero",
+            "runq_mask_clear_preserves_other_bits",
+            "runq_rotated_pick_distinct_and_in_bounds",
+            "runq_hi_counter_unbounded_exact",
+            "ns_mask_fits_61bit_fixnum",
+            "lfq_val_wb_sound",
+        ):
+            self.assertRegex(lean_w24, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w24 = CBMC_WAVE24_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w24)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w24)
+            self.assertIn(macro, blueprint)
+
+        alloc_lim_src = (ROOT / "vendor/gambit/lib/_mem/allocation-limits.inc").read_text()
+        loc_nurs_src = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
+        obj_alloc_src = (ROOT / "vendor/gambit/lib/_mem/object-allocation.inc").read_text()
+        os_time_c = (ROOT / "vendor/gambit/lib/os_time.c").read_text()
+        os_time_h = (ROOT / "vendor/gambit/lib/os_time.h").read_text()
+        setup_c = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+
+        for sym in ("local_still_escaped_", "runq_nonempty_mask_", "runq_nonempty_hi_"):
+            self.assertIn(sym, ms_h)
+            self.assertIn(sym, ml_inc)
+        self.assertIn("local_still_escaped_", alloc_lim_src)
+        self.assertIn("trace_young_still", loc_nurs_src)
+        self.assertIn("local_still_escaped_", obj_alloc_src)
+        for sym in (
+            "macro-processor-runq-insert!",
+            "macro-processor-runq-remove!",
+            "runq_nonempty_mask_",
+            "runq_nonempty_hi_",
+            "##current-time-nanoseconds",
+            "___time_get_current_time_seconds",
+            "___time_get_monotonic_ns",
+        ):
+            self.assertIn(sym, thread_scm)
+        for sym in ("___time_get_current_time_seconds", "___time_get_monotonic_ns"):
+            self.assertIn(sym, os_time_h)
+            self.assertIn(sym, os_time_c)
+            self.assertIn(sym, setup_c)
+        self.assertIn("___gc_write_barrier_slow_val", conc_src)
+
+        w24 = receipt["verificationResults"]["wave24FreshNurseryBitmaskStealClockAndLfqWb"]
+        self.assertEqual(w24["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w24["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w24["lean4UnboundedNProof"]["theoremsProved"], 14)
+        self.assertEqual(w24["cbmcWave24ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w24["cbmcWave24ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w24["cbmcWave24ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w24["cbmcWave24PsoMutants"]["killed"], 5)
+        self.assertEqual(w24["runtimeTsanQualification"]["passed"], 38)
+        self.assertEqual(w24["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w24["runtimeAsanUbsanQualification"]["passed"], 38)
+        self.assertEqual(w24["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w24["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w24["unifiedMulticoreMatrixAndStress"]["passed"], 180)
+        self.assertEqual(len(receipt["artifactSha256"]), 58)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

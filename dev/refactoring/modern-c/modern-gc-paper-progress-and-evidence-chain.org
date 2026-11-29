@@ -145,17 +145,57 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
      Rust =3.8ms=), with all 4 native qualification tracks 100% green (Track A
      176/176 + 50/50 stress + 8/8 stdlib, ASan+UBSan 36/36 `0/0`, TSan 36/36 `0`
      warnings, Gerbil v0.19 =stage0= + =boot-gxi -:p4/p12= PASS).
-2. *Root Cause 2 (Wave 24 — Planned): All-or-Nothing Local Nursery Poisoning*
-   - Publishing a single nursery-allocated message onto a shared queue flips
-     =local_young_escaped_= for the entire processor, collapsing local minor GC into
-     global STW Minor GC (=25%–45%= of total wall time in message-passing pipelines).
-   - *Architectural fix (Marlow ISMM '11 / DLG POPL '93)*: *Escape-on-Publish Local
-     Nursery* — lazily promote/evacuate only the transitive closure of the published
-     value into a shared survivor region at the publish boundary (store-to-shared
-     write barrier / atomic CAS-publish), preserving lock-free processor-local
-     reclamation for all unescaped transient garbage.
-3. *Root Cause 3 (Wave 25 — Planned): Clock Allocation & Fair Benchmark Parity*
-   - Eliminate flonum boxing on high-frequency monotonic timestamps (unboxed fixnum
-     nanosecond clock) and maintain both apples-to-apples sharded SPSC and contended
-     global MPMC modes in =benchmarks/rust-smp= alongside full `(declare (standard-bindings)
-     (extended-bindings) (block))` compilation hygiene.
+2. *Root Cause 2 (Wave 24 — Verified & Complete): Fresh-Section Nursery Escape Reset, Wait-Free Runqueue Bitmask, Inline Leaf Clocks, & Value-Aware MPMC WB*
+   - *Architectural fix (Marlow ISMM '11 §5.3 / DLG POPL '93 §3.1 + Wait-Free Bitmask Steal)*:
+     - Split processor-local escape tracking into =local_young_escaped_= (current movable
+       =heap_msection=) vs =local_still_escaped_= (accumulated =young_still_objs_= + prior
+       escaped msections), resetting =local_young_escaped_ = 0= and invalidating all three
+       write-barrier bypass caches (=wb_last_card_lo_=, =wb_young_lo_=, =wb_young_span_=)
+       on every fresh empty msection switch (=allocation-limits.inc=) with bounded
+       escaped-tail compaction (=local_still_escaped_ >= 9= or card overflow yields to
+       global Minor GC so dead escaped tails and Immix holes are reclaimed promptly).
+     - Added cache-line-padded wait-free zero-hardcode =runq_nonempty_mask_= (bits
+       =0..<___WORD_WIDTH=) + unbounded =runq_nonempty_hi_= (=id >= ___WORD_WIDTH=) on
+       =___vmstate_mem= (=___WORD_FETCH_OR_RELEASE= / =___WORD_FETCH_AND_RELEASE= under
+       =lock(proc)=), eliminating empty-peer remote cache-line probes in =##thread-yield!=,
+       enabling O(1) rotated =__builtin_ctzll= victim/empty-core selection in
+       =add-balanced-p2c!= and =##thread-yield!=, and skipping empty peer scans in
+       =##thread-schedule-with-acquired-processor-retry!= while preserving Dekker wakeup.
+     - Inlined =macro-update-current-time!= / =##current-time-point= directly to
+       =___EXT(___time_get_current_time_seconds)()= (eliminating cross-module
+       =##get-current-time!= calls into =_kernel.c=), added zero-allocation unboxed
+       61-bit fixnum =##current-time-nanoseconds= (=___time_get_monotonic_ns= via
+       Darwin =clock_gettime_nsec_np(CLOCK_UPTIME_RAW)= / POSIX =CLOCK_MONOTONIC= /
+       Win32 QPC), and upgraded =%lfq-enq-fast!= to value-aware =___gc_write_barrier_slow_val=.
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-`N`
+     (=Wave24FreshNurseryBitmaskStealAndClockRefinement.lean=, 14 theorems, `0 sorry`) +
+     dynamic-thread CBMC =--mm pso= (=wave24_fresh_nursery_bitmask_steal_and_lfq_wb_pso.c=,
+     `N ∈ {4, HOST_CPUS=12, 16}`, 17/17 jobs green: 12/12 safe `0/138 failed` + 5/5 killed
+     mutants).
+   - *Measured Wave 24 impact*: 4/4 native qualification tracks 100% green (Track A
+     180/180 + 50/50 stress + 8/8 stdlib; Track B ASan+UBSan 38/38 `0/0` + 4/4 stdlib;
+     Track C TSan 38/38 `0` warnings + 4/4 stdlib + =c8[p4]=; Track D Gerbil v0.19
+     =1cfb032c= =stage0= + =boot-gxi -:p4/p12= PASS, `0 dirty`). 5-pair interleaved A/B
+     LBO: =ht_concurrent_kv_ycsb [p12]= *1.41x* (=31.58 -> 22.37ms=, GC =-41.9%=),
+     =ht_workstealing_dag [p8]= *1.36x* (=54.91 -> 40.36ms=, GC =-57.9%=),
+     =ht_graph_bfs_churn [p4]= *1.26x* (=p999 -61.7%=), =ht_mpmc_pipeline [p1/p4]=
+     *1.12x / 1.04x* (=p50 -39.5%=, GC =-25.1%=), =par_oldgen_churn_live [p8]= *1.12x*,
+     =par_alloc_gc_m65536 [p1/p8]= *1.13x / 1.09x*. 3s =sample= flamegraphs confirmed
+     =##current-time-point= dropped out of top-10 on =ht_mpmc_pipeline [p12]=
+     (=543 -> <303=), =##thread-yield-steal!= dropped out of top-10 on
+     =par_oldgen_churn_live [p12]= (=582 -> <141=, =##thread-yield!= =2070 -> 1421=
+     [-31.4%], =__ulock_wait2= =13085 -> 9494= [-27.4%]), and =swtch_pri= fell *-46.7%*
+     on =ht_workstealing_dag [p12]=. In 10-workload Rust vs Wave 24 Gambit (=w12=, =p12=),
+     Gambit beats quiet-host Rust on 4/10 workloads (=par_alloc_gc_m65536= *0.68x*
+     [1.47x faster], =par_sync_mailbox_cas= *0.72x* [1.39x faster], =ht_graph_bfs_churn=
+     *0.90x* [0.61x at p8], =par_gc_pause_live_heap= *0.94x*) and beats Rust at =p4/p8=
+     on =par_compute_fib= (*0.91x* at p4) and =par_rest_alloc_m65536= (*0.95x* at p8).
+3. *Root Cause 3 (Wave 25 — Planned): Zero-Allocation Recycled MPMC Segments, Inline Work-Stealing Deque, & Bounded Pure-Yield Stack Section Recycling*
+   - Post-Wave-24 flamegraphs isolate the two remaining >2x gaps against quiet-host Rust:
+     (a) =ht_mpmc_pipeline [p12]= (=21.9ms vs 3.9ms=, GC =30.1%=) due to heap-allocated
+     304-word =lf-queue= segments and per-message flonum timestamp boxing (switch to
+     zero-allocation recycled segment free-list + unboxed =##current-time-nanoseconds=
+     + batch pipeline APIs); (b) =ht_workstealing_dag [p12]= (=28.8ms vs 7.2ms=) due to
+     out-of-line =ws-deque-try-steal!= Scheme-to-C call overhead and aggressive spin
+     (=swtch_pri=); plus (c) pre-existing unbounded stack msection growth under pure-yield
+     =primlock_depth > 0= spinning (=wave15[p12]=).

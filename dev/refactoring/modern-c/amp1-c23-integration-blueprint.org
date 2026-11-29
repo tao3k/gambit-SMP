@@ -3267,3 +3267,149 @@ fixes across 13 =vendor/gambit= files (zero internal plan labels):
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 28. Wave 24 — Fresh-Section Nursery Escape Reset, Wait-Free Runqueue Bitmask, Inline Leaf Clocks, & Value-Aware MPMC WB
+
+** 28.1 Motivation & Pre-Wave-24 Bottlenecks
+Post-Wave-23 3-second macOS =sample= flamegraphs identified four structural bottlenecks
+limiting multicore throughput and tail latency:
+1. *Permanent Local Nursery Poisoning*: Once any single young object escaped
+   (=local_young_escaped_ = 1=), every subsequent fresh movable =heap_msection=
+   remained barred from processor-local compaction until the next global STW Minor GC.
+2. *Empty-Peer Remote Probe Traffic in =##thread-yield!=*: Wave 23's periodic 4-peer
+   steal scan probed remote processor runqueues even when all peers were empty, pushing
+   =##thread-yield!= + =##thread-yield-steal!= to =2070 + 582 = 2652= samples on
+   =par_oldgen_churn_live [p12]=.
+3. *Cross-Module Clock Trampoline & Flonum Boxing*: =macro-update-current-time!= called
+   across modules into =_kernel.c= (=##get-current-time!=), keeping =##current-time-point=
+   at =543= samples in =ht_mpmc_pipeline [p12]=, with no zero-allocation monotonic
+   nanosecond fixnum clock.
+4. *Value-Oblivious =lf-queue= Enqueue Slow WB*: =%lfq-enq-fast!= invoked
+   =___gc_write_barrier_slow= instead of value-aware =___gc_write_barrier_slow_val=,
+   unnecessarily dirtying mature cards when mature or permanent values were enqueued.
+
+** 28.2 Implemented Changes (Zero Plan Labels in =vendor/gambit=, Zero Hardcoding)
+- *Protocol A — Fresh-Section Local Nursery Escape Reset + Exact =local_still_escaped_= Split*
+  (=include/_gambit/{memory_state.h.in,gvm_operations.h.in}=,
+  =lib/_mem/{memory-lifecycle,still-sweep,heap-sections,allocation-limits,object-allocation,generational,local-nursery,collection-round}.inc=):
+  - Split escape latches on =___pstate_mem= into =local_young_escaped_= (current
+    movable =heap_msection=) and =local_still_escaped_= (accumulated =young_still_objs_=
+    and prior escaped msections, also encoding bounded escaped-tail compaction count).
+  - On every fresh empty =heap_msection= transition (=allocation-limits.inc=), preserve
+    =local_still_escaped_ >= 1=, reset =local_young_escaped_ = 0=, and clear all three
+    write-barrier bypass caches (=wb_last_card_lo_=, =wb_young_lo_=, =wb_young_span_=).
+  - In =try_local_movable_nursery_gc_ext= (=local-nursery.inc=), set
+    =mc.trace_young_still = (local_still_escaped_ == 0 && young_still_objs_ != 0)= so
+    escaped =young_still_objs_= are never traced or swept locally, and yield to global
+    Minor GC on card-hint overflow or after 8 movable-only compactions
+    (=local_still_escaped_ >= 9=) so dead escaped tails and Immix holes are reclaimed
+    promptly. Conservatively set =local_young_escaped_ = 1= in =init_still_obj_now=
+    (=object-allocation.inc=) when allocating a non-leaf young still object while
+    =local_still_escaped_ != 0=, and mark =local_still_escaped_= in
+    =___gc_write_barrier_slow_val= when storing young still values into cross-core young
+    containers.
+- *Protocol B — Wait-Free Zero-Hardcode Runqueue Non-Empty Bitmask*
+  (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_thread.scm=):
+  - Added 64-byte-padded =runq_nonempty_mask_= (bits =0..<___WORD_WIDTH=) and unbounded
+    =runq_nonempty_hi_= (=id >= ___WORD_WIDTH=) on =___vmstate_mem=, maintained under
+    =lock(proc)= at every SMP processor =macro-processor-runq-insert!= /
+    =macro-processor-runq-remove!= via =___WORD_FETCH_OR_RELEASE=,
+    =___WORD_FETCH_AND_RELEASE=, and =___WORD_FETCH_ADD_RELEASE=.
+  - Upgraded =##thread-yield!= to skip all remote cache-line reads when no peer bit is
+    set and jump directly in O(1) via rotated =__builtin_ctzll= to a non-empty victim
+    (resetting =empty_yield_streak_= only on actual steal in =##thread-yield-steal!=);
+    upgraded =add-balanced-p2c!= to pick rotated empty peers in O(1) without touching
+    remote processor lines; upgraded =##thread-schedule-with-acquired-processor-retry!=
+    to skip empty peers while preserving the =##vm-enqueue-epoch-sum= Dekker fence.
+- *Protocol C — Inline Leaf =##current-time-point= & Zero-Allocation =##current-time-nanoseconds=*
+  (=include/_gambit/{global_state.h.in,runtime_protocols.h.in}=, =lib/os_time.{h,c}=,
+  =lib/setup.c=, =lib/_thread.scm=):
+  - Exported =___time_get_current_time_seconds= and =___time_get_monotonic_ns= (Darwin
+    =clock_gettime_nsec_np(CLOCK_UPTIME_RAW)= / POSIX =CLOCK_MONOTONIC= / Win32 QPC).
+  - Routed SMP =macro-update-current-time!= inline to
+    =___EXT(___time_get_current_time_seconds)()=, eliminated duplicate clock update in
+    =current-jiffy=, and exposed zero-allocation 61-bit unboxed fixnum
+    =##current-time-nanoseconds= (=___EXT(___time_get_monotonic_ns)() & ___MAX_FIX=).
+- *Protocol D — Value-Aware =lf-queue= Enqueue Write Barrier*
+  (=lib/gambit/concurrent/concurrent.scm=):
+  - Replaced =___gc_write_barrier_slow= with =___gc_write_barrier_slow_val(___ps, seg, slot_ptr, val)=
+    in =%lfq-enq-fast!= to elide card marks on mature/permanent payloads.
+
+** 28.3 Formal Proofs & Zero-Hardcode Model Checking
+- *Lean 4 Unbounded-`N` Proof* (=dev/refactoring/modern-c/models/lean/Wave24FreshNurseryBitmaskStealAndClockRefinement.lean=):
+  =lean= exited 0 with *14/14 theorems proved, 0 errors, 0 warnings, 0 =sorry=*:
+  - =fresh_section_reset_restores_escape_invariant=
+  - =wb_cannot_bypass_while_unescaped=
+  - =wb_slow_escape_preserves_inv=
+  - =local_movable_compaction_sound_when_still_escaped=
+  - =local_young_still_gc_requires_both_clean=
+  - =nonleaf_young_still_alloc_preserves_isolation=
+  - =runq_mask_set_makes_bit_one=
+  - =runq_mask_set_preserves_other_bits=
+  - =runq_mask_clear_makes_bit_zero=
+  - =runq_mask_clear_preserves_other_bits=
+  - =runq_rotated_pick_distinct_and_in_bounds=
+  - =runq_hi_counter_unbounded_exact=
+  - =ns_mask_fits_61bit_fixnum=
+  - =lfq_val_wb_sound=
+- *Zero-Hardcode Dynamic-Thread CBMC =--mm pso=* (=dev/refactoring/modern-c/models/cbmc/wave24_fresh_nursery_bitmask_steal_and_lfq_wb_pso.c=):
+  - Parameterized by =-DMODEL_MAX_WORKERS=N= and =-DMODEL_PROTOCOL={0,1,2,3}= via
+    =__CPROVER_ASYNC_W= across =N ∈ {4, HOST_CPUS=12, 16}=: *12/12 safe sweeps PASS
+    (0/138 failed assertions)* across all 4 protocols.
+  - *5/5 Mutants Killed (=rc=10=) at live =HOST_CPUS=12=*:
+    - =MUTANT_1= (=p0=, 3/6 failed): omit clearing =wb_young_span_= on fresh-section
+      reset -> silent movable escape bypasses WB slow path.
+    - =MUTANT_2= (=p0=, 2/6 failed): sweep =young_still_objs_= locally despite
+      =local_still_escaped_ == 1= -> use-after-free of escaped still object.
+    - =MUTANT_3= (=p1=, 3/18 failed): drop RELEASE fence before =btq= publish and
+      =runq_nonempty_mask_= update -> thief reads uninitialized payload under PSO.
+    - =MUTANT_4= (=p1=, 2/12 failed): non-atomic load-modify-store on
+      =runq_nonempty_mask_= -> lost peer bit under concurrent sibling updates.
+    - =MUTANT_5= (=p2=, 2/10 failed): drop =SEQ_CST= Dekker fence -> lost idle wakeup.
+
+** 28.4 Four-Track Native Qualification, Benchmarks, & Flamegraphs
+- *Symbol Hygiene*: =emutls= = 0 in =concurrent.o1= & =_thread.o=; outlined
+  =___gc_atomic_slot_*= = 0 in =230.o1= & =concurrent.o1=.
+- *Track A — Unified Release Runtime (=.cache/tasks/wave24-profile/track_a_summary.json=)*:
+  - *180/180 PASS*: 100/100 official multicore (=p1/p4/p8/p12=, including =t5= and =t6=
+    8/8 with Immix hole recycling) + 80/80 adversarial (=amp4..wave24=, 20 suites × 4
+    topologies, including =wave24_fresh_nursery_bitmask_steal_clock_adversarial.scm=).
+  - *50/50 Stress Repeats PASS*: =amp4[p8]= 10/10, =wave24[p8]= 5/5, =wave24[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5.
+  - *8/8 Official Stdlib PASS*: =(srfi 230)= 121/121 & =(gambit concurrent)= 79/79 × 4.
+- *Track B — Native ASan+UBSan (=.cache/tasks/wave24-profile/runtime_asan_ubsan_w24_results.json=)*:
+  *38/38 PASS (0 ASan, 0 UBSan)* + *4/4 official stdlib PASS (0/0)*.
+- *Track C — Native TSan (=.cache/tasks/wave24-profile/runtime_tsan_w24_results.json=)*:
+  *38/38 PASS (0 TSan warnings)* + *4/4 official stdlib PASS (0 warnings)* + =c8[p4]= PASS
+  (0 warnings).
+- *Track D — Non-Destructive Gerbil v0.19 (=1cfb032c=) Bootstrap (=.cache/tasks/wave24-gerbil-spot/=)*:
+  Clean from-scratch =stage0= (=[*] Done=) + =boot-gxi -:p4= & =-:p12= SMP =spawn=
+  (=(GERBIL_W24_SMOKE_PASS sum 1240)=) with =GERBIL_AUDIT_DIRTY=0=.
+- *5-Pair Interleaved A/B LBO (=wave23-pre24-build= vs Wave 24 =unified-1d72c8cb-build=, =.cache/tasks/wave24-profile/lbo_wave24_results.json=)*:
+  - =ht_concurrent_kv_ycsb [p12]=: *1.41x* (=31.58 -> 22.37ms=, GC =9.73 -> 5.65ms= [-41.9%], =p999 8868 -> 7268us=).
+  - =ht_workstealing_dag [p8]=: *1.36x* (=54.91 -> 40.36ms=, GC =8.38 -> 3.53ms= [-57.9%], =cpuRatio=0.792=).
+  - =ht_graph_bfs_churn=: *1.26x* at =p4= (=35.38 -> 27.98ms=, =p999 3889 -> 1488us= [-61.7%]), *1.12x* at =p1= (=88.55 -> 78.76ms=, =p999 2821 -> 371us= [-86.8%]).
+  - =ht_mpmc_pipeline=: *1.12x* at =p1= (=39.67 -> 35.43ms=, =cpuRatio=0.750=), *1.04x* at =p4= (=p50 11763 -> 7117us= [-39.5%], GC =10.00 -> 7.49ms= [-25.1%]).
+  - =par_alloc_gc_m65536=: *1.13x* at =p1= (=60.93 -> 54.04ms=), *1.09x* at =p8= (=21.14 -> 19.44ms=); =par_oldgen_churn_live=: *1.12x* at =p8= (=9.77 -> 8.70ms=), *1.02x* at =p12= (=9.60 -> 9.45ms=).
+- *Post-Wave-24 3s =sample= Flamegraphs (=.cache/tasks/wave24-profile/sample_w24_summary.json=)*:
+  - =ht_mpmc_pipeline [p12]=: =##current-time-point= dropped out of top-10 (=543 -> <303=); =__ulock_wait2= fell =6300 -> 3328 (-47.2%)=.
+  - =par_oldgen_churn_live [p12]=: =##thread-yield!= fell =2070 -> 1421 (-31.4%)=, =##thread-yield-steal!= dropped out of top-10 (=582 -> <141=), and =__ulock_wait2= fell =13085 -> 9494 (-27.4%)=.
+  - =ht_workstealing_dag [p12]=: =swtch_pri= fell =4305 -> 2293 (-46.7%)=; =par_sync_mailbox_cas [p12]=: =kevent= fell =16855 -> 8533 (-49.4%)=.
+- *Paired 10-Workload Rust vs Wave 24 Gambit (=.cache/tasks/wave24-profile/rust-vs-gambit-wave24/comparison_w12.json=, =w12=, =r5=)*:
+  - Against quiet-host Rust (=R24=), Wave 24 Gambit =p12= beats Rust on *4/10* workloads
+    (=par_alloc_gc_m65536= *0.68x* [=8.50 vs 12.50ms=, 1.47x faster],
+    =par_sync_mailbox_cas= *0.72x* [=14.00 vs 19.50ms=, 1.39x faster],
+    =ht_graph_bfs_churn= *0.90x* [=24.80 vs 27.60ms=, *0.61x* at =p8=],
+    =par_gc_pause_live_heap= *0.94x* [=18.90 vs 20.10ms=]), plus =par_compute_fib [p4]=
+    *0.91x* and =par_rest_alloc_m65536 [p8]= *0.95x* (and LBO quiet =par_oldgen_churn_live [p8/p12]=
+    =8.70/9.45ms= vs Rust =12.50/10.40ms=).
+  - Concurrent sibling =gxtest= activity overlapped the Gambit phase of Stage 2 (seen in
+    =par_oldgen_churn_live [p12]= =20.8ms= vs =9.45ms= in Stage 1 LBO), while cleanly
+    exposing the two true remaining >2x Wave 25 architectural targets:
+    =ht_mpmc_pipeline= (=21.9 vs 3.9ms=, GC =30.1%= -> recycled segment pool + unboxed
+    =##current-time-nanoseconds=) and =ht_workstealing_dag= (=28.8 vs 7.2ms= -> inline
+    =ws-deque= fast path + adaptive park).
+- *Cleanliness & Honest Admission Boundary*: =WAVE24_PLAN_LABEL_HITS=0= across all 17
+  modified =vendor/gambit= files; both =nativeRuntimeAdmitted= and =releaseAdmitted=
+  remain strictly =false= pending an upstream macOS-clean Gerbil tree completing full
+  recursive =gxtest ./...= with =OK=.
