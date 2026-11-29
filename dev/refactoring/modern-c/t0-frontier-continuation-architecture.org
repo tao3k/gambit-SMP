@@ -3492,3 +3492,36 @@ A combined isolation audit of =(gambit parallel)= futures/work-stealing pools an
     =with_finally_bare= *1.060 Mops/s*,
     =tail_cap_install_perform= *1.449 Mops/s*,
     =tail_handler_install_perform= *0.539 Mops/s*.
+
+
+* 65. Phase C59: Transactional Bare Mark Unwinding & Empty-Prompt-Stack Guard Coverage
+
+** 65.1 Live Semantic Bugs Closed
+1. *Bare =with-continuation-mark= premature mark pop & broken escaping exception-handler chain (=srfi/226/marks.scm=)*:
+   - Previously, bare =with-continuation-mark= (outside any SRFI-226 prompt trampoline) installed a raw =macro-dynamic-bind exception-handler= lambda that popped the mark frame *before* delegating to =cur-eh=. Consequently:
+     - Inner =dynamic-wind= =after=-thunks observed =#f= instead of the enclosing mark (including when the =after=-thunk itself re-raised).
+     - Wrapping a SRFI-226 prompt inside a bare =with-continuation-mark= broke the =%mc-escaping-eh?= predicate chain, causing the inner prompt's =%mc-unwind-and-raise!= to fall back to eager scope destruction and erase *both* the outer mark and the inner prompt before inner =dynamic-wind= =after=-thunks ran.
+   - *Fix*: Upgraded =%mark-dispatch='s bare path in =srfi/226/marks.scm= to use =%mc-make-cleanup-eh cur-eh entry-dw cleanup! restore!=, preserving the O(1) =%mc-escaping-eh?= chain and unwinding inner =dynamic-wind= =after=-thunks before popping the mark.
+2. *Unprompted =call/1cc= escape bypassing cleanup guards on empty =st.mc= (=effect/capability.scm=, =fiber/spawn.scm=, =fiber/nursery.scm=, =parallel/combinators.scm=)*:
+   - Previously, =call-with-tail-capability=, =with-finally=, =with-nursery=, and =%with-fork-join-guard= gated =unwind-guard= frame installation on =(and tc (pair? (%tc-mc tc)))=. When an unprompted =call/1cc= captured a continuation at the top level, it initialized =tc= with an empty prompt stack (=st.mc == '()=); subsequent bare guards skipped installing their =unwind-guard= frame, so invoking the captured =call/1cc= (=%invoke-raw-parts=) escaped completely past:
+     - =with-finally= (cleanup thunk never ran),
+     - =call-with-tail-capability= (capability remained permanently active after scope exit),
+     - =with-nursery= (nursery stayed uncancelled and child fibers were orphaned), and
+     - =parallel-vector-map= / =%with-fork-join-guard= (spawned right-half futures were not joined before escape returned).
+   - *Fix*: Changed the guard-installation gate at all 4 sites from =(and tc (pair? (%tc-mc tc)))= to =tc=. Pure fibers and parallel workers that have never initialized SRFI-226 thread control state (=tc == #f=) still retain zero guard allocation and zero overhead, while any thread with an active =tc= (including an empty prompt stack after top-level =call/1cc=) installs and cleanly unwinds its guard frame with zero leaked =st.mc= frames.
+
+** 65.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=mark_transactional_and_empty_mc_guard_smp.qnt=): 5/5 unit tests passed (=115 ms=) + *=10,000= traces / 12 steps, 0 violations* (=237 ms=, =seed=0x533aebe9ed0ffcd=).
+  - *Lean 4* (=MarkTransactionalAndEmptyMcGuardRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=bare_mark_cleanup_keeps_mark_live_during_inner_dw_after=, =bare_mark_wrapper_preserves_escaping_chain_for_inner_prompt=, =unprompted_call1cc_with_tc_installs_and_runs_guard_cleanup=, =unprompted_call1cc_leaves_zero_leaked_mc_frames=, =pure_worker_without_tc_allocates_zero_guard_frames=).
+  - *CBMC =--mm pso=* (=mark-transactional-empty-mc-guard-smp/harness.c=): =0 of 14 failed= + *4/4 negative mutants caught* (=MUTANT_MARK_POP_BEFORE_DW_AFTER=, =MUTANT_MARK_BREAKS_ESCAPING_CHAIN=, =MUTANT_GUARD_REQUIRES_NONEMPTY_MC=, =MUTANT_RAW_ESCAPE_SKIPS_DROPPED_HOOKS=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"=, =##build-module "effect"=, =##build-module "fiber"= & =##build-module "parallel"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *309 / 309* (+9), =effect= *673 / 673* (+3), =fiber= *168 / 168* (+4), =parallel= *229 / 229* (+4).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, =248.6s=, 0 failures) + *80 / 80* =p=12= stress runs (=20x srfi/226= + =20x effect= + =20x fiber= + =20x parallel=, =273.2s=, 0 failures).
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =bare_mark_push_pop= *0.903 Mops/s*,
+    =with_finally_bare_pure_fiber= *1.300 Mops/s* (=tc == #f= zero-guard path),
+    =with_finally_bare_tc_init= *1.098 Mops/s*,
+    =tail_cap_bare_install_perform= *1.019 Mops/s*,
+    =parallel_vector_map_1M= *105.9 ms*.
