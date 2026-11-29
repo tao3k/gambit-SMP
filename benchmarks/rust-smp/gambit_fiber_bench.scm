@@ -177,6 +177,78 @@
       (report-result "ht_generator_stream" w (* lanes total-items) elapsed samples s0 s1))))
 
 ;;;----------------------------------------------------------------------------
+;;; 2b. ht_generator_stream_batch16 (Stage M14 batched Vyukov ring channel, chunk=16)
+
+(define (bench-ht-generator-stream-batch16 w)
+  (let* ((lanes (max 1 w))
+         (batches 150)
+         (items 200)
+         (total-items (fx* batches items))
+         (samples (make-vector (fx* lanes batches) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (let ((ch (make-fiber-channel 32))
+                           (base (fx* lane batches)))
+                       (with-nursery
+                        (lambda (ln)
+                          (fiber-spawn
+                           (lambda ()
+                             (let ((sbuf (make-vector 16 0)))
+                               (let ploop ((i 0))
+                                 (if (fx< i total-items)
+                                     (let ((chunk (min 16 (fx- total-items i))))
+                                       (let fill ((j 0))
+                                         (if (fx< j chunk)
+                                             (begin
+                                               (vector-set! sbuf j (fx+ lane (fx+ i j)))
+                                               (fill (fx+ j 1)))))
+                                       (let push ((off 0))
+                                         (if (fx< off chunk)
+                                             (let ((k (fiber-try-send-batch! ch sbuf off (fx- chunk off))))
+                                               (if (fx> k 0)
+                                                   (push (fx+ off k))
+                                                   (begin
+                                                     (fiber-send! ch (vector-ref sbuf off))
+                                                     (push (fx+ off 1)))))))
+                                       (ploop (fx+ i chunk)))))))
+                           ln)
+                          (fiber-spawn
+                           (lambda ()
+                             (let ((rbuf (make-vector 16 #f)))
+                               (let bloop ((b 0) (acc 0))
+                                 (if (fx< b batches)
+                                     (let ((bt0 (now-us)))
+                                       (let iloop ((i 0) (a acc))
+                                         (if (fx< i items)
+                                             (let* ((want (min 16 (fx- items i)))
+                                                    (k (fiber-try-recv-batch! ch rbuf 0 want)))
+                                               (if (and (fixnum? k) (fx> k 0))
+                                                   (let sum ((j 0) (s a))
+                                                     (if (fx< j k)
+                                                         (sum (fx+ j 1) (fx+ s (vector-ref rbuf j)))
+                                                         (iloop (fx+ i k) s)))
+                                                   (iloop (fx+ i 1) (fx+ a (fiber-recv! ch)))))
+                                             (begin
+                                               (vector-set! samples (fx+ base b) (fx- (now-us) bt0))
+                                               (bloop (fx+ b 1) a)))))))))
+                           ln)))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_generator_stream_batch16" w (* lanes total-items) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
 ;;; 3. ht_fiber_fanout_100k (100 nurseries x 1000 yielding fibers = 100,000)
 
 (define (bench-ht-fiber-fanout-100k w)
@@ -247,10 +319,12 @@
           (s1 (##process-statistics)))
       (report-result "lexa_cap_tail" w (* w batches batch-size) elapsed samples s0 s1))))
 
-;; Run all 4 paired benchmarks (GC between isolated workloads, matching Rust Runtime drop)
+;; Run all paired benchmarks (GC between isolated workloads, matching Rust Runtime drop)
 (bench-ht-effect-pingpong workers)
 (##gc)
 (bench-ht-generator-stream workers)
+(##gc)
+(bench-ht-generator-stream-batch16 workers)
 (##gc)
 (bench-ht-fiber-fanout-100k workers)
 (##gc)

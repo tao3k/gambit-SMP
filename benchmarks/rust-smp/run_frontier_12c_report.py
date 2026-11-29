@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""One-command 12-core Gambit-SMP vs Rust Tokio frontier benchmark report generator.
+"""One-command 12-core Gambit-SMP vs Gerbil-SMP vs Rust Tokio frontier benchmark report generator.
 
 Compiles and runs:
-  1. Gambit C-compiled `gambit_fiber_bench.scm` (12 workers)
+  1. Gambit C-compiled `gambit_fiber_bench.scm` (12 workers, including batched channels)
   2. Gambit C-compiled `gambit_continuation_bench.scm` (12 workers)
-  3. Gambit C-compiled Stage M10-M12 parallel-effect & inherited-ctx fiber benchmark (12 workers)
-  4. Rust Tokio `rust-smp-bench` (12 threads, 12 workers) when available
+  3. Gambit C-compiled Stage M10-M14 parallel-effect & inherited-ctx fiber benchmark (12 workers)
+  4. Gerbil C-compiled `gerbil_control_bench.ss` (12 threads) when available
+  5. Rust Tokio `rust-smp-bench` (12 threads, 12 workers) when available
 
 Writes JSON + Markdown reports into `.cache/benchmarks/frontier-12c-report/`.
 """
@@ -99,6 +100,10 @@ RUST_HT_RE = re.compile(
     r"p50=\s*([0-9.]+)us\s+p99=\s*([0-9.]+)us\s+p99\.9=\s*([0-9.]+)us\s+"
     r"S=\s*[0-9.]+x\s+rss=([0-9.]+)MiB"
 )
+GERBIL_CTRL_RE = re.compile(
+    r"\[GERBIL\]\s+(\S+)\s+\|\s+w=(\d+)\s+\|\s+ops/s=(\d+)\s+\|\s+P50=(\d+)us\s+\|\s+P95=(\d+)us\s+\|"
+    r"\s+P99=(\d+)us\s+\|\s+Max=(\d+)us"
+)
 
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -111,7 +116,10 @@ def main() -> int:
     ap.add_argument("--runtime", default=str(REPO_ROOT / ".cache/benchmarks/modern-c-head-build"))
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / ".cache/benchmarks/frontier-12c-report"))
+    ap.add_argument("--gerbil-home", default=str(REPO_ROOT / ".data/worktrees/gerbil-smp/build"))
+    ap.add_argument("--gerbil-overlay", default=str(REPO_ROOT / ".cache/benchmarks/gerbil-control-overlay"))
     ap.add_argument("--skip-rust", action="store_true")
+    ap.add_argument("--skip-gerbil", action="store_true")
     args = ap.parse_args()
 
     rt = Path(args.runtime).resolve()
@@ -125,7 +133,14 @@ def main() -> int:
     env["FIBER_WORKERS"] = str(args.workers)
     env["C1_WORKERS"] = str(args.workers)
 
-    report: dict = {"workers": args.workers, "gambit_fiber": {}, "gambit_cont": {}, "gambit_frontier": {}, "rust": {}}
+    report: dict = {
+        "workers": args.workers,
+        "gambit_fiber": {},
+        "gambit_cont": {},
+        "gambit_frontier": {},
+        "gerbil_control": {},
+        "rust": {},
+    }
 
     with tempfile.TemporaryDirectory(prefix="frontier-12c-") as td:
         tmp = Path(td)
@@ -178,6 +193,35 @@ def main() -> int:
                 "ops_per_sec": int(m.group(5)),
             }
 
+        gerbil_home = Path(args.gerbil_home).resolve()
+        gerbil_ov = Path(args.gerbil_overlay).resolve()
+        gxc = gerbil_home / "bin/gxc"
+        gxi = gerbil_home / "bin/gxi"
+        gerbil_bench = BENCH_DIR / "gerbil_control_bench.ss"
+        if not args.skip_gerbil and gxc.is_file() and gxi.is_file() and gerbil_bench.is_file():
+            gtd = tmp / "gerbil-bench-out"
+            gtd.mkdir(parents=True, exist_ok=True)
+            genv = env.copy()
+            lp_parts = [str(gtd)]
+            if gerbil_ov.is_dir():
+                lp_parts.insert(0, str(gerbil_ov))
+            lp_parts.append(str(gerbil_home / "lib"))
+            genv["GERBIL_LOADPATH"] = ":".join(lp_parts)
+            run_cmd([str(gxc), "-O", "-d", str(gtd), str(gerbil_bench)], env=genv)
+            out_gerbil = run_cmd(
+                [str(gxi), f"-:p{args.workers}", "-e", "(import :gerbil_control_bench) (main)"],
+                env=genv,
+            )
+            for m in GERBIL_CTRL_RE.finditer(out_gerbil):
+                report["gerbil_control"][m.group(1)] = {
+                    "workers": int(m.group(2)),
+                    "ops_per_sec": int(m.group(3)),
+                    "p50_us": int(m.group(4)),
+                    "p95_us": int(m.group(5)),
+                    "p99_us": int(m.group(6)),
+                    "max_us": int(m.group(7)),
+                }
+
     rust_bin = BENCH_DIR / "target/release/rust-smp-bench"
     if not args.skip_rust and rust_bin.is_file():
         out_rust = run_cmd(
@@ -197,14 +241,15 @@ def main() -> int:
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
     lines = [
-        f"# Frontier {args.workers}-Core Gambit-SMP vs Rust Tokio Report",
+        f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Report",
         "",
         "## 1. Paired Fiber & Channel Workloads",
         "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P99 | Rust RSS |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for k, gv in report["gambit_fiber"].items():
-        rv = report["rust"].get(k)
+        rust_key = "ht_generator_stream" if k == "ht_generator_stream_batch16" else k
+        rv = report["rust"].get(rust_key)
         r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
         r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
         r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
@@ -231,6 +276,18 @@ def main() -> int:
     ]
     for k, fv in report["gambit_frontier"].items():
         lines.append(f"| `{k}` | {fv['iters']} | {fv['us_per_op']:.2f}us | {fv['ops_per_sec']:,} |")
+
+    if report["gerbil_control"]:
+        lines += [
+            "",
+            "## 4. Compiled Gerbil-SMP `:std/control` Benchmarks (`gxc -O`)",
+            "| Workload | ops/s | P50 | P95 | P99 | Max |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for k, gv in report["gerbil_control"].items():
+            lines.append(
+                f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p95_us']}us | {gv['p99_us']}us | {gv['max_us']}us |"
+            )
 
     md = "\n".join(lines) + "\n"
     (out_dir / "report.md").write_text(md)
