@@ -3400,3 +3400,34 @@ A combined isolation audit of =(gambit parallel)= futures/work-stealing pools an
 
 
 
+
+
+
+
+* 62. Phase C56: Non-Composable Winding Guard Routing, Zero-Leak Gating & Level-Bounded Rewind Escape
+
+** 62.1 Live Edge-Case Bugs Closed
+1. *Non-composable & =call/1cc= winding =before=-thunk exception time-travel (=srfi/226/cont.scm=)*:
+   - In =%commit-noncomp-and-return!=, when the target continuation carried pending =dynamic-wind= =before=-thunks (=cur-dw != sub-dw=) and a target =before=-thunk raised an exception during =##continuation-graft=, no winding ='unwind-guard= frame was installed on =st.mc= prior to grafting. As a result, =sub-k='s trampoline delivered the exception to the original capture site's exception catcher (even causing infinite re-entry loops when the capture site re-invoked the continuation) instead of routing it to the caller's active exception handler.
+   - *Fix* (=srfi/226/cont.scm=): On the cold winding path of =%commit-noncomp-and-return!= (gated by =%mc-dw-has-before?= so the fast path pays zero overhead), push a temporary winding ='unwind-guard= frame carrying =(or eh-scope 'replay)= onto =st.mc= before =##continuation-graft= and pop it immediately on entry to the post-unwind landing thunk.
+2. *Zero-leak winding guard gating on caller =after=-thunk exceptions (=srfi/226/unwind.scm=, =srfi/226/226#.scm=, =srfi/226/cont.scm=, =effect/resume.scm=)*:
+   - Previously, installing the temporary winding ='unwind-guard= frame unconditionally on any =cur-dw != sub-dw= replay caused a leaked guard frame on =st.mc= (=mc-len = 1=) whenever a caller =dynamic-wind= =after=-thunk raised to a bare exception catcher outside the prompt while the target continuation had zero =before=-thunks to enter.
+   - *Fix*: Added =%mc-dw-has-before?= in =srfi/226/unwind.scm= (exported via =srfi/226/226#.scm=), which walks target =sub-dw= against =cur-dw= in O(depth) with zero allocation and returns =#t= iff =sub-dw= has at least one =before=-thunk not already entered by =cur-dw=. Gated winding ='unwind-guard= installation with =%mc-dw-has-before?= across all 5 winding replay sites in =srfi/226/cont.scm= and all 3 in =effect/resume.scm=.
+3. *Fault-safe level-bounded =%tc-rewind-escape= suspension tracking (=srfi/226/unwind.scm=, =srfi/226/prompt.scm=, =effect/handler.scm=, =effect/generator.scm=, =fiber/spawn.scm=, =fiber/nursery.scm=, =parallel/future.scm=, =parallel/combinators.scm=)*:
+   - Storing a flat ='suspending= symbol in =%tc-rewind-escape= allowed an inner =dynamic-wind= =after=-thunk exception during =perform= winding to bypass the landing thunk that normally cleared =%tc-rewind-escape=, leaving ='suspending= stale on the thread control state. Any subsequent outer =with-finally=, =with-nursery=, or =future-run-once!= escape then misclassified a fatal non-local escape as a benign suspension (e.g., leaving an outer =future= permanently wedged instead of publishing =%future-aborted-error=).
+   - *Fix*: Store the zero-allocation fixnum target dynwind level =(macro-dynwind-level (macro-denv-dynwind (##continuation-denv escape-k)))= directly in =%tc-rewind-escape= at all 4 winding sites in =effect/handler.scm= and in =effect/generator.scm=. Added =%tc-rewind-suspending?= in =srfi/226/unwind.scm= (checking =cur-after-lvl >= esc-lvl=), adopted it across =fiber/spawn.scm=, =fiber/nursery.scm=, =parallel/future.scm=, and =parallel/combinators.scm=, and cleared stale =%tc-rewind-escape= to =#f= on every prompt exit/unwind boundary (=%mc-return1=, =%mc-return-vals=, =%abort-to-pframe!=, =%mc-unwind-and-raise!= with save/restore across continuable =target-eh=, =%mc-return1-with-fn=, =%gen-finish!=, and =future-run-once!= =before=-thunk).
+
+** 62.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=winding_guard_routing_and_rewind_level_smp.qnt=): 5/5 unit tests passed (=128 ms=) + *=10,000= traces / 12 steps, 0 violations* (=314 ms=, =seed=0xf03ce1d3157d2ad9=).
+  - *Lean 4* (=WindingGuardRoutingAndRewindLevelRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=dw_has_before_false_when_sub_zero=, =dw_has_before_true_when_target_deeper=, =noncomp_winding_guard_routes_to_resumer=, =rewind_level_inner_after_sees_suspending=, =rewind_level_outer_guard_immune_to_stale_after_raise=).
+  - *CBMC =--mm pso=* (=winding-guard-rewind-level-smp/harness.c=): =0 of 8 failed= + *4/4 negative mutants caught* (=MUTANT_NONCOMP_NO_WINDING_GUARD=, =MUTANT_GFRAME_WITHOUT_BEFORE_CHECK=, =MUTANT_REWIND_BOOL_NO_LEVEL_NO_RESET=, =MUTANT_REWIND_STRICT_GT_LEVEL=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"=, =##build-module "effect"=, =##build-module "fiber"= & =##build-module "parallel"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *287 / 287* (+6), =effect= *639 / 639*, =fiber= *156 / 156*, =parallel= *225 / 225* (+4).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *80 / 80* =p=12= stress runs (=20x srfi/226= + =20x effect= + =20x fiber= + =20x parallel=) + *130 / 130* additional =fiber p=12= soak runs (0 hangs).
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =noncomp_same_scope_invoke= *0.891 Mops/s*,
+    =tail_perform_in_prompt= *1.093 Mops/s*,
+    =with_finally_normal_bare= *1.510 Mops/s*,
+    =parallel_vector_map_1M= *64.952 Mops/s*.
