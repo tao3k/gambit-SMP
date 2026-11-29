@@ -952,3 +952,32 @@ lines =241-254=:
 - *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
   - *New all-time 12-core records*: =fiber_spawn_pure_batch64= *33.78 us / 64 fibers* (*1.89 M fibers/s*), =fiber_spawn_inherited_ctx_batch64= *39.22 us / 64 fibers* (*1.63 M effectful fibers/s*), =ht_effect_pingpong= P99=*293us* (< Rust Tokio =300.0us= at 52.8% lower RSS =32.3 MiB= vs =68.4 MiB=), =ht_fiber_fanout_100k= *1,475,993 fibers/s* (> Rust Tokio =1,453,312 tasks/s= at 29.6% lower RSS), =effect_tail_resumptive= *74,536,476 ops/s* (P99=*339us*).
   - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *158,646,219 ops/s* (P99=*106us*, new lowest P99), =gerbil_tail_resumptive= *64,384,591 ops/s* (P99=*359us*), =gerbil_oneshot_suspend= *10,822,023 ops/s* (*92.1% parity* with Gambit =11.74 Mops/s=), =gerbil_spawn_control= *85,648 spawns/s*.
+
+
+* 83. Stage M22 (Phase C75): Poison-Free Single-Init =fiber-once=, Lock-Free Countdown =fiber-latch= & Bounded-Concurrency =fiber-map= / =fiber-for-each=
+
+** 83.1 Runtime Primitives & Bounded-Concurrency Combinator Deliverables
+1. *Poison-free single-initialization cell (=fiber-once= in =vendor/gambit/lib/gambit/fiber/{locks.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm}=)*:
+   - Exported =(make-fiber-once)=, =(fiber-once? obj)=, =(fiber-once-done? once)=, and =(fiber-once-call! once thunk)=.
+   - Uses a 3-state 128B-padded atomic lifecycle (=0=UNINIT -> 1=RUNNING -> 2=DONE=): zero-lock O(1) read fast path once =state == 2=, exclusive initializer claim via =CAS(0 -> 1)=, Dekker =seq_cst= waiter parking under =once.lock= while =state == 1=, and *poison-free exception/unwind rollback* (=with-finally= restores =state: 1 -> 0= and wakes all parked waiters if the winning initializer raises or unwinds non-locally so the next caller cleanly retries).
+2. *Lock-free one-shot countdown latch (=fiber-latch= in =vendor/gambit/lib/gambit/fiber/locks.scm=)*:
+   - Exported =(make-fiber-latch initial-count)=, =(fiber-latch? obj)=, =(fiber-latch-count latch)=, =(fiber-latch-channel latch)=, =(fiber-latch-count-down! latch [delta])=, and =(fiber-latch-wait! latch)=.
+   - Uses a 128B-padded atomic counter clamped monotonically at =0= (idempotent extra count-downs return =#f=; the unique =>0 -> 0= CAS transition closes the unbuffered broadcast =done-ch= and returns =#t=), O(1) fast-path =fiber-latch-wait!= when already =0=, and native =fiber-select= / =timeout:= composability via =(fiber-latch-channel latch)=.
+3. *Bounded-concurrency structured combinators (=fiber-map= & =fiber-for-each= in =vendor/gambit/lib/gambit/fiber/sync.scm=)*:
+   - Exported =(fiber-map proc lst [limit])= and =(fiber-for-each proc lst [limit])= executing across a structured =with-nursery= with an optional positive fixnum concurrency bound =limit= enforced via =fiber-semaphore= (=active <= limit= at all times, exact input order preserved by =fiber-map=, automatic sibling cancellation on first exception).
+4. *Tests (=vendor/gambit/lib/gambit/fiber/test/sync.scm=)*:
+   - Added 41 new assertions (total *441 / 441* in =gambit/fiber=): 16-fiber =fiber-once= single-init race, poison-free rollback & retry after 2 transient initializer exceptions, 16-worker concurrent =fiber-latch= countdown verifying strictly 1 zero-crossing + 6 broadcast waiters + =fiber-select= composition, and 32-item bounded =fiber-map= (=limit = 4=) & =fiber-for-each= (=limit = 3=) verifying exact ordering, strict concurrency caps, and error propagation.
+
+** 83.2 3-Layer Formal Verification, Gates & All-Time 12-Core Frontier Records
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_once_latch_and_bounded_map_smp.qnt=): 5/5 unit tests passed (=97 ms=) + *=10,000= traces / 12 steps, 0 violations* (=237 ms=, =seed=0x488963206fd662d6=).
+  - *Lean 4* (=models/lean4/FiberOnceLatchAndBoundedMapRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=once_start_preserves_wf=, =once_commit_preserves_wf=, =once_rollback_restores_uninit_and_wakes_all=, =latch_countdown_preserves_wf_and_idempotent=, =bounded_map_preserves_cap=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-once-latch-bounded-map-smp/harness.c=): =0 of 13 failed= + *4/4 negative mutants caught* (=MUTANT_ONCE_TWO_INITIALIZERS=, =MUTANT_ONCE_POISON_ON_ERROR=, =MUTANT_ONCE_SKIP_DEKKER_PARK=, =MUTANT_LATCH_DOUBLE_CLOSE=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *441 / 441* (+41), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures, =143.4s=) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *All-Time 12-Core Apple M2 Pro Unified 3-Way Frontier Records (=run_frontier_12c_report.py=)*:
+  - *Gambit-SMP*: =ht_fiber_fanout_100k= *2,281,698 fibers/s* (P50=*431us*, RSS=*48.3 MiB* vs Rust Tokio =63.6 MiB=, *96.5%* of idle Rust Tokio =2.36M=), =ht_generator_stream_batch16= *46,379,799 ops/s* (P50=*21us*, RSS=*38.8 MiB*), =ht_generator_stream= *39,314,186 ops/s* (P99=*102us* < Rust Tokio =109.6us=), =ht_effect_pingpong= *12,377,089 ops/s* (P99=*160us*, RSS=*33.3 MiB*, 47.5% lower than Rust Tokio), =effect_tail_resumptive= *95,291,035 ops/s* (P99=*256us*), =effect_oneshot_suspend= *20,161,290 ops/s* (P50=*25us*), =effect_generator_yield= *10,281,895 ops/s* (P99=*283us*).
+  - *Gerbil-SMP (=gxc -O=)*: =gerbil_spawn_control= *316,389 spawns/s* (P50=*264us*, new all-time record), =gerbil_cap_tail= *123,902,943 ops/s*, =gerbil_tail_resumptive= *51,505,462 ops/s*, =gerbil_oneshot_suspend= *8,737,440 ops/s*.
