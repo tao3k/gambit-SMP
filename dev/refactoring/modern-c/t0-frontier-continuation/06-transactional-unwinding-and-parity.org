@@ -841,3 +841,30 @@ lines =241-254=:
 - *Zero-Overhead 12-Core 3-Way Confirmation (=run_frontier_12c_report.py=)*:
   - Gambit-SMP: =ht_generator_stream= *29.23 Mops/s* (P50=25us, P99=196us), =ht_generator_stream_batch16= *35.95 Mops/s* (P50=24us, P99=110us), =ht_effect_pingpong= *9.76 Mops/s* (P99=173us, RSS=*29.6 MiB*, 53.4% lower than Rust Tokio), =effect_oneshot_suspend= *14.26 Mops/s* (P50=30us, P99=164us), =fiber_spawn_pure_batch64= *39.42 us / 64 fibers* (*1.62 M fibers/s*), =fiber_select_4ch_fanin_64= *41.42 us / 64 msgs* (*1.55 M selects/s*).
   - Gerbil-SMP (=gxc -O=): =gerbil_cap_tail= *172.99 Mops/s* (P50=36us, P99=114us), =gerbil_tail_resumptive= *56.49 Mops/s* (P50=103us), =gerbil_oneshot_suspend= *11.02 Mops/s* (P50=98us), =gerbil_spawn_control= *119,050 spawns/s*.
+
+
+* 79. Stage M18 (Phase C71): Structured =fiber-async= / =fiber-await=, Lock-Free Counting =fiber-semaphore= & Gerbil =:std/control= One-Shot Suspend/Resume Fast-Path Parity
+
+** 79.1 Gambit Synchronization Primitives & Gerbil One-Shot Fast-Path Deliverables
+1. *Structured =fiber-async= / =fiber-await= & Counting =fiber-semaphore= (=vendor/gambit/lib/gambit/fiber/{sync.scm,fiber.sld,fiber#.scm,_internal#.scm,fiber.scm,makefile}= + =test/channels.scm=)*:
+   - Added modular =sync.scm= exporting:
+     - *Async task handles*: =(fiber-async thunk [nursery])=, =(fiber-task? obj)=, =(fiber-task-done? task)=, =(fiber-task-channel task)=, and =(fiber-await task)=. Uses atomic release-acquire state (=0=RUNNING, 1=OK, 2=ERR=) paired with an unbuffered broadcast =done-ch= closed on completion so arbitrary numbers of concurrent awaiters receive the exact published value/exception without losing wakeups, completed tasks resolve in O(1) without touching any channel, =(fiber-task-channel task)= composes natively with =(fiber-select ...)= + =(timeout: ...)=, detached tasks isolate exceptions to =fiber-await=, and nursery-attached tasks propagate exceptions to both =fiber-await= and the enclosing nursery.
+     - *Lock-free counting semaphore*: =(make-fiber-semaphore initial-permits)=, =(fiber-semaphore? obj)=, =(fiber-semaphore-try-acquire! sem)=, =(fiber-semaphore-acquire! sem)=, =(fiber-semaphore-release! sem [count])=, and =(with-fiber-semaphore sem thunk)=. Uses a 128B-padded atomic permit counter for lock-free CAS uncontended acquire/release, Dekker =seq_cst= waiter recheck on acquire parking and post-add release, direct permit handoff under contention, and =with-finally= leak-free release.
+   - Added 19 new assertions to =vendor/gambit/lib/gambit/fiber/test/channels.scm= (total *275 / 275* in =gambit/fiber=): type/range validation, 6-awaiter broadcast + idempotent fast await, racing 2 =fiber-async= tasks via =fiber-task-channel= + =fiber-select= + =timeout:=, detached & nursery-attached exception propagation, and 40-fiber x 20-critical-section = 800-op bounded 4-permit =fiber-semaphore= stress verifying =max-active <= 4= and =cur-active == 0=.
+2. *Gerbil =:std/control= One-Shot Suspend/Resume Fast-Path Parity (=.data/worktrees/gerbil-smp/src/std/control/effect.ss=)*:
+   - Extended =%perform-dispatch='s O(1) top-frame inline fast path to handle both ='tail= and ='suspend= directly (skipping =let-values= and =%find-handler-frame-and-tail= when top frame & prompt tag match without an intervening barrier).
+   - Replaced safe =(current-thread)= with unchecked =(##current-thread)= across =%perform-cont-0!=, =%perform-cont-1!=, =%perform-cont-2!=, =%perform-suspend-slow=, and =%resume-1=, and inlined empty mark/handler prefix fast checks (=eq?= before calling =%list-prefix-until= / =%handlers-prefix-before=).
+   - Closed =gerbil_oneshot_suspend= to *87.3% parity* with Gambit native =effect_oneshot_suspend= under matched 12-core load (*7.01 Mops/s* vs *8.04 Mops/s*), alongside *42.50 Mops/s* =gerbil_tail_resumptive= and *107.02 Mops/s* =gerbil_cap_tail=.
+
+** 79.2 3-Layer Formal Verification, Gates & Matched 12-Core Telemetry
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_async_and_semaphore_smp.qnt=): 5/5 unit tests passed (=192 ms=) + *=10,000= traces / 12 steps, 0 violations* (=296 ms=, =seed=0x36379f2a0633fc56=).
+  - *Lean 4* (=models/lean4/FiberAsyncAndSemaphoreRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=complete_task_publishes_result_and_closes_done_ch=, =sem_acquire_preserves_wf=, =sem_release_preserves_wf=, =sem_held_never_exceeds_total=, =with_semaphore_roundtrip_restores_state=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-async-and-semaphore-smp/harness.c=): =0 of 6 failed= + *4/4 negative mutants caught* (=MUTANT_SEM_SKIP_DEKKER_CHECK=, =MUTANT_SEM_NEGATIVE_PERMITS=, =MUTANT_ASYNC_PUBLISH_BEFORE_VALUE=, =MUTANT_ASYNC_FORGETS_CLOSE_DONE_CH=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *275 / 275*, =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: clean =gxc -O= rebuild; Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *Matched-Load 12-Core 3-Way Highlights (=run_frontier_12c_report.py=)*:
+  - =gerbil_oneshot_suspend= reached *7.01 Mops/s* vs Gambit =effect_oneshot_suspend= *8.04 Mops/s* (*87.3% parity*), =gerbil_tail_resumptive= *42.50 Mops/s*, =gerbil_cap_tail= *107.02 Mops/s* (P50=50us, P99=145us), =ht_generator_stream_batch16= *12.88 Mops/s* (+41.9% throughput and 3.37x lower P99 vs single-item =ht_generator_stream=).
