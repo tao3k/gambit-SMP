@@ -1372,3 +1372,46 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Wait-free =fiber-watch-send!= + =fiber-watch-changed!=*: *7.35 Mops/s* (*136.1 ns/op*) single-core.
   - *Power-of-2 bitmask =fiber-broadcast= =send!= + =try-recv!=*: *6.53 Mops/s* (*153.1 ns/op*) single-core; *20.75 Mops/s* (*48.2 ns/op* aggregate) across 12 cores.
   - *Wait-free =fiber-once-try-get=*: *23.06 Mops/s* (*43.4 ns/op*) single-core.
+
+* Section 93: Stage M32 (Phase C85) — Zero-Allocation Inline Fast-Poll =fiber-select= (Carrier-Local Rotation), 4-State Waiter-Bit =fiber-once= & Companion =lib/_thread#.scm= -> =lib/_thread/hdr-*.scm= Modularization
+:PROPERTIES:
+:CUSTOM_ID: sec-93-stage-m32-fast-select-waitbit-once-and-thread-hdr-split
+:END:
+
+** 93.1 Zero-Allocation Inline Fast-Poll =fiber-select= & 4-State Waiter-Bit =fiber-once=
+
+1. *Zero-Allocation Inline Rotating Fast-Poll =fiber-select=* (=select.scm=, =fiber#.scm=, =fiber.sld=, =_internal#.scm=):
+   - Replaced the contended 12-core global atomic =%select-rr-cursor= RMW inside =run-fibers= with carrier-local rotation via =%select-fast-start= (incrementing =%wctx-ticks= with zero atomic traffic and bitmask fast paths for =n=2, 4=).
+   - Replaced hardware division =fxmodulo= in =%select-try-poll!= with zero-division increment-and-wrap and deferred =%select-build-regs= deduplication strictly to the blocking park path.
+   - Upgraded the =fiber-select= macro in =fiber#.scm= and =fiber.sld= to evaluate channel/value/timeout expressions once and execute a zero-allocation inline rotating fast poll over all =k= clauses (zero ops list, zero vector, zero =call-with-values= closures on ready hit or =default:= miss), falling back to =fiber-select-ops= only when all clauses miss and blocking is required.
+2. *4-State Waiter-Bit-in-State Poison-Free =fiber-once=* (=barriers.scm=):
+   - Upgraded =once.state= to 4 states (=0=UNINIT=, =1=RUNNING=, =2=DONE=, =3=RUNNING_WAITERS=).
+   - Uncontended commit (=%fonce-commit-fast-c!=, release =CAS(1 -> 2)=) and uncontended poison-free rollback (=%fonce-rollback-fast-c!=, release =CAS(1 -> 0)=) bypass =once.lock= completely; contended transitions from state =3= store the target state and wake all parked waiters under =once.lock=.
+
+** 93.2 Companion =lib/_thread#.scm= -> =lib/_thread/hdr-*.scm= Modularization
+
+- Modularized the companion 4,356-line =lib/_thread#.scm= into a 55-line =(cond-expand (enable-smp ...))= dispatcher + 8 cohesive header files under =lib/_thread/hdr-*.scm= (4 SMP: =hdr-smp-queues.scm= 727, =hdr-smp-env-time.scm= 214, =hdr-smp-objects.scm= 1,069, =hdr-smp-vm-states.scm= 287; 4 Non-SMP: =hdr-nonsmp-queues.scm= 724, =hdr-nonsmp-env-time.scm= 213, =hdr-nonsmp-objects.scm= 789, =hdr-nonsmp-vm-states.scm= 285) with =THREAD_HEADERS_SCM= wired into =RCFILES=, =$(MODULES_C)= dependencies, and =install-post=/=uninstall-post= (including symlink mode) in =lib/makefile.in=.
+- *Exact bit-for-bit C codegen equivalence proof* (verified in isolated worktree =.data/worktrees/thread-hdr-modularize=):
+  - =_thread.c= SMP: *0 lines diff*.
+  - =_thread.c= Non-SMP: *0 lines diff*.
+  - =_kernel.c= SMP: *0 lines diff*.
+  - External subdir =(##include "~~lib/_thread#.scm")= from =lib/gambit/fiber/fiber.scm=: compiles cleanly (=4.8M= C output).
+
+** 93.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_waitbit_once_and_fast_select_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =189ms=, =seed=0x99f3c0f846aebd0c=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberWaitbitOnceAndFastSelectRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (fast commit soundness, fast rollback soundness, waiter-bit parking preservation, modular rotation full coverage, and zero-division wrap equivalence).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-waitbit-once-and-fast-select-smp/harness.c=): *0 of 16 failed* + *4/4 negative mutants caught* (=MUTANT_ONCE_COMMIT_IGNORES_WAITBIT=, =MUTANT_ONCE_COMMIT_BEFORE_VAL=, =MUTANT_ONCE_ROLLBACK_IGNORES_WAITBIT=, =MUTANT_SELECT_SKIPS_LAST_CLAUSE=).
+
+** 93.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =srfi/230= (*121/121*), =gambit/effect= (*701/701*), =gambit/concurrent= (*79/79*), =gambit/fiber= (*864/864*, +14 new assertions covering exact 40/40/40/40 fair 4-channel inline =fiber-select= rotation, once-only expression evaluation, negative-timeout validation, and 12-fiber contended =fiber-once= commit & poison-free rollback stress), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M32 Microbenchmarks (Apple M2 Pro, captured under extreme host load average ~37.1)*:
+  - *Zero-alloc inline 4-way =fiber-select=*: *13.44 Mops/s* (*74.4 ns/op*) single-core; *55.06 Mops/s* (*18.2 ns/op* aggregate, *4.10x* scaling with zero global cursor bouncing) across 12 cores.
+  - *Zero-alloc inline 2-way =fiber-select= =default:= miss*: *10.97 Mops/s* (*91.1 ns/op*) single-core.
+  - *Waiter-bit 4-state =fiber-once= alloc + init*: *2.49 Mops/s* (*401.5 ns/op*) single-core; *7.27 Mops/s* (*137.6 ns/op* aggregate) across 12 cores.
