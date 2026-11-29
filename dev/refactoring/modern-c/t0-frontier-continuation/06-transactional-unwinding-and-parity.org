@@ -1243,3 +1243,46 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Single-core =fiber-oneshot= alloc+send+recv*: *11.15 Mops/s* (*89.7 ns/op*) vs =make-fiber-channel 1= *3.86 Mops/s* (*259.0 ns/op*) — *2.89x faster (-65.4% latency)* at ~10x smaller footprint.
   - *12-core parallel =fiber-oneshot= alloc+send+recv*: *28.22 Mops/s* (*35.4 ns/op* aggregate).
   - *Uncontended waiter-bit-in-state =fiber-mutex= lock+unlock*: *24.28 Mops/s* (*41.2 ns/op*) single-core; *111.52 Mops/s* (*9.0 ns/op* aggregate) across 12 cores.
+
+* Section 90: Stage M29 (Phase C82) — Single-Word Waiter-Bit-in-State Fused =fiber-semaphore= & Writer-Fair =fiber-rwlock=, Lazy =done-ch= + Direct Single-Waiter =fiber-task= / =fiber-promise=, & =fiber-try-await= / =fiber-await-timeout=
+:PROPERTIES:
+:CUSTOM_ID: sec-90-stage-m29-waitbit-sem-rwlock-lazytask
+:END:
+
+** 90.1 Single-Word Waiter-Bit-in-State Fused =fiber-semaphore= & Writer-Fair =fiber-rwlock=
+
+1. *Waiter-Bit-in-State Fused =fiber-semaphore=* (=locks.scm=):
+   - Replaced the two-cache-line =permits= + =waiters-cnt= Dekker design with a single-word encoding =(count << 1) | has_waiters= in =sem.permits=, eliminating the 128B =waiters-cnt= vector completely.
+   - =%fsem-try-acquire-c!= executes a pure acquire CAS (=w -> w - 2= for =w >= 2=); =%fsem-release-fast-c!= executes a pure release CAS (=w -> w + (n << 1)= while =(w & 1) == 0=) with zero =seq_cst= fences on uncontended releases.
+   - When =(w & 1) == 1=, =fiber-semaphore-release!= runs direct permit handoff under =sem.lock= and atomically updates remaining permits and bit 0 in one CAS loop.
+2. *Waiter-Bit-in-State Writer-Fair =fiber-rwlock=* (=locks.scm=):
+   - Collapsed three 128B-padded atomic fields (=state=, =waiters-cnt=, =waiting-writers=) into a single 128B-padded word =(readers << 2) | (has_waiters << 1) | writer_locked= in =rw.state=, cutting rwlock atomic footprint by 3x.
+   - Fast-path read acquire (=%frw-try-read-c!=) checks =(word & 3) == 0= in a single acquire load/CAS, automatically enforcing writer-fairness whenever a writer is active or queued; fast-path write acquire (=%frw-try-write-c!=) is a single acquire =CAS(0 -> 1)=.
+   - Fast-path read unlock (=%frw-read-unlock-fast-c!=) and write unlock (=%frw-write-unlock-fast-c!=) use pure release CAS with zero =seq_cst= fences, entering =rw.lock= strictly when the last reader sees =s == 6= or a writer sees =s == 3= to hand off ownership directly (prioritizing =write-q=, else draining all =read-q=).
+
+** 90.2 Lazy =done-ch= + Single-Waiter =fiber-task= / =fiber-promise=, =fiber-try-await= & =fiber-await-timeout=
+
+- Upgraded =fiber-task= (used by =fiber-async= and =fiber-pool-submit!=) and =fiber-promise= in =sync.scm= to =(state val lock waiter-fk done-ch)= with =done-ch = #f= initially — completely eliminating eager =make-fiber-channel 0= allocation on every async task, worker-pool job, and promise creation.
+- Single-waiter =fiber-await= and =fiber-promise-await= park directly in =waiter-fk= (via =%ftask-park-cont!= / =%fprom-park-cont!=) with zero channel allocation; multi-waiter broadcast, =fiber-task-channel=, =fiber-promise-channel=, and =fiber-await-timeout= lazily materialize =done-ch= outside the spinlock and immediately close it if completion already occurred.
+- Added and exported =(fiber-try-await task #!optional (default #f))= (non-blocking zero-allocation poll preserving =#f= payloads and re-raising errors) and =(fiber-await-timeout task timeout-secs #!optional (timeout-val #f))= (fast-path already-done / zero-timeout checks + =fiber-select= timeout wait).
+
+** 90.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_waitbit_sem_rwlock_and_lazytask_smp.qnt=): *5/5* tests passing (=245ms=) + *10,000* random traces / 12 steps (*0 violations*, =seed=0x79510e1a7663d0dd=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberWaitbitSemRwlockAndLazyTaskRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (semaphore bit-0 preservation & exact permit conservation, rwlock writer-reader mutual exclusion, rwlock fast-unlock zero-waiter soundness, and lazy =done-ch= late-close broadcast safety).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-waitbit-sem-rwlock-and-lazytask-smp/harness.c=): *0 of 21 failed* + *4/4 negative mutants caught* (=MUTANT_SEM_RELEASE_IGNORES_WAITBIT=, =MUTANT_RW_READ_UNLOCK_IGNORES_WAITBIT=, =MUTANT_RW_ALLOW_READ_WITH_WRITER=, =MUTANT_TASK_LATE_CH_NOT_CLOSED=).
+
+** 90.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings* (=locks.scm= 776 lines, =barriers.scm= 952 lines, =sync.scm= 652 lines).
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =srfi/230= (*121/121*), =gambit/effect= (*701/701*), =gambit/concurrent= (*79/79*), =gambit/fiber= (*774/774*, +37 new assertions covering waiter-bit semaphore/rwlock SMP stress, lazy task/promise single-waiter & multi-waiter broadcast, late channel close, =fiber-try-await=, and =fiber-await-timeout=), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs) plus *36/36* sweep across =p={1,2,4,8,12,16}=.
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M29 Microbenchmarks (Apple M2 Pro, load average ~10.2)*:
+  - *Waiter-bit =fiber-semaphore= uncontended acq+rel*: *35.68 Mops/s* (*28.0 ns/op*) single-core; *252.80 Mops/s* (*4.0 ns/op* aggregate) across 12 cores.
+  - *Waiter-bit =fiber-rwlock= uncontended read lock+unlock*: *36.01 Mops/s* (*27.8 ns/op*) single-core; *247.79 Mops/s* (*4.0 ns/op* aggregate) across 12 cores.
+  - *Waiter-bit =fiber-rwlock= uncontended write lock+unlock*: *36.53 Mops/s* (*27.4 ns/op*) single-core; *257.98 Mops/s* (*3.9 ns/op* aggregate) across 12 cores.
+  - *Lazy =fiber-promise= alloc+deliver+await*: *14.11 Mops/s* (*70.9 ns/op*) single-core vs eager =make-fiber-channel 0= + close alone *7.91 Mops/s* (*126.4 ns/op*) — *1.78x faster (-44% latency)* at ~8x smaller footprint; *71.94 Mops/s* (*13.9 ns/op* aggregate) across 12 cores.
+  - *Lazy =fiber-async= + =fiber-await= end-to-end*: *1.73 Mops/s* (*577.6 ns/op*) single-core; *7.59 Mops/s* (*131.8 ns/op* aggregate) across 12 cores.
