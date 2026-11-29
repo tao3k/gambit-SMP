@@ -23,6 +23,7 @@ QUINT_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/quint/v2/amp4_pacing_r
 LEAN_PATH = ROOT / "dev/refactoring/modern-c/models/lean/ModernGcAmplificationRefinement.lean"
 LEAN_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/lean/AmpDeepAlgorithmsRefinement.lean"
 LEAN_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Amp4PacingAndRefcRefinement.lean"
+LEAN_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave22ZeroHardcodeConcurrencyRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -41,6 +42,7 @@ CBMC_WAVE18_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mp
 CBMC_WAVE19_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave19_padded_srfi230_young_wb_lockfree_ffi_and_steal_pso.c"
 CBMC_WAVE20_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c"
 CBMC_WAVE21_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c"
+CBMC_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -956,11 +958,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, cm_src)
         self.assertIn("satb_seen_epoch_", gen_src)
         self.assertIn("satb_seen_epoch_", ln_inc)
-        for sym in ("SYNC_GET_MSG_SPIN_TIMEOUT_SMALL", "SYNC_GET_MSG_SPIN_TIMEOUT_WIDE"):
+        for sym in ("SYNC_GET_MSG_SPIN_TIMEOUT_DEDICATED", "SYNC_GET_MSG_SPIN_TIMEOUT_OVERSUB"):
             self.assertIn(sym, setup_src)
         for txt in (gs_h, rp_h, setup_h, setup_src, thread_scm):
             self.assertIn("___gc_yield_os_hint", txt)
-        self.assertIn("___gc_cas_contention_backoff(tp, 1)", conc_src)
+        self.assertIn("___gc_cas_contention_backoff(___ps, tp, 0)", conc_src)
 
         w21 = receipt["verificationResults"]["wave21MailboxPublishSatbDedupAdaptiveBarrierAndSteal"]
         self.assertEqual(w21["cbmcWave21PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
@@ -974,6 +976,81 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w21["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w21["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w21["unifiedMulticoreMatrixAndStress"]["passed"], 168)
+
+        # Wave 22 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + batched Minor-GC mature shading, zero-emutls pstate CAS backoff, hardware-adaptive
+        # oversubscription budgets, direct-publish lf-queue, LSE fetch-or scan_state, and DRF fixes
+        lean_w22 = LEAN_WAVE22_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w22))
+        for thm in (
+            "batched_minor_shade_spill_conserves_total_grey",
+            "batched_minor_shade_local_push_conserves",
+            "hardware_adaptive_budgets_positive_and_bounded",
+            "hardware_adaptive_monotone_in_nproc",
+            "hardware_adaptive_monotone_in_hw",
+            "lfqPerm256_in_bounds",
+            "lfqPerm256_involutive",
+            "lfqPerm256_injective",
+            "lfq_distinct_tickets_disjoint_slots",
+            "scan_fetch_or_2bit_exact",
+            "scan_fetch_or_preserves_sibling_bit",
+        ):
+            self.assertRegex(lean_w22, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w22 = CBMC_WAVE22_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w22)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w22)
+            self.assertIn(macro, blueprint)
+
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        mem_c_src = (ROOT / "vendor/gambit/lib/mem.c").read_text()
+
+        self.assertIn("___WORD_FETCH_OR_ACQ_REL", act_h)
+        self.assertIn("___WORD_FETCH_OR_ACQ_REL", copy_res_src)
+        for sym in (
+            "cas_backoff_slot_",
+            "cas_backoff_streak_",
+            "cas_backoff_rng_",
+            "empty_yield_streak_",
+            "yield_os_hint_threshold_",
+            "host_cpu_count_",
+            "major_mark_lock_pad_pre_",
+        ):
+            self.assertIn(sym, ms_h)
+        for sym in ("cas_backoff_slot_", "cas_backoff_streak_", "cas_backoff_rng_"):
+            self.assertIn(sym, rp_h)
+        self.assertIn("empty_yield_streak_", thread_scm)
+        self.assertIn("yield_os_hint_threshold_", thread_scm)
+        for sym in ("SYNC_IS_OVERSUBSCRIBED", "SYNC_NOOP_BARRIER_SPIN_FOR", "___cpu_count"):
+            self.assertIn(sym, setup_src)
+        for sym in ("major_shade_mature_movable_ps", "major_shade_mature_still_ps"):
+            self.assertIn(sym, mem_c_src)
+            self.assertIn(sym, cm_src)
+            self.assertIn(sym, copy_res_src)
+        self.assertIn("___GC_MAJOR_ACTION_START", cr_round)
+        self.assertIn("___WORD_STORE_RELAXED(&mbits[w]", cm_src)
+        self.assertIn("___WORD_STORE_RELAXED(&___PORT_CHAR_RLO_FIELD(port)", gvm_ops)
+        self.assertIn("___WORD_STORE_RELAXED(&___PORT_CHAR_WHI_FIELD(port)", gvm_ops)
+        self.assertIn("___WORD_FETCH_OR_RELEASE", copy_res_src)
+        self.assertIn("GC_SCAN_DONE", obj_scan_src)
+
+        w22 = receipt["verificationResults"]["wave22BatchedMinorShadePstateBackoffLfqLseScanAndZeroHardcode"]
+        self.assertEqual(w22["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w22["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w22["lean4UnboundedNProof"]["theoremsProved"], 11)
+        self.assertEqual(w22["cbmcWave22ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w22["cbmcWave22ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w22["cbmcWave22ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w22["cbmcWave22PsoMutants"]["killed"], 5)
+        self.assertEqual(w22["runtimeTsanQualification"]["passed"], 34)
+        self.assertEqual(w22["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w22["runtimeAsanUbsanQualification"]["passed"], 34)
+        self.assertEqual(w22["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w22["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w22["unifiedMulticoreMatrixAndStress"]["passed"], 172)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

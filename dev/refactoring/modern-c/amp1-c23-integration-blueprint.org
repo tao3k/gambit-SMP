@@ -2938,3 +2938,179 @@ in =run-ht-workstealing-dag= and 2,823 in =atomic-fxbox-ref=; and
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 26. Wave 22: Zero-Hardcode Dynamic Concurrency, Batched Minor-GC Mature Shading, Zero-emutls Pstate CAS Backoff, Direct-Publish MPMC Enqueue, LSE Fetch-Or Scan-State, and TSan-Caught DRF Hardening
+
+Driven directly by post-Wave-21 3-second =sample= flamegraphs and ARM64
+disassembly on 12-core Apple Silicon (=ht_mpmc_pipeline [p12]= burning 713
+samples in =major_mark_stack_push_batch_inflight.part.0= from per-object
+=n=1= spinlock acquisitions during parallel Minor GC; GCC-16 lowering
+=_Thread_local= inside =___gc_cas_contention_backoff= and =##thread-yield!= to
+slow =__emutls_get_address= TLS calls; =lf-queue-enqueue!= performing redundant
+TTAS/SATB checks on exclusively owned FAA slots and multi-producer segment
+allocation bursts at =t >= 256=; =change_object_scan_state_at= burning CAS
+loops on monotonic 2-bit transitions; and removing all hardcoded thread/core
+constants in both runtime heuristics and CBMC concurrency models in favor of
+hardware-adaptive =___cpu_count(-1)= and native dynamic-thread verification),
+Wave 22 lands four formally verified protocols plus two TSan-caught C11/C23 DRF
+fixes across 13 =vendor/gambit= files (zero internal plan labels):
+
+- *Protocol A — Batched Processor-Local Minor-GC Mature Shading & TTAS/Cache-Line-Isolated =major_mark_lock_= (=include/_gambit/memory_state.h.in=, =lib/mem.c=, =lib/_mem/concurrent-major.inc=, =lib/_mem/copy-reservations.inc=, =lib/_mem/collection-round.inc=)*:
+  Added 128-byte cache-line isolation padding (=major_mark_lock_pad_pre_[16]= /
+  =major_mark_lock_pad_post_[15]=) around =major_mark_lock_= in =___vmstate_mem=
+  and upgraded =major_mark_lock= to TTAS with bounded exponential backoff
+  (=1..16= =___CPU_RELAX()=). Added =defer_share= to =major_local_queue= and
+  routed all 3 Minor-GC mature shading sites in =copy-reservations.inc= through
+  =major_shade_mature_movable_ps= / =major_shade_mature_still_ps= buffering
+  into =ps->mem.major_mark_local_buf_= (capacity 256), eliminating up to 256x
+  spinlock acquisitions during parallel Minor GC, and extended
+  =collection-round.inc= to flush local buffers on =___GC_MAJOR_ACTION_START=
+  as well as =___GC_MAJOR_ACTION_DRAIN_SATB= so active processors immediately
+  share concurrent marking roots. Eliminated
+  =major_mark_stack_push_batch_inflight.part.0= in =ht_mpmc_pipeline [p12]=
+  *713 -> 0 (-100.0%)*.
+- *Protocol B — Zero-emutls Processor-State CAS Backoff & Zero-Hardcode Hardware-Adaptive Oversubscription Budgets (=include/_gambit/memory_state.h.in=, =include/_gambit/runtime_protocols.h.in=, =include/_gambit/gvm_operations.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/setup.c=, =lib/_thread.scm=, =lib/gambit/concurrent/concurrent.scm=)*:
+  Moved CAS contention backoff state (=cas_backoff_slot_=,
+  =cas_backoff_streak_=, =cas_backoff_rng_=) and =empty_yield_streak_= into
+  processor-private =___pstate_mem= (eliminating 100% of =__emutls_get_address=
+  symbols from both =concurrent.o1= [=0=] and =_thread.o= [=0=]), tuned
+  randomized exponential backoff (=4 + (r & ((1 << streak) - 1))=,
+  =streak 2..7=, soft =4 + (r & 7)=), and eliminated post-final-attempt backoff
+  waste in =%ws-steal-raw!= (=if (attempt == 0) ___gc_cas_contention_backoff(___ps, tp, 0)=).
+  Replaced hardcoded =<= 4= core thresholds in =lib/setup.c= with live
+  hardware detection via =___cpu_count(-1)= stored once in
+  =___vms->mem.host_cpu_count_= at VM setup, driving
+  =SYNC_IS_OVERSUBSCRIBED(vms, nproc)= (=nproc > host_cpu_count_=) across
+  =SYNC_GET_MSG_SPIN_TIMEOUT_DEDICATED= (=4096=) vs
+  =SYNC_GET_MSG_SPIN_TIMEOUT_OVERSUB= (=256=),
+  =SYNC_NOOP_BARRIER_SPIN_DEDICATED= (=1024=) vs
+  =SYNC_NOOP_BARRIER_SPIN_OVERSUB= (=256=), and atomic
+  =yield_os_hint_threshold_= (=512= dedicated vs =256= oversubscribed) read by
+  SMP =##thread-yield!=.
+- *Protocol C — Direct-Publish FAA =lf-queue= Enqueue, Single-Winner Segment Linking & Shallow-Regime Dequeue Backoff (=lib/gambit/concurrent/concurrent.scm=)*:
+  In =%lfq-enq-fast!=, replaced redundant TTAS + SATB on exclusively FAA-owned
+  =___UNB2= slots with inline generational write barrier + direct release CAS,
+  added bounded 32-poll wait for lagging producers (=t > 256=) so =t == 256=
+  allocates the next 256-slot segment without multi-producer garbage bursts
+  (plus =r[2]= re-check in =%lfq-enq-slow!=), and added soft
+  =___gc_cas_contention_backoff(___ps, ht_p, 0)= on failed shallow-regime
+  dequeue CAS in =%lfq-deq-fast!=.
+- *Protocol D — Single-Instruction ARM64 LSE Fetch-Or Packed =scan_state=, Zero-Dereference Mature-Skip & Register-Cached =tail_count= (=include/_gambit/activity_log.h.in=, =lib/_mem/copy-reservations.inc=, =lib/_mem/object-scanning.inc=)*:
+  Added =___WORD_FETCH_OR_ACQ_REL= across all 4 atomic backends, replaced CAS
+  retry loops in =change_object_scan_state_at= with single-instruction LSE
+  fetch-or (=0->1= / =2->3= =___WORD_FETCH_OR_RELEASE=, leaf =1->3=
+  =___WORD_FETCH_OR_ACQ_REL=), split leaf vs non-leaf transitions in =scan()=,
+  hoisted =gc_round= / =mskip_base= / =major_marking= into registers with a
+  zero-dereference mature-skip fast path, and register-cached =tail_count=
+  across =mark_array=. Cut =scan= samples by *-29.0%* (=1125 -> 799=) in
+  =par_oldgen_churn_live [p12]=, *-16.5%* at =p8=, and *-31.3%* (=147 -> 101=)
+  in =ht_graph_bfs_churn [p12]=.
+- *TSan-Caught C11/C23 DRF Hardening (=lib/_mem/concurrent-major.inc=, =include/_gambit/gvm_operations.h.in=)*:
+  Eliminated two latent C11/C23 data races exposed by Wave 22 timing under
+  Apple Clang 21 TSan: (1) Phase R-A owner-section bitmap & =major_live_words=
+  updates in =major_shade_mature_movable_core= and
+  =major_prefetch_ring_process_one= upgraded from plain stores to zero-RMW
+  =___WORD_STORE_RELAXED= (matching non-owner =___WORD_LOAD_RELAXED= pre-filter
+  reads); (2) port buffer/line counters in =___READCHAR1P= / =___WRITECHAR2P=
+  and hash fields in =___SYMBOLHASHSET= / =___KEYWORDHASHSET= upgraded to
+  =___WORD_STORE_RELAXED= (matching concurrent major GC =major_scan_object_q=
+  relaxed loads).
+- *Zero-Hardcode Formal Verification — Unbounded-N Lean 4 Proof + Dynamic-Thread CBMC PSO Sweep*:
+  - *Lean 4 Unbounded-N Proof (=dev/refactoring/modern-c/models/lean/Wave22ZeroHardcodeConcurrencyRefinement.lean=)*:
+    =lean= verifies *0 errors, 0 warnings, 0 =sorry=* across 11 theorems for
+    arbitrary unbounded =N, hw : Nat=:
+    =batched_minor_shade_spill_conserves_total_grey=,
+    =batched_minor_shade_local_push_conserves=,
+    =hardware_adaptive_budgets_positive_and_bounded=,
+    =hardware_adaptive_monotone_in_nproc=,
+    =hardware_adaptive_monotone_in_hw=, =lfqPerm256_in_bounds=,
+    =lfqPerm256_involutive=, =lfqPerm256_injective=,
+    =lfq_distinct_tickets_disjoint_slots=, =scan_fetch_or_2bit_exact=, and
+    =scan_fetch_or_preserves_sibling_bit=.
+  - *Zero-Hardcode Dynamic-Thread CBMC PSO Model (=dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c=)*:
+    Spawns dynamic workers via native loop
+    =for (tid = 0; tid < n_workers; tid++) { __CPROVER_ASYNC_W: ... }= with
+    symbolic =n_workers in [2, MODEL_MAX_WORKERS]= and symbolic
+    =b_hw_cpus in [1, 1024]=, parameterized by =-DMODEL_PROTOCOL=0..3= and
+    =-DMODEL_MAX_WORKERS=${N}u=. Passes *12/12* safe dynamic sweeps across
+    =N=4= (=0/136 failed=), live =HOST_CPUS=12= (=0/136 failed=), and =N=16=
+    (=0/136 failed=), and kills *5/5* weak-memory mutants (=rc=10=) at live
+    =HOST_CPUS=12= (=n in [2, 12]=):
+    =MUTANT_1= (=proto=0=, 4/29 failed: =major_mark_unlock= drops RELEASE fence),
+    =MUTANT_2= (=proto=0=, 3/29 failed: Remark omits draining =major_mark_local_buf_=),
+    =MUTANT_3= (=proto=1=, 2/30 failed: =btq_leftmost= publish drops RELEASE fence),
+    =MUTANT_4= (=proto=2=, 4/34 failed: direct-publish =lf-queue= enqueue drops RELEASE fence),
+    =MUTANT_5= (=proto=3=, 9/43 failed: packed =scan_state= fetch-or replaced with non-atomic RMW).
+- *Track A — Unified Multicore Matrix (172/172) + Stress (50/50) + Official Stdlib (=.cache/tasks/wave22-profile/track_a_summary.json=)*:
+  - *100/100 PASS* on =run-multicore-suite.py= across =p1, p4, p8, p12=.
+  - *72/72 PASS* on =amp4= + =wave6..22= adversarial suites across
+    =p1, p4, p8, p12= (=wave22= exercises 16 workers across batched Minor-GC
+    mature movable/still shading, pstate CAS contention backoff &
+    hardware-adaptive yield, direct-publish =lf-queue= across >45 segment
+    transitions, Chase-Lev steal backoff, and LSE packed =scan_state=).
+  - *50/50 PASS* stress: =amp4[p8]= 10/10, =wave22[p8]= 5/5, =wave22[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5.
+  - Official stdlib suites: =srfi/230= *121/121 PASS* and =gambit/concurrent=
+    *79/79 PASS* across =p1, p4, p8, p12=.
+- *Track B — Native Apple Clang 21 ASan+UBSan (=.cache/tasks/wave22-profile/asan_w22.log=)*:
+  - *34/34 PASS, 0 ASan errors, 0 UBSan errors* (including 16-worker
+    =wave22/21/20/19/18/17/16[p8]=), plus official =srfi/230= (=121/121=) &
+    =gambit/concurrent= (=79/79=) at =p4= and =p8= (*4/4 PASS, 0/0*).
+- *Track C — Native Apple Clang 21 TSan (=.cache/tasks/wave22-profile/tsan_w22.log=)*:
+  - *34/34 PASS, 0 TSan warnings* (including 16-worker
+    =wave22/21/20/19/18/17/16[p8]=), plus official =srfi/230= &
+    =gambit/concurrent= at =p4= and =p8= (*4/4 PASS, 0 warnings*), and bonus
+    =c8[p4]= (*PASS, 0 warnings*).
+- *Post-Wave-22 Binary & 3-Second =sample= Flamegraph Confirmation (=.cache/tasks/wave22-profile/sample_w22_summary.json=)*:
+  - =concurrent.o1= and =_thread.o=: *0* =__emutls_get_address= symbols;
+    =230.o1= and =concurrent.o1=: *0* outlined =___gc_atomic_slot_*= calls.
+  - =ht_mpmc_pipeline [p12]=: =major_mark_stack_push_batch_inflight.part.0=
+    *713 -> 0 (-100.0%)*, =mark_array.part.0= *663 -> 545 (-17.8%)*,
+    =swtch_pri= *1376 -> 1298 (-5.7%)*.
+  - =par_oldgen_churn_live=: =scan= *1125 -> 799 (-29.0%)* and
+    =mark_array.part.0= *2565 -> 2192 (-14.5%)* at =p12=; =scan=
+    *1109 -> 926 (-16.5%)* and =swtch_pri= *582 -> 474 (-18.6%)* at =p8=.
+  - =ht_graph_bfs_churn [p12]=: =scan= *147 -> 101 (-31.3%)*, =census_array=
+    *174 -> 145 (-16.7%)*, =mark_array.part.0= *409 -> 382 (-6.6%)*.
+  - =par_sync_mailbox_cas [p12]=: =___H_cas_2d_inc_21_= *5762 -> 3744 (-35.0%)*.
+  - =ht_workstealing_dag [p12]=: =swtch_pri= *8490 -> 6508 (-23.3%)*,
+    =___gc_cas_contention_backoff= dropped out of top-8 (*999 -> <703*).
+- *5-Pair Interleaved A/B LBO (=wave21-pre22-build= vs =unified-1d72c8cb-build=, =.cache/tasks/wave22-profile/lbo_wave22_results.json=)*:
+  - =par_sync_mailbox_cas=: *1.57x* at =p4= (=10.10 -> 6.42ms=,
+    =cpuRatio=0.500=), *1.35x* at =p8= (=16.29 -> 12.04ms=, =cpuRatio=0.600=),
+    *1.83x* at =p12= (=25.66 -> 14.02ms=, =cpuRatio=0.421=).
+  - =ht_workstealing_dag=: *1.10x* at =p1= (=22.49 -> 20.39ms=), *1.13x* at
+    =p4= (=18.20 -> 16.13ms=, =p999 1343 -> 725us= [-46.0%]), *1.29x* at =p8=
+    (=21.08 -> 16.32ms=, GC =1.71 -> 0.64ms=, =p999 1544 -> 627us= [-59.4%]).
+  - =par_alloc_gc_m65536=: *1.17x* at =p8= (=21.90 -> 18.70ms=, GC
+    =6.11 -> 4.27ms=), *1.24x* at =p12= (=25.20 -> 20.34ms=, GC
+    =8.73 -> 5.45ms=, =cpuRatio=0.857=).
+  - =ht_graph_bfs_churn [p12]=: *1.13x* (=17.26 -> 15.31ms=,
+    =p999 3742 -> 2689us= [-28.1%]); =par_rest_alloc_m65536 [p12]=: *1.12x*
+    (=27.66 -> 24.64ms=); =ht_mpmc_pipeline=: *1.06x* at =p8= (=33.51 -> 31.62ms=),
+    *1.04x* at =p12= (=28.81 -> 27.70ms=, =cpuRatio=0.933=);
+    =ht_concurrent_kv_ycsb [p12]=: *1.04x* (=16.07 -> 15.48ms=,
+    =p999 4342 -> 3112us= [-28.3%], =cpuRatio=0.900=).
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 22 Gambit SMP (=.cache/tasks/wave22-profile/rust-vs-gambit-wave22/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - Wave 22 Gambit beats Rust across ALL 3 parallel topologies on both
+    =par_gc_pause_live_heap= (*0.9x* [p4], *0.7x* [p8], *0.9x* [p12]: 13.5ms vs
+    15.1ms) and =ht_graph_bfs_churn= (*0.7x* [p4], *0.6x* [p8], *0.9x* [p12]:
+    25.3ms vs 29.7ms), beats Rust on =par_sync_mailbox_cas= at =p4= (*0.5x*:
+    5.0ms vs 11.1ms) and =p8= (*0.8x*: 12.3ms vs 16.3ms, with =p12= down to
+    8.4ms — 3.6x faster than Wave 21's 30.3ms), reaches *1.1x* of Rust on
+    =ht_concurrent_kv_ycsb [p12]= (24.7ms vs 22.2ms), *1.4x* on
+    =par_alloc_gc_m65536 [p12]=, and narrows =ht_workstealing_dag [p12]= to
+    *2.4x* (24.9ms vs 10.4ms).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave22-gerbil-spot/=)*:
+  Clean =configure=, =prepare=, =boot-gxi=, and from-scratch =stage0= full
+  bootstrap build (=[*] Done=, =exit=0=) against final Wave 22
+  =unified-1d72c8cb-build=, plus =boot-gxi -:p4=
+  (=(GERBIL_W22_P4_OK #<processor #2>)=) and =boot-gxi -:p12= 12-thread SMP
+  smoke PASS (=(GERBIL_W22_P12_OK 506)=); original
+  =../gerbil-gambit-bootstrap-audit= verified completely unchanged (=0 dirty=).
+- *Cleanliness & Architectural Audits*: Zero plan-label hits (=WAVE22_PLAN_LABEL_HITS=0=)
+  across all added lines of all 13 modified =vendor/gambit= source files; all
+  Modern GC unittest suites pass; =sysml -strict -validate dev= zero errors.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.
