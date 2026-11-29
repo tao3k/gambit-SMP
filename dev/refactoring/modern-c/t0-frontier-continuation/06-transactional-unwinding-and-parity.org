@@ -894,3 +894,31 @@ lines =241-254=:
 - *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
   - *New all-time 12-core records*: =ht_fiber_fanout_100k= *1,899,011 fibers/s* (P50=521us, RSS=*49.2 MiB* vs Rust Tokio =63.8 MiB=), =effect_tail_resumptive= *79,986,669 ops/s* (P50=*62us*, P99=*562us*), =effect_oneshot_suspend= *17,510,579 ops/s* (P50=*21us*, P95=*58us*), =effect_generator_yield= *9,114,386 ops/s* (P50=*37us*), =fiber_select_4ch_fanin_64= *39.27 us / 64 msgs* (*1.63 M selects/s*), =fiber_spawn_inherited_ctx_batch64= *52.22 us / 64 fibers* (*1.23 M effectful fibers/s*).
   - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *174,825,175 ops/s* (P50=*30us*, P99=*123us*, new all-time record), =gerbil_tail_resumptive= *41,089,558 ops/s* (P50=*87us*), =gerbil_oneshot_suspend= *8,275,291 ops/s* (P50=*81us*), =gerbil_spawn_control= *101,061 spawns/s*.
+
+
+* 81. Stage M20 (Phase C73): Writer-Fair Lock-Free =fiber-rwlock= & Structured Parallel Combinators (=fiber-join-all= / =fiber-race=)
+
+** 81.1 Runtime Synchronization & Structured Combinator Deliverables
+1. *Writer-fair lock-free read-write lock (=fiber-rwlock= in =vendor/gambit/lib/gambit/fiber/{sync.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm}=)*:
+   - Exported =(make-fiber-rwlock)=, =(fiber-rwlock? obj)=, =(fiber-rwlock-try-read-lock! rw)=, =(fiber-rwlock-read-lock! rw)=, =(fiber-rwlock-read-unlock! rw)=, =(with-fiber-read-lock rw thunk)=, =(fiber-rwlock-try-write-lock! rw)=, =(fiber-rwlock-write-lock! rw)=, =(fiber-rwlock-write-unlock! rw)=, and =(with-fiber-write-lock rw thunk)=.
+   - *Single-word 128B-padded atomic state (=0=FREE=, =>0=readers=, =-1=writer=) + writer-fairness*: Uncontended readers acquire lock-free via =CAS(s -> s + 1)= iff =s >= 0 && waiting-writers == 0= (preventing writer starvation under continuous read load); uncontended writers acquire via =CAS(0 -> -1)=.
+   - *Dekker =seq_cst= wakeup dispatch (=%rw-dispatch-waiters!=)*: On last-reader exit (=1 -> 0=) or writer release (=-1 -> 0=) when =waiters-cnt > 0=, acquires =rw.lock= and hands off exclusively (=0 -> -1=) to the next queued writer first; if no writer waits, pops all queued readers, grants all =k= reader slots atomically via =CAS(s -> s + k)= (restoring queued readers under lock if a fast writer raced in), and broadcast-wakes all =k= readers simultaneously. Strict double-unlock and cross-unlock error guards plus =with-finally= exception-safe release.
+2. *Structured parallel combinators (=fiber-join-all= & =fiber-race= in =vendor/gambit/lib/gambit/fiber/sync.scm=)*:
+   - Exported =(fiber-join-all thunks)=: runs a proper list of thunks concurrently inside a structured =with-nursery= and returns results in exact input order; first error cancels all sibling fibers and propagates cleanly.
+   - Exported =(fiber-race thunks)=: runs a non-empty list of thunks concurrently inside a structured =with-nursery=, elects strictly one winning branch via atomic =CAS(won, 0 -> 1)=, stores the winning result, and immediately calls =(nursery-cancel! nurs)= to cancel losing siblings. Hedged-request resilient: an early failing branch does not abort healthy siblings; raises the first captured error only if every branch fails.
+3. *Tests (=vendor/gambit/lib/gambit/fiber/test/sync.scm=)*:
+   - Added 44 new assertions (total *358 / 358* in =gambit/fiber=): =fiber-rwlock= argument/double-unlock/cross-unlock validation, writer-fairness check (queued writer blocks new fast-path =try-read-lock!=), exception unwind release, 24-reader x 60 + 8-writer x 25 = 1,440-read / 200-write multi-core stress verifying =0= reader-writer overlaps and =0= torn reads, plus =fiber-join-all= ordering/error propagation and =fiber-race= fastest-win, hedged-error survival, and all-fail error propagation.
+
+** 81.2 3-Layer Formal Verification, Gates & Live 12-Core Telemetry
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_rwlock_and_race_smp.qnt=): 5/5 unit tests passed (=154 ms=) + *=10,000= traces / 12 steps, 0 violations* (=136 ms=, =seed=0x5fc882d53faa3511=).
+  - *Lean 4* (=models/lean4/FiberRwlockAndRaceRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=rw_read_lock_preserves_wf=, =rw_read_unlock_preserves_wf=, =rw_write_lock_preserves_wf=, =rw_write_unlock_preserves_wf=, =race_succeed_unique_winner_and_cancels=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-rwlock-and-race-smp/harness.c=): =0 of 26 failed= + *4/4 negative mutants caught* (=MUTANT_RW_ALLOW_READER_WITH_WRITER=, =MUTANT_RW_SKIP_DEKKER_UNLOCK=, =MUTANT_RW_STARVE_WRITER=, =MUTANT_RACE_TWO_WINNERS=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *358 / 358* (+44), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures, =106.0s=) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
+  - *Gambit-SMP*: =ht_fiber_fanout_100k= *1,504,438 fibers/s* (*+37.9% faster than live Rust Tokio* =1,090,844 tasks/s=, RSS=*49.2 MiB* vs =64.4 MiB=), =ht_effect_pingpong= *11,332,872 ops/s* (P99=*227us*, RSS=*31.2 MiB*, 51.5% lower than Rust Tokio, new record), =ht_generator_stream= *30,208,945 ops/s* (P50=*28us*, P99=*249us*, new single-item record), =ht_generator_stream_batch16= P50=*19us*, =lexa_cap_tail= *168,563,000 ops/s* (P99=*152us*, new record), =effect_generator_yield= *10,178,980 ops/s* (new record), =effect_tail_resumptive= *69,645,966 ops/s*, =effect_oneshot_suspend= *15,875,116 ops/s*.
+  - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *145,507,457 ops/s* (P50=*36us*, P99=*131us*), =gerbil_tail_resumptive= *48,237,328 ops/s*, =gerbil_oneshot_suspend= *9,448,447 ops/s* (P50=*85us*), =gerbil_spawn_control= *90,891 spawns/s*.
