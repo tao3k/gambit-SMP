@@ -38,6 +38,7 @@ CBMC_WAVE15_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave15_fill_rest
 CBMC_WAVE16_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave16_futex_mutex_rest_and_concurrent_pso.c"
 CBMC_WAVE17_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave17_futex_cond_gc_barrier_cas_and_steal_pso.c"
 CBMC_WAVE18_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mpmc_fast_major_gc_backoff_and_barrier_pso.c"
+CBMC_WAVE19_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave19_padded_srfi230_young_wb_lockfree_ffi_and_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -846,6 +847,46 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w18["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w18["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w18["unifiedMulticoreMatrixAndStress"]["passed"], 156)
+
+        # Wave 19 8-thread CBMC PSO weak-memory mutants + single-object 128-byte padded
+        # SRFI-230 atomics, forced-inline atomic-slot helpers, exact young-object write-barrier
+        # range filter, lock-free blocking-FFI idle-path gate, bounded peer-thief CAS retry,
+        # and shutdown/parallel-GC hardening
+        cbmc_w19 = CBMC_WAVE19_PATH.read_text()
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w19)
+            self.assertIn(macro, blueprint)
+
+        still_sweep_src = (ROOT / "vendor/gambit/lib/_mem/still-sweep.inc").read_text()
+        copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        os_io_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text()
+
+        self.assertIn("___ATOMIC_SLOT_ALWAYS_INLINE", rp_h)
+        for sym in ("wb_young_lo_", "wb_young_span_"):
+            self.assertIn(sym, ms_h)
+            self.assertIn(sym, rp_h)
+        self.assertIn("sync_ffi_gate_u32", life_h)
+        for sym in ("sync_ffi_gate_try_enter", "sync_ffi_gate_lock_and_drain", "___leave_blocking_ffi_nodrain"):
+            self.assertIn(sym, setup_src)
+        for sym in ("macro-raw-struct-fx-load", "macro-raw-struct-slot-cas!", "macro-raw-struct-fx-cas!"):
+            self.assertIn(sym, srfi230_src)
+        self.assertIn("___leave_blocking_ffi_nodrain", still_sweep_src)
+        self.assertIn("if(!vm || !vm->lifecycle)return 1;", still_sweep_src)
+        self.assertIn("___WORD_LOAD_RELAXED(&body[___STILL_DIRTY - ___STILL_BODY])", copy_res_src)
+        self.assertIn("parked_close", os_io_src)
+
+        w19 = receipt["verificationResults"]["wave19PaddedSrfi230YoungWbLockfreeFfiAndSteal"]
+        self.assertEqual(w19["cbmcWave19PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
+        self.assertEqual(w19["cbmcWave19PsoSafe"]["threads"], 8)
+        self.assertEqual(w19["cbmcWave19PsoSafe"]["totalChecks"], 23)
+        self.assertEqual(w19["cbmcWave19PsoSafe"]["failedChecks"], 0)
+        self.assertEqual(w19["cbmcWave19PsoMutants"]["killed"], 5)
+        self.assertEqual(w19["runtimeTsanQualification"]["passed"], 28)
+        self.assertEqual(w19["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w19["runtimeAsanUbsanQualification"]["passed"], 28)
+        self.assertEqual(w19["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w19["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w19["unifiedMulticoreMatrixAndStress"]["passed"], 160)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

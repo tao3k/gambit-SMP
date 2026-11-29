@@ -2496,3 +2496,168 @@ and adding *16-worker (=p8=)* native ASan+UBSan and TSan qualification:
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 23. Wave 19: Single-Object 128-Byte Padded SRFI-230 Atomics, Forced-Inline Atomic-Slot Helpers, Exact Young-Object Write-Barrier Range Filter, Lock-Free Blocking-FFI Idle-Path Gate, Bounded Peer-Thief Retry, and Shutdown/Parallel-GC Hardening
+
+** 23.1 Post-Wave-18 Flamegraph & Disassembly Evidence
+Post-Wave-18 =sample= flamegraphs and ARM64 disassembly identified five remaining
+structural overhead and correctness targets across =srfi/230=, =gambit/concurrent=,
+the generational write barrier, and blocking-FFI / shutdown lifecycle transitions:
+1. *Two-Hop Nested-Vector SRFI-230 Atomic Containers & Outlined Atomic Helpers*:
+   SRFI-230 =atomic-flag=, =atomic-box=, and =atomic-fxbox= allocated a 16-word
+   nested vector inside field 0 of the structure (2 heap objects + 2-hop pointer
+   dereference per op), and =___gc_atomic_slot_{load,store_release,exchange,cas}=
+   in =runtime_protocols.h.in= lacked =always_inline=, leaving outlined =bl= calls
+   and cold error-path frames on hot paths.
+2. *Cross-Processor Peer Young-Object Write-Barrier Slow-Path Overhead*:
+   Cross-processor stores into shared young movable/still objects (such as
+   256-word MPMC =lf-queue= segment =slots= and 4096-word young-still =ct-table=
+   bucket arrays) missed the local-nursery range check and fell through to
+   =___gc_write_barrier_slow_val= on every store.
+3. *Global =SYNC_PART_LOCK= Contention on Idle Blocking-FFI Park/Unpark &
+   SMP Shutdown/Drain Races*:
+   Every =___enter_blocking_ffi= / =___leave_blocking_ffi= acquired global
+   =SYNC_PART_LOCK= even when no =sync_op= was active. In addition, 12-processor
+   stress uncovered (a) a 3-way cyclic deadlock across =___device_close= /
+   =___device_select= / STW GC barrier, (b) a nested STW GC early-return stall in
+   =___lifecycle_drain= when =q->draining == 1=, (c) a shutdown =SIGSEGV= when
+   =___device_close= -> =___leave_blocking_ffi= invoked =___lifecycle_drain= after
+   =lifecycle_dispose(vm)= nulled =vm->lifecycle=, and (d) a pre-existing parallel
+   minor-GC TSan data race between plain =___STILL_DIRTY= reads in
+   =copy-reservations.inc= / =generational.inc= and concurrent atomic
+   =major_shade_mature_still_q= shading.
+4. *Peer-Thief CAS Contention in Chase-Lev =ws-deque-try-steal!=*:
+   On a peer-thief CAS loss while =t < b=, =%ws-steal-raw!= immediately returned
+   to the outer Scheme caller instead of doing a single bounded relaxed retry.
+
+** 23.2 Bounded 8-Thread CBMC (=--sat-solver cadical --mm pso=) Verification
+Model: =dev/refactoring/modern-c/models/cbmc/wave19_padded_srfi230_young_wb_lockfree_ffi_and_steal_pso.c=
+(8-thread PSO dispatcher =T0..T7= covering Protocol A lock-free =sync_ffi_gate_u32=
+coexistence with =SYNC_PART_LOCK= and 2 competing coordinators, Protocol B exact
+young-object write-barrier range filter =wb_young_lo_= / =wb_young_span_= across
+STW promotion epochs, and Protocol C single-object padded atomic-box publish +
+bounded 2-attempt Chase-Lev peer-thief CAS retry).
+- *Baseline Safe Model*: =cbmc --sat-solver cadical --mm pso --bounds-check --signed-overflow-check --unwind 2=
+  -> =exit=0=, *0 of 23 failed (1 iterations) — VERIFICATION SUCCESSFUL* (=77.01s=).
+- *Mutation-Killer Suite (5/5 killed, =exit=10=)*:
+  - =-DMUTANT_1= (=3/23 failed=, =7.95s=): =sync_op_enter= skips draining in-flight
+    =sync_ffi_gate_u32= fast transitions -> inconsistent parked snapshot.
+  - =-DMUTANT_2= (=2/23 failed=, =74.89s=): =___leave_blocking_ffi= fast path
+    drops =satb_active= adoption on unpark -> missed Concurrent SATB marking.
+  - =-DMUTANT_3= (=1/23 failed=, =62.86s=): STW GC fails to clear =wb_young_span_=
+    on promotion -> missed mature->young card mark.
+  - =-DMUTANT_4= (=1/23 failed=, =67.54s=): =wb_young_lo_= / =wb_young_span_=
+    cached while =local_young_escaped_ == 0= -> unrecorded local nursery escape.
+  - =-DMUTANT_5= (=3/23 failed=, =70.77s=): Padded atomic-box / Chase-Lev push
+    drops PSO release fence -> uninitialized payload read.
+
+** 23.3 Native Runtime Implementation (Zero Plan Labels in =vendor/gambit=)
+Implemented across 12 native =vendor/gambit= source files:
+1. =vendor/gambit/lib/srfi/230/230.scm=: Single-object 16-field (144-byte,
+   128B+ cache-line padded) =atomic-flag=, =atomic-box=, and =atomic-fxbox=
+   embedding the atomic slot directly at field 0 (=&___BODY_AS(___ARG1, ___tSTRUCTURE)[1]=),
+   direct 1-hop =macro-raw-struct-*= macros (with =##unchecked-structure-cas!=
+   interpreted fallback), 2-arg cold type-error helpers, preserving
+   =(define fence-scratch (##make-vector 16 0))=. ARM64 disassembly of
+   =230@gambit409008@C/230.o1= confirms =0= =group_demand_commit= calls and =0=
+   outlined =bl ___gc_atomic_slot_*= calls (=atomic-fxbox-ref= hot path is 2
+   ARM64 instructions).
+2. =vendor/gambit/include/_gambit/runtime_protocols.h.in=: Added
+   =___ATOMIC_SLOT_ALWAYS_INLINE= (=static inline __attribute__((always_inline))=
+   under =__GNUC__ && __OPTIMIZE__ && !CBMC=) on all 4 =___gc_atomic_slot_*=
+   helpers (=0= outlined =bl= calls in both =230.o1= and =concurrent.o1=), and
+   added the =a - ___ps->mem.wb_young_lo_ >= ___ps->mem.wb_young_span_= fast
+   skip guard to all 8 generational slow-call sites.
+3. =vendor/gambit/include/_gambit/memory_state.h.in=,
+   =vendor/gambit/lib/_mem/generational.inc=,
+   =vendor/gambit/lib/_mem/memory-lifecycle.inc=,
+   =vendor/gambit/lib/_mem/local-nursery.inc=: Added =wb_young_lo_= and
+   =wb_young_span_= to =___pstate_mem=, exact young-object range filter in
+   =___GC_WRITE_BARRIER= / =___GC_WRITE_BARRIER_ALWAYS= (keeping SATB completely
+   independent), reset at all 5 =wb_last_card_lo_ = 0= sites (pstate init, STW GC
+   end, all 3 local nursery GC exits), and lock-free population of proven young
+   movable / young-still object body bounds strictly when
+   =___ps->mem.local_young_escaped_ != 0=.
+4. =vendor/gambit/lib/lifecycle.h= & =vendor/gambit/lib/setup.c=: Added
+   128-byte isolated =___VOLATILE uint32_t sync_ffi_gate_u32=, made
+   =sync_parked_count= and =sync_parked= volatile/atomic (=SYNC_PARKED_*=),
+   implemented lock-free idle-path fast park/unpark in =___enter_blocking_ffi=
+   and =___leave_blocking_ffi_nodrain= / =___leave_blocking_ffi= with
+   =sync_ffi_gate_lock_and_drain= / =sync_ffi_gate_unlock=, and guarded
+   =___leave_blocking_ffi= with =was_parked && ffi_park_depth == 0 && lifecycle != NULL=
+   so teardown calls after =lifecycle_dispose(vm)= never dereference NULL.
+5. =vendor/gambit/lib/os_io.c=, =vendor/gambit/lib/_mem/still-sweep.inc=,
+   =vendor/gambit/lib/_mem/copy-reservations.inc=: Parked =___device_close=
+   around =device_select_mutex= / =___CONDVAR_WAIT= to break the 3-way close/select/GC
+   deadlock; parked =___lifecycle_drain= before setting =q->draining = 1=,
+   unparked via =___leave_blocking_ffi_nodrain= before mutating =q->words= /
+   reclaiming, and guarded =!vm || !vm->lifecycle= + slot bounds; upgraded 3
+   parallel minor-GC =___STILL_DIRTY= reads in =copy-reservations.inc= and
+   =generational.inc= to =___WORD_LOAD_RELAXED= to eliminate the concurrent
+   =major_shade_mature_still_q= TSan race.
+6. =vendor/gambit/lib/gambit/concurrent/concurrent.scm=: Added bounded 2-attempt
+   peer-thief CAS retry in =%ws-steal-raw!= (zero barriers on empty peek; single
+   =___CPU_RELAX()= + second CAS attempt only on CAS loss while =t < b=).
+
+** 23.4 4-Track Qualification, Interleaved LBO, Rust-vs-Gambit & Flamegraph Results
+- *Track A — Unified Matrix + Stress + Official Stdlib (=.cache/tasks/wave19-profile/track_a_summary.json=)*:
+  - *160/160 PASS* (=100/100= =run-multicore-suite.py= + =60/60= adversarial
+    =amp4= and =wave6..19= across =p1, p4, p8, p12=).
+  - *50/50 PASS* stress repeats (=amp4[p8]= =10/10=, =wave19[p8]= =5/5=,
+    =wave19[p12]= =5/5=, =c14[p8]= =20/20=, =c8[p8]= =5/5=, =c8[p12]= =5/5=).
+  - *Official Stdlib*: =srfi/230= *121/121 PASS* across =p1, p4, p8, p12=;
+    =gambit/concurrent= *79/79 PASS* across =p1, p4, p8, p12=, plus *100/100*
+    consecutive =gambit/concurrent[p12]= shutdown-race stress PASS (=0= failures).
+- *Track B — Native Apple Clang 21 ASan+UBSan (=.cache/tasks/wave19-profile/runtime_asan_ubsan_w19_results.json=)*:
+  - *28/28 PASS, 0 ASan errors, 0 UBSan errors* (including 16-worker =wave19/18/17/16[p8]=),
+    plus official =srfi/230= (=121/121=) & =gambit/concurrent= (=79/79=) at =p4=
+    and =p8= (*4/4 PASS, 0/0*), plus *30/30* =gambit/concurrent[p12]= PASS (=0/0=).
+- *Track C — Native Apple Clang 21 TSan (=.cache/tasks/wave19-profile/runtime_tsan_w19_results.json=)*:
+  - *28/28 PASS, 0 TSan warnings* (including 16-worker =wave19/18/17/16[p8]=),
+    plus official =srfi/230= & =gambit/concurrent= at =p4= and =p8= (*4/4 PASS,
+    0 warnings*), bonus =c8[p4]= (*0 warnings*), *5/5* =wave7[p4]= (*0 warnings*),
+    and *5/5* =gambit/concurrent[p8]= (*0 warnings*).
+- *Post-Wave-19 Binary & 3-Second =sample= Flamegraph Confirmation (=.cache/tasks/wave19-profile/sample_w19_summary.json=)*:
+  - =230.o1= and =concurrent.o1=: *0* outlined =___gc_atomic_slot_*= calls and
+    *0* =group_demand_commit= calls; *0* =___gc_atomic_slot_*= samples across all
+    8 workloads.
+  - =par_oldgen_churn_live=: =___gc_write_barrier_slow_val= *209 -> 0 (-100.0%)*
+    at =p12= and *34 -> 0 (-100.0%)* at =p8=.
+  - =ht_mpmc_pipeline [p12]=: =lf-queue-try-dequeue!= *3,759 -> 1,748 (-53.5%)*.
+  - =ht_workstealing_dag [p12]=: =ws-deque-try-steal!= *3,222 -> 2,616 (-18.8%)*.
+  - =par_sync_mailbox_cas [p12]=: =___H_cas_2d_inc_21_= *4,763 -> 1,549 (-67.5%)*
+    and =___gc_write_barrier_slow_val= *464 -> 242 (-47.8%)*.
+- *5-Pair Interleaved A/B LBO (=wave18-pre19-build= vs =unified-1d72c8cb-build=, =.cache/tasks/wave19-profile/lbo_wave19_results.json=)*:
+  - =ht_workstealing_dag=: *2.49x* at =p12= (=299.33 -> 120.20ms=, =p999 25428 -> 14923us=,
+    =cpuRatio=0.849=), *2.36x* at =p4= (=59.96 -> 25.40ms=, GC =9.48 -> 3.71ms=).
+  - =ht_mpmc_pipeline=: *1.64x* at =p12= (=92.18 -> 56.28ms=, GC =46.10 -> 30.45ms=,
+    =p999 62207 -> 43983us=), *1.31x* at =p8= (=69.73 -> 53.29ms=, =p50 28778 -> 19029us=,
+    =cpuRatio=0.800=).
+  - =par_rest_alloc_m65536=: *1.43x* at =p12= (=89.53 -> 62.66ms=, GC =24.96 -> 11.01ms=),
+    *1.22x* at =p1=, *1.10x* at =p4=, *1.03x* at =p8=.
+  - =par_alloc_gc_m65536=: *1.34x* at =p12= (=35.17 -> 26.18ms=, GC =6.33 -> 4.28ms=),
+    *1.14x* at =p8= (=42.96 -> 37.76ms=, GC =15.41 -> 7.06ms=).
+  - =ht_graph_bfs_churn=: *1.13x* at =p12= (=49.23 -> 43.68ms=), *1.18x* at =p4=.
+  - =ht_concurrent_kv_ycsb=: *1.10x* at =p12= (=46.17 -> 41.79ms=, GC =22.09 -> 15.16ms=).
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 19 Gambit SMP (=.cache/tasks/wave19-profile/rust-vs-gambit-wave19/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - At =p12=, Wave 19 Gambit matches or beats Rust on *4/10* workloads:
+    =par_gc_pause_live_heap= *0.5x* (=12.3ms vs 22.4ms=, scaling *9.67x*, GC =5.6%=),
+    =par_alloc_gc_m65536= *0.8x* (=13.1ms vs 17.3ms=, scaling *5.27x*),
+    =ht_graph_bfs_churn= *0.9x* (=27.2ms vs 31.0ms=, *115.66M ops/s*), and
+    =ht_concurrent_kv_ycsb= *1.0x* (=30.3ms vs 31.1ms=, *16.25M ops/s*, =p50 29.0us vs 45.6us=,
+    RSS =32.7 vs 68.5 MiB=).
+  - Additional multicore Rust wins: =par_sync_mailbox_cas [p8]= *0.6x* (=11.9ms vs 20.1ms=),
+    =par_oldgen_churn_live [p4]= *0.9x* (=14.3ms vs 15.6ms=), =par_alloc_gc_m65536 [p4/p8]= *0.6x/0.8x*;
+    =ht_workstealing_dag= narrowed to *2.6x* at =p8= (=24.1ms vs 9.1ms=) and *3.7x* at =p12= (=35.9ms vs 9.6ms=).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave19-gerbil-spot/=)*:
+  Clean =prepare=, =boot-gxi=, and from-scratch =stage0= full bootstrap build
+  (=[*] Done=, =exit=0=) against final Wave 19 =unified-1d72c8cb-build=, plus
+  =GAMBOPT=p4= and =GAMBOPT=p12= 16-worker smoke PASS
+  (=(GERBIL_W19_OK 16 32256000)=); original =../gerbil-gambit-bootstrap-audit=
+  verified completely unchanged.
+- *Cleanliness & Architectural Audits*: Zero plan-label hits across all added
+  lines of all 12 modified =vendor/gambit= source files; all 5 Modern GC unittest
+  suites pass (*30/30 OK*); =sysml -strict -validate dev= zero errors.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.
