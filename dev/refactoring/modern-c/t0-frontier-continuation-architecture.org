@@ -3461,3 +3461,34 @@ A combined isolation audit of =(gambit parallel)= futures/work-stealing pools an
     =gen_two_phase_winding_step= *0.174 Mops/s*,
     =composable_fast_replay= *0.435 Mops/s*,
     =tail_perform_in_prompt= *0.360 Mops/s*.
+
+
+* 64. Phase C58: Transactional Exception Unwinding, Strict LIFO Cleanup & Test Suite Modularization
+
+** 64.1 Live Semantic Bugs Closed
+1. *Premature prompt/mark/handler destruction before inner =dynamic-wind= =after=-thunks on escaping exceptions (=srfi/226/unwind.scm=)*:
+   - Previously, =%mc-unwind-and-raise!= popped =st.mc=, =st.marks=, =st.barriers=, and =st.handlers= and invoked =unwind-hooks= *before* calling =(target-eh exc)=. Whenever an escaping =with-exception-catcher= outside a prompt caught an exception raised inside an inner =dynamic-wind=, the =after=-thunk executed with its enclosing prompt, continuation marks, and effect handlers already erased (=current-continuation-marks= returned =#f=, =continuation-prompt-available?= returned =#f=, =(perform eff)= raised ="perform: unhandled effect"=, =(abort-current-continuation pt ...)= crashed with ="no prompt found for tag"=, and outer =with-finally= ran *before* inner =dynamic-wind= =after=-thunks in backwards order).
+2. *Premature tail-handler & tail-capability teardown before inner =dynamic-wind= =after=-thunks (=effect/handler.scm=, =effect/capability.scm=)*:
+   - =with-handler ((tail: ...))= and =call-with-tail-capability= popped their handler frame / invalidated =live-box= before delegating to an escaping =cur-eh=, causing inner =dynamic-wind= =after=-thunks to fail with ="perform: unhandled effect"= or ="perform-cap: capability handler no longer active"=.
+3. *Unified Fix — Transactional Exception Unwinding & Strict LIFO Cleanup (=srfi/226/unwind.scm=, =srfi/226/226#.scm=, =srfi/226/_internal#.scm=, =effect/handler.scm=, =effect/capability.scm=, =fiber/spawn.scm=, =fiber/nursery.scm=, =parallel/combinators.scm=)*:
+   - Added =%mc-unwind-dw-to!=, =%mc-escaping-eh?= (O(1) closure-code predicate recognizing Gambit's built-in =with-exception-catcher= and chained escaping cleanup wrappers), and =%mc-make-cleanup-eh= in =srfi/226/unwind.scm= (exported via =srfi/226/226#.scm= along with =%mc-eh-trampoline-prev=).
+   - In =%mc-unwind-and-raise!=: when =target-eh= is escaping and =cur-dw= is deeper than =f-dw=, defer scope pop and run =%mc-unwind-dw-to! cur-dw f-dw= first so every inner =dynamic-wind= =after=-thunk executes under its full live prompt/marks/handlers/capabilities (enabling =abort-current-continuation= recovery inside =after=-thunks), then pop =f=, invoke =(reverse next-hooks)= in strict innermost-first LIFO order, and delegate to =target-eh=. Continuable =with-exception-handler= (=escaping == #f=) remains untouched (zero premature =after=-thunk or =finally= runs).
+   - Adopted =%mc-make-cleanup-eh= in =effect/handler.scm= (tail handler install & dispatch), =effect/capability.scm= (=call-with-tail-capability= & cross-scope =perform-cap=), and =fiber/spawn.scm= (=with-finally=), =fiber/nursery.scm= (=with-nursery=), and =parallel/combinators.scm= (=%with-fork-join-guard=), with a zero-=macro-dynamic-bind= fast path when enclosed by an escaping prompt trampoline.
+4. *Test Suite Modularization (=fiber/test/=, =parallel/test/=)*:
+   - Split monolithic =lib/gambit/fiber/test/test.scm= (2,408 lines) into 6 thematic modules (=core.scm=, =channels.scm=, =oneshot-stack.scm=, =wakeup-and-bridge.scm=, =cleanup.scm=, =nursery-lifecycle.scm=) plus a 29-line index =test.scm= and updated =lib/gambit/fiber/makefile=.
+   - Split =lib/gambit/parallel/test/test.scm= (950 lines) into 3 thematic modules (=deque-pool.scm=, =lifecycle.scm=, =continuations.scm=) plus a 32-line index =test.scm= and updated =lib/gambit/parallel/makefile=.
+
+** 64.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=transactional_exc_unwind_lifo_smp.qnt=): 5/5 unit tests passed (=107 ms=) + *=10,000= traces / 12 steps, 0 violations* (=489 ms=, =seed=0x61df0dcd0710f7cd=).
+  - *Lean 4* (=TransactionalExcUnwindLifoRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=escaping_eh_with_inner_dw_keeps_scope_live_during_after=, =escaping_eh_strict_lifo_dw_before_finally=, =after_abort_to_enclosing_prompt_succeeds=, =continuable_eh_never_unwinds_inner_dw=, =escaping_cleanup_wrapper_preserves_escaping_predicate=).
+  - *CBMC =--mm pso=* (=transactional-exc-unwind-lifo-smp/harness.c=): =0 of 22 failed= + *4/4 negative mutants caught* (=MUTANT_POP_PROMPT_BEFORE_DW_AFTER=, =MUTANT_POP_TAIL_BEFORE_DW_AFTER=, =MUTANT_WRAPPER_HIDES_ESCAPING_FLAG=, =MUTANT_UNWIND_DW_ON_CONTINUABLE_EH=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"=, =##build-module "effect"=, =##build-module "fiber"= & =##build-module "parallel"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *300 / 300* (+8), =effect= *670 / 670* (+8), =fiber= *164 / 164* (+8), =parallel= *225 / 225*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *80 / 80* =p=12= stress runs (=20x srfi/226= + =20x effect= + =20x fiber= + =20x parallel=).
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =with_finally_in_prompt_catcher= *1.198 Mops/s*,
+    =with_finally_bare= *1.060 Mops/s*,
+    =tail_cap_install_perform= *1.449 Mops/s*,
+    =tail_handler_install_perform= *0.539 Mops/s*.
