@@ -464,8 +464,8 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
 | *Brachthäuser et al.* (Effekt) & *Ma et al.* (Lexa) | OOPSLA '20--'24 | Lexical effect capabilities & O(1) direct dispatch | *Done* (tail/suspend capabilities, C58 transactional unwind, C59 =call/1cc= deactivation) | Quint + Lean 4 + CBMC PSO (C44, C58, C59) |
 | *Marc Nieper-Wißkirchen* — SRFI 226 | SRFI '22--'23 | Unified prompts, barriers, =call/1cc=, marks, =dynamic-wind=, exceptions | *Done* (C51 pre-CAS =call/1cc=, C57 two-phase winding guard, C58--C60 transactional unwind & native barriers, Gerbil C51 sync) | Quint + Lean 4 + CBMC PSO (C51--C60) |
 | *Hillerström, Lindley et al.* — WasmFX & *Iris-WasmFX* | OOPSLA '23 / PLDI '26 | First-class linear stack switching & modular separation-logic reasoning | *Done* (runtime 4-op linear ABI + fault-safe =resume= + Phase C61 =call-in-continuation= / =resume-with-exception= / =resume-with-thunk= across Gambit & Gerbil) | Quint + Lean 4 + CBMC PSO (C56--C61) |
-| *Affect* (POPL '25) & *Modal Effect Types / Rows & Capabilities* (OOPSLA '25 / POPL '26) | POPL '25 / OOPSLA '25 / POPL '26 | Affine one-shot safety with mutable state & capability-scoped modal regions | *In Progress* (runtime affine CAS + capability liveness done; next: scoped capability-region cross-thread transfer & affine audits) | Quint + Lean 4 + CBMC PSO (C51, C59) |
-| *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *In Progress* (C58--C59 fork-join & nursery guards done; next: parallel handler-scope propagation & structured cancellation across work-stealing pools) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59) |
+| *Affect* (POPL '25) & *Modal Effect Types / Rows & Capabilities* (OOPSLA '25 / POPL '26) | POPL '25 / OOPSLA '25 / POPL '26 | Affine one-shot safety with mutable state & capability-scoped modal regions | *Done* (Phase C62: O(1) =#(live? owner-tc outer-handlers)= modal region confinement, cross-thread/cross-fiber rejection, same-fiber migration & affine =restore= ownership transfer across Gambit & Gerbil) | Quint + Lean 4 + CBMC PSO (C51, C59, C62) |
+| *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *Next (Phase C63)* (C58--C59 fork-join & nursery guards done; next: read-only/=tail:= handler & mark scope propagation across =parallel-vector-map= / =parallel-for-each= / =parallel-reduce= workers, closing live probe =M3=) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59) |
 
 
 * 68. Phase C61: SRFI-226 =call-in-continuation=, WasmFX/OCaml-5 =resume-with-exception= / =resume-with-thunk= & Gerbil =:std/control= Native Barrier Parity
@@ -495,3 +495,32 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
     =resume_with_exception_caught= *0.336 Mops/s*,
     =resume_with_thunk_multishot= *0.226 Mops/s*,
     =call_in_cont_composable= *0.096 Mops/s*.
+
+
+* 69. Phase C62: Modal Capability Region Confinement (Affect / Modal Capabilities) & Strict LIFO Resumed Guard Unwinding
+
+** 69.1 Live Semantic & Concurrency Bugs Closed
+1. *Cross-thread & cross-fiber =call-with-tail-capability= region escape (=M1a=, =M1e=, =effect/capability.scm=)*:
+   - Previously, =call-with-tail-capability= stored only =(cons #t outer-handlers)= without verifying the owning thread/fiber control state. Passing a live tail capability to a foreign OS thread or child fiber allowed the foreign thread to invoke =perform-cap= and install the creator's =outer-handlers= onto the foreign thread's =st.handlers= stack.
+   - *Fix*: Replaced =live-box= with a 3-slot modal region metadata vector =#(live? owner-tc outer-handlers)= initialized with =(%tc-fast)=. =perform-cap= checks =(and (##vector-ref meta 0) (eq? st (##vector-ref meta 1)))= in O(1): foreign OS threads and spawned child fibers have distinct =%tc-state= identities and are strictly rejected, same-fiber carrier migrations retain identical =%fk-tc= and succeed seamlessly, and suspending/resuming a continuation across threads transfers exclusive ownership atomically via the guard frame's ='restore= hook (matching *Affect* POPL '25 & *Modal Effect Types / Rows & Capabilities* OOPSLA '25 / POPL '26).
+2. *Gerbil =:std/control= zombie tail capabilities (=M1c=, =gerbil-smp/src/std/control/effect.ss=)*:
+   - Previously, Gerbil's =call-with-tail-capability= created an unguarded closure with no region deactivation, no =owner-tc= check, and no outer-handler scope isolation, leaving leaked capabilities permanently live after scope exit.
+   - *Fix*: Upgraded Gerbil's =call-with-tail-capability= and =%perform-cap-dispatch= to full 3-slot =#(live? owner-tc outer-handlers)= region confinement with deactivation on normal return and escaping exceptions plus creation-site handler scope isolation.
+3. *Resumed =with-finally= / =with-nursery= / =%with-fork-join-guard= LIFO reversal (=M2=, =srfi/226/unwind.scm=, =fiber/spawn.scm=, =fiber/nursery.scm=, =parallel/combinators.scm=)*:
+   - When a cleanup guard was captured under a non-escaping top-level exception handler and later resumed (via =resume= / =resume-with-exception=) under an escaping =with-exception-catcher=, its fallback exception handler pushed a level-2 =dynamic-wind= *inside* inner =dynamic-wind= frames, reversing LIFO cleanup to =(inner-wf inner-dw)=.
+   - *Fix*: Added =%mc-trampoline-escaping?= (exported via =srfi/226/226#.scm=) so all three cleanup guards detect escaping resumption targets at raise time and delegate directly to =%mc-unwind-and-raise!=, preserving strict LIFO =(inner-dw inner-wf)= while keeping continuable =with-exception-handler= untouched.
+
+** 69.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/modal_capability_region_and_lifo_resume_smp.qnt=): 5/5 unit tests passed (=105 ms=) + *=10,000= traces / 12 steps, 0 violations* (=1607 ms=, =seed=0xfb72d39552f3f53e=).
+  - *Lean 4* (=models/lean4/ModalCapabilityRegionAndLifoResumeRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=cross_thread_tail_cap_perform_strictly_rejected=, =use_after_exit_tail_cap_strictly_rejected=, =same_fiber_migration_preserves_owner_tc_access=, =affine_suspend_restore_transfers_exclusive_owner_tc=, =resumed_with_finally_under_escaping_catcher_preserves_strict_lifo=).
+  - *CBMC =--mm pso=* (=verification/cbmc/modal-capability-region-lifo-smp/harness.c=): =0 of 7 failed= + *4/4 negative mutants caught* (=MUTANT_CAP_NO_OWNER_TC_CHECK=, =MUTANT_CAP_ZOMBIE_AFTER_EXIT=, =MUTANT_CAP_LIVE_DURING_SUSPEND=, =MUTANT_RESUMED_WF_PUSHES_INNER_DW_BEFORE_UNWIND=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module= for =srfi/226=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *693 / 693* (+4), =fiber= *171 / 171* (+3), =parallel= *229 / 229*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, =326.5s=, 0 failures) + *80 / 80* =p=12= stress runs (=20x= each of 4 modules, =200.0s=, 0 hangs).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =tail_cap_modal_perform= *1.779 Mops/s*,
+    =tail_cap_modal_install_perform_prompt= *1.296 Mops/s*,
+    =with_finally_bare_pure_fiber= *0.754 Mops/s*.
