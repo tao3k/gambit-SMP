@@ -463,6 +463,35 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
 | *Xie & Leijen* — Koka Evidence Passing & Resource Finalization | ICFP '21 / MSR '21--'24 | Zero-capture =tail:= fast path, deep-handler scope isolation, strict LIFO =finally= | *Done* (C52 scope isolation, C58 transactional LIFO unwind, C59 empty-=st.mc= guards, Gerbil C52 sync) | Quint + Lean 4 + CBMC PSO (C39, C52, C58, C59) |
 | *Brachthäuser et al.* (Effekt) & *Ma et al.* (Lexa) | OOPSLA '20--'24 | Lexical effect capabilities & O(1) direct dispatch | *Done* (tail/suspend capabilities, C58 transactional unwind, C59 =call/1cc= deactivation) | Quint + Lean 4 + CBMC PSO (C44, C58, C59) |
 | *Marc Nieper-Wißkirchen* — SRFI 226 | SRFI '22--'23 | Unified prompts, barriers, =call/1cc=, marks, =dynamic-wind=, exceptions | *Done* (C51 pre-CAS =call/1cc=, C57 two-phase winding guard, C58--C60 transactional unwind & native barriers, Gerbil C51 sync) | Quint + Lean 4 + CBMC PSO (C51--C60) |
-| *Hillerström, Lindley et al.* — WasmFX & *Iris-WasmFX* | OOPSLA '23 / PLDI '26 | First-class linear stack switching & modular separation-logic reasoning | *In Progress* (runtime 4-op linear ABI + fault-safe =resume= done; next: =call-in-continuation= / =resume-with-exception= throw-into-continuation primitive) | Quint + Lean 4 + CBMC PSO (C56--C60) |
+| *Hillerström, Lindley et al.* — WasmFX & *Iris-WasmFX* | OOPSLA '23 / PLDI '26 | First-class linear stack switching & modular separation-logic reasoning | *Done* (runtime 4-op linear ABI + fault-safe =resume= + Phase C61 =call-in-continuation= / =resume-with-exception= / =resume-with-thunk= across Gambit & Gerbil) | Quint + Lean 4 + CBMC PSO (C56--C61) |
 | *Affect* (POPL '25) & *Modal Effect Types / Rows & Capabilities* (OOPSLA '25 / POPL '26) | POPL '25 / OOPSLA '25 / POPL '26 | Affine one-shot safety with mutable state & capability-scoped modal regions | *In Progress* (runtime affine CAS + capability liveness done; next: scoped capability-region cross-thread transfer & affine audits) | Quint + Lean 4 + CBMC PSO (C51, C59) |
 | *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *In Progress* (C58--C59 fork-join & nursery guards done; next: parallel handler-scope propagation & structured cancellation across work-stealing pools) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59) |
+
+
+* 68. Phase C61: SRFI-226 =call-in-continuation=, WasmFX/OCaml-5 =resume-with-exception= / =resume-with-thunk= & Gerbil =:std/control= Native Barrier Parity
+
+** 68.1 Architecture & Primitives Added
+1. *SRFI-226 §5.4 =call-in-continuation= (=vendor/gambit/lib/srfi/226/{226#.scm,226.sld,_internal#.scm,cont.scm}=)*:
+   - Evaluates =(thunk)= in tail position inside =k='s restored dynamic extent (prompts, marks, handlers, =dynamic-wind= extents) via =##continuation-graft= across composable, non-composable, atomic one-shot (=call/1cc=, =call-with-one-shot-composable-continuation=), promoted multi-shot, and raw Gambit =##continuation?= objects.
+   - Enforces Phase C51 pre-CAS barrier and target-prompt validation (rejected invocations never burn a live one-shot continuation), zero-leak consumed-slot clearing, Phase C57 two-phase split winding guards, and 0/1/N multiple return values.
+2. *Iris-WasmFX (=resume_throw=) / OCaml 5 (=discontinue=) Primitives (=vendor/gambit/lib/gambit/effect/{effect#.scm,effect.sld,_internal#.scm,resume.scm}=)*:
+   - Added =resume-with-thunk= and =resume-with-exception= backed by =%resume-checked-thunk=.
+   - Resumes any one-shot or promoted multi-shot =EffectContinuation= by running =(thunk)= / =(raise exc)= directly inside the suspended computation's dynamic extent so inner =dynamic-wind= =after=-thunks, continuation marks, and inner catchers execute transactionally, while uncaught exceptions unwind the handler frame cleanly back to the caller with zero leaked frames and strict single-consumption CAS (=LIVE -> CONSUMED=) + slot clearing (and slot preservation on =MULTISHOT_COW=).
+3. *Gerbil-SMP =:std/control= Parity (=.data/worktrees/gerbil-smp/src/std/control/{prompt.ss,effect.ss,api.ss}= + =control-test.ss=)*:
+   - Upgraded Gerbil's =call-with-continuation-barrier= from =dynamic-wind= to a native non-=dynamic-wind= transactional barrier frame (closing the Phase C60 duplicate-push and before-thunk barrier bypass bugs in Gerbil as well).
+   - Added and exported =call-in-continuation=, =resume-with-thunk=, and =resume-with-exception= with sharded weak-table thunk dispatch and full pre-CAS one-shot validation.
+
+** 68.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/call_in_continuation_and_resume_throw_smp.qnt=): 5/5 unit tests passed (=158 ms=) + *=10,000= traces / 12 steps, 0 violations* (=376 ms=, =seed=0x7d83240905c6db3e=).
+  - *Lean 4* (=models/lean4/CallInContinuationAndResumeThrowRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=call_in_cont_precheck_reject_never_burns_oneshot=, =call_in_cont_oneshot_exclusive_and_clears_slots=, =resume_with_exception_caught_inside_runs_in_target_extent=, =resume_with_exception_uncaught_runs_inner_cleanup_and_restores_caller=, =resume_with_exception_on_promoted_multishot_preserves_slots=).
+  - *CBMC =--mm pso=* (=verification/cbmc/call-in-continuation-resume-throw-smp/harness.c=): =0 of 11 failed= + *4/4 negative mutants caught* (=MUTANT_CALL_IN_CONT_CAS_BEFORE_PRECHECK=, =MUTANT_RESUME_THROW_DOUBLE_WIN=, =MUTANT_RESUME_THROW_LEAKS_SLOTS_ON_CONSUME=, =MUTANT_RESUME_THROW_SKIPS_INNER_CLEANUP=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"= & =##build-module "effect"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335* (+9), =effect= *689 / 689* (+9).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, =616.4s=, 0 failures) + *40 / 40* =p=12= stress runs (=20x srfi/226= in =83.9s= + =20x effect= in =126.3s=, =210.1s= total).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =resume_with_exception_caught= *0.336 Mops/s*,
+    =resume_with_thunk_multishot= *0.226 Mops/s*,
+    =call_in_cont_composable= *0.096 Mops/s*.
