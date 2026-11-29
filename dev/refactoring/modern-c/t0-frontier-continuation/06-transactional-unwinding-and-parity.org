@@ -810,3 +810,34 @@ lines =241-254=:
   | =lexa_cap_tail= / =gerbil_cap_tail= | *139.15 Mops/s* / *144.68 Mops/s* (P50=40--42us) | N/A | O(1) modal lexical capability fast path across both runtimes |
   | =effect_oneshot_suspend= / =gerbil_oneshot_suspend= | *13.29 Mops/s* (P50=30us) / *4.67 Mops/s* (P50=113us) | N/A | C-runtime stack-rewind one-shot algebraic effects |
   | =gerbil_spawn_control= | *79,398 spawns/s* (P50=3362us) | N/A | Green-thread spawn with automatic handler + mark inheritance |
+
+
+* 78. Stage M17 (Phase C70): Per-Scheduler Lazy Min-Heap Timers (=fiber-sleep!= & =fiber-select= =timeout:=) & Broadcast Structured Cancellation (=nursery-cancel-channel=)
+
+** 78.1 Timer Wheel, Timeout Select & Broadcast Cancellation Deliverables
+1. *Per-Scheduler Lazy Min-Heap Timer Wheel & =fiber-sleep!= (=vendor/gambit/lib/gambit/fiber/{timer.scm,context.scm,scheduler.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm,makefile}=)*:
+   - Added modular =timer.scm= implementing a dynamically resizing O(log N) binary min-heap timer wheel lazily started per =run-fibers= scheduler (spawning *0 threads* when timers are unused, and at most *1 lightweight timer thread* for arbitrary numbers of concurrent sleepers and =timeout:= selects).
+   - Timer thread sleeps at *0% CPU* via relative-timeout =(mutex-unlock! mtx cv rem)=, supports *O(1) lock-free cancellation* via =%timer-cancel!= (atomic state CAS + payload clear for zero GC retention), and joins cleanly inside =%timer-shutdown!= before =run-fibers= exits (zero leaked threads).
+   - Exported =(fiber-sleep! seconds)= (non-blocking fiber park inside =run-fibers=, portable =thread-sleep!= fallback outside, zero-delay yield for =seconds = 0=).
+2. *=fiber-select= =timeout:= Clause & 4-State Shared Entry (=vendor/gambit/lib/gambit/fiber/{select.scm,fiber.sld,fiber#.scm}=)*:
+   - Extended =(fiber-select-ops ops [default-thunk [timeout-secs [timeout-thunk]]])= and ergonomic =(fiber-select ... (timeout: secs body ...))= syntax so a channel select shares the exact same 4-state atomic claim entry (=0=REGISTERING, 1=PARKED, 2=CLAIMED, 3=EARLY_SIGNAL=) across all watched channels and the min-heap timer (zero double-resume, zero lost wakeup, O(1) timer cancellation when a channel wins early).
+   - Packed =(deadline . timer-node)= into a single =timer-info= pair so =##continuation-capture= strictly stays within Gambit's 4-argument fast-capture ABI under =(not safe)=.
+3. *Broadcast Structured Nursery Cancellation Channel (=nursery-cancel-channel= in =vendor/gambit/lib/gambit/fiber/nursery.scm=)*:
+   - Exported =(nursery-cancel-channel n)= returning a lazily created, idempotent unbuffered broadcast channel (exact Go =ctx.Done()= / Rust =CancellationToken::cancelled()= semantics) closed automatically by =nursery-cancel!=, first-child-error =%nursery-record-error!=, unwind-guard abort, and =%nursery-teardown!=.
+   - Linearizable lock ordering guarantees commutativity: calling =nursery-cancel-channel= either *before* or *after* =nursery-cancel!= always yields a closed channel broadcasting =#!eof= to all waiting =fiber-select= / =fiber-recv!= observers.
+4. *Tests (=vendor/gambit/lib/gambit/fiber/test/channels.scm=)*:
+   - Added 15 new assertions (total *256 / 256* in =gambit/fiber=): =fiber-sleep!= / =nursery-cancel-channel= / =timeout:= argument validation, 100 concurrent sleeping fibers on 2 carriers finishing in ~15ms (proving carriers never block), =timeout: 0= / =timeout: 0.015= / early-cancelled =timeout: 10.0= (<0.5s exit), and broadcast =nursery-cancel-channel= waking =N= parked =fiber-select= workers on both explicit cancel and sibling exception plus post-cancel immediate-closed verification.
+
+** 78.2 3-Layer Formal Verification, Gates & Zero-Overhead 12-Core Verification
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_timer_and_cancel_channel_smp.qnt=): 5/5 unit tests passed (=136 ms=) + *=10,000= traces / 12 steps, 0 violations* (=139 ms=, =seed=0x78624fddf1a8872e=).
+  - *Lean 4* (=models/lean4/FiberTimerAndCancelChannelRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=signal_preserves_wf_and_never_wakes_registering=, =timer_and_channel_race_at_most_one_wake=, =create_then_cancel_closes_channel=, =cancel_then_create_closes_channel=, =minheap_parent_strictly_smaller=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-timer-and-cancel-channel-smp/harness.c=): =0 of 4 failed= + *4/4 negative mutants caught* (=MUTANT_TIMER_RACE_DOUBLE_WAKE=, =MUTANT_CANCEL_CH_CREATED_AFTER_CANCEL_STAYS_OPEN=, =MUTANT_CANCEL_FORGETS_TO_CLOSE_CANCEL_CH=, =MUTANT_TIMER_SHUTDOWN_LEAKS_THREAD=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches* across all 11 Gambit files.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *256 / 256*, =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *Zero-Overhead 12-Core 3-Way Confirmation (=run_frontier_12c_report.py=)*:
+  - Gambit-SMP: =ht_generator_stream= *29.23 Mops/s* (P50=25us, P99=196us), =ht_generator_stream_batch16= *35.95 Mops/s* (P50=24us, P99=110us), =ht_effect_pingpong= *9.76 Mops/s* (P99=173us, RSS=*29.6 MiB*, 53.4% lower than Rust Tokio), =effect_oneshot_suspend= *14.26 Mops/s* (P50=30us, P99=164us), =fiber_spawn_pure_batch64= *39.42 us / 64 fibers* (*1.62 M fibers/s*), =fiber_select_4ch_fanin_64= *41.42 us / 64 msgs* (*1.55 M selects/s*).
+  - Gerbil-SMP (=gxc -O=): =gerbil_cap_tail= *172.99 Mops/s* (P50=36us, P99=114us), =gerbil_tail_resumptive= *56.49 Mops/s* (P50=103us), =gerbil_oneshot_suspend= *11.02 Mops/s* (P50=98us), =gerbil_spawn_control= *119,050 spawns/s*.
