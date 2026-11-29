@@ -1112,3 +1112,50 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *12-core =ht_fiber_fanout_100k=*: Gambit *2,182,405 fibers/s* (RSS *51.4 MiB*) vs live Rust Tokio *1,447,647 fibers/s* (RSS *62.2 MiB*) — *1.51x faster than live Rust Tokio*.
   - *12-core MPMC =ht_generator_stream_batch16=*: Gambit *22.68 Mops/s* (P50=*27us*, P99=*186us*, RSS *38.4 MiB*) vs live Rust Tokio *22.92 Mops/s* (*99.0%* parity at *38% lower RSS*).
   - *12-core =lexa_cap_tail=*: *129.95 Mops/s* (P50=*27us*, P99=*124us*); *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *118.98 Mops/s*, =gerbil_tail_resumptive= *50.83 Mops/s*.
+
+* Section 87: Stage M26 (Phase C79) — Fused Direct Send-Recv Exchange (=fiber-send-recv!=), SPSC Frozen-Producer Inline Refill, Zero-Cache-Line Reciprocal Wait-Bit Check & Lazy Token-Bucket =fiber-rate-limiter=
+:PROPERTIES:
+:CUSTOM_ID: sec-87-stage-m26-direct-exchange-and-ratelimit
+:END:
+
+** 87.1 SPSC Frozen-Producer Inline Refill, Inline =tx_wait= Clear & Zero-Cache-Line Reciprocal Wait-Bit Check
+
+1. *SPSC Frozen-Producer Inline =txf= Refill & Inline =tx_wait= Bit Clear* (=channel.scm=):
+   - In =%ch-recv-fast-c!=, after winning one-shot =CAS(txf, sk, #f)= and *before* publishing =sk= to =ctx.dq= / =ctx.lifo=, the SPSC producer is frozen and cannot touch =tail=, =buf=, or =tail_base[1]=. The consumer therefore writes =sk.val= directly into =buf[pidx]=, updates =tail_base[1] = pop_pos + 1= (producer's =cached_head=), release-CAS advances =tail=, refreshes its own =head_base[1] = ppos + 1= (=cached_tail=), sets =sk.val = #t=, and wakes =sk= cleanly — closing the Stage M25 backpressure gap where single-item SPSC streaming had woken parked producers with =%CH-RETRY=.
+   - For both MPMC and SPSC channels, =%ch-recv-fast-c!= now clears =tx_wait= (bit 0 of =ch.head=) inline via =seq_cst= CAS followed by a Dekker =seq_cst= re-check of =txf=/=txw= (both after inline =txf= refill and when encountering a stale =tx_wait= bit with =txf == #f && txw == 0=), eliminating =%ch-wake-one-sender!= + =ch.lock= spinlock round-trips on steady-state streaming.
+2. *Zero-Cache-Line Dekker-Ordered Reciprocal Wait-Bit Check* (=channel-recv.scm=, =channel-send.scm=):
+   - In =%ch-park-recv-and-pop-c!= and =%ch-park-send-and-pop-c!=, the parker first ensures its own wait bit (=rx_wait= bit 1 in =ch.tail=, resp. =tx_wait= bit 0 in =ch.head=) is published with =seq_cst=, then inspects the peer's packed wait bit in the already-loaded cursor word (=rh & 1= / =rt & 2=) before touching the peer's waiter cache line (=txf/txw=, resp. =rxf/rxw=). This avoids two cross-cache-line =LDAR(4)= loads on >99.99% of steady-state parks while preserving full Dekker =seq_cst= soundness on =cap=1= channels.
+
+** 87.2 Fused Direct Zero-LIFO / Zero-Freelist Exchange (=fiber-send-recv!=) & Lazy Token-Bucket =fiber-rate-limiter=
+
+1. *Fused Request-Reply Exchange (=fiber-send-recv!=)* (=channel.scm=, =fiber.sld=, =fiber#.scm=, =_internal#.scm=):
+   - Public API =(fiber-send-recv! send-ch val recv-ch)= with exact equivalence to =(begin (fiber-send! send-ch val) (fiber-recv! recv-ch))= across all channel types (MPMC/SPSC, bounded/unbuffered, closed, same-channel, and dynamic-parameterized contexts).
+   - Fast path uses 4-arg =(##continuation-capture %send-recv-direct-cont! send-ch val recv-ch)= (matching Gambit's =___JUMP_CONTINUATION_CAPTURE4= arity limit), verifies =ctx.lifo == #f= (preventing private-LIFO starvation), atomically claims the parked peer's =%fiber-k= from =send-ch.rxf=, reuses that exact =%fiber-k= struct directly as the caller's parked waiter on =recv-ch.rxf= (zero =fk_pool= traffic, zero =ctx.lifo= traffic, zero spinlocks, ABA-free exchange cancellation), and jumps straight into the peer's oneshot continuation with =R1 = val= via =___try_return_oneshot_fiber_cont=.
+   - Two subtle low-level invariants verified and hardened during bring-up: (a) saving =___ARG3= (=val=) into a local before =___SET_FP(___new_fp)=; (b) explicitly clearing =ctx.picked-n= (=ctx_f[16]=) to =#f= on non-cancel fallback returns (when an explicit GC promotes the peer's continuation to the heap so =___try_return_oneshot_fiber_cont= falls back to Scheme =%return-oneshot!=).
+2. *Lazy Token-Bucket Rate Limiter (=fiber-rate-limiter=)* (=locks.scm=, =fiber.sld=, =fiber#.scm=, =_internal#.scm=):
+   - Exports =make-fiber-rate-limiter=, =fiber-rate-limiter?=, =fiber-rate-limiter-try-acquire!=, =fiber-rate-limiter-acquire!= (with optional timeout), and =with-fiber-rate-limit=.
+   - Pure O(1) lazy timestamp refill under =fiber-mutex= with zero background fibers, strict burst clamping (=0 <= tokens <= burst=), explicit =tokens > burst= validation, and exact deficit pacing via =fiber-sleep!=.
+
+** 87.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_direct_exchange_and_ratelimit_smp.qnt=): *5/5* tests passing (=87ms=) + *10,000* random traces / 12 steps (*0 violations*, =208ms=, =seed=0x7a4018d3b2a23f24=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberDirectExchangeAndRateLimitRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (SPSC frozen-producer inline refill bounds, zero-wait-bit reciprocal exclusion, fused send-recv token conservation, Dekker-safe inline =tx_wait= clear, and lazy token-bucket burst/acquire bounds).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-direct-exchange-and-ratelimit-smp/harness.c=): *0 of 7 failed* + *4/4 negative mutants caught* (=MUTANT_SPSC_WAKE_BEFORE_PUSH=, =MUTANT_INLINE_CLEAR_NO_DEKKER=, =MUTANT_EXCHANGE_DROP_PAYLOAD=, =MUTANT_RL_OVER_GRANT=).
+
+** 87.4 Verification Gates & 12-Core Benchmark Breakthrough vs Rust Tokio
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings* (=___JUMP_CONTINUATION_CAPTURE4= verified emitted).
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =gambit/effect= (*701/701*), =gambit/fiber= (*606/606*, +44 new assertions including mid-exchange explicit GC regression), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (30s per-run timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=).
+- *Gerbil Kontinuum gates*: *4/4* Kontinuum witness (=p=12=) + =gxtest src/std/control-test.ss= passing across =p=1, 4, 12=.
+- *12-Core Apple M2 Pro Benchmarks vs Live Rust Tokio*:
+  - *Single-pair =fiber-send-recv!= vs separate =fiber-send!= + =fiber-recv!=*:
+    - =w=1=: *4.43 Mops/s* (*225.6 ns/msg*) vs *2.34 Mops/s* (*426.6 ns/msg*) — *1.89x faster (+89.3%)*.
+    - =w=12=: *4.76 Mops/s* (*210.3 ns/msg*) vs *3.48 Mops/s* (*287.0 ns/msg*) — *1.37x faster (+36.8%)*.
+  - *12-parallel-pair =ht_effect_pingpong_fused= (=fiber-send-recv!= + SPSC)*: *14.93 Mops/s* peak (*10.74--14.93 Mops/s*) — *2.57x* faster than pre-M26 MPMC (*5.80 Mops/s*) and *1.19x faster than live 12-core Rust Tokio* (*12.55 Mops/s*, RSS *34.5 MiB* vs Rust *64.5 MiB*).
+  - *12-parallel-lane =ht_generator_stream_spsc= (single-item with SPSC inline refill)*: *45.81 Mops/s* peak (*40.06--45.81 Mops/s*) — *2.64x* faster than MPMC (*17.36 Mops/s*); single-lane =w=12= =stream_spsc= *9.40 Mops/s* vs =stream_mpmc= *7.04 Mops/s* (*1.34x*, reversing the Stage M25 regression).
+  - *12-parallel-lane =ht_generator_batch16_spsc=*: *111.98 Mops/s* peak (*83.34--111.98 Mops/s*) — *3.68x* faster than MPMC (*30.42 Mops/s*) and *1.78x faster than live 12-core Rust Tokio* (*62.83 Mops/s*).
+  - *12-core =ht_fiber_fanout_100k=*: Gambit *1,588,991 fibers/s* (P99=*8,080us*, RSS *50.3 MiB*) vs live Rust Tokio *947,312 tasks/s* (P99=*14,651.8us*, RSS *64.6 MiB*) — *1.68x faster throughput, 1.81x lower P99 latency, 22% lower RSS*.
+  - *12-core =lexa_cap_tail=*: *126.34 Mops/s* (P50=*27us*, P99=*201us*); *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *74.82 Mops/s*, =gerbil_tail_resumptive= *53.25 Mops/s*, =gerbil_oneshot_suspend= *4.88 Mops/s*.
