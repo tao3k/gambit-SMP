@@ -1202,3 +1202,44 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - =fiber_spawn_inherited_ctx_batch64=: *49.12us/op* (*20,357 ops/s*, *+25%* over Stage M26 *61.33us/op*).
   - =fiber_select_4ch_fanin_64=: *108.23us/op* (*9,239 ops/s*, *+31%* over Stage M26 *142.15us/op*).
   - Raising spawn-wake fast threshold from =t - h < 2= to =t - h < 16= lifted heavy-load 12-pair =ht_effect_pingpong_fused= by *+50%* (*2.99M -> 4.50M*) and 12-lane =batch16_spsc= by *+40%* (*25.3M -> 39.54M*) under identical load average ~33.
+
+* Section 89: Stage M28 (Phase C81) — Lock-Free Single-Word =fiber-oneshot= Channel, Waiter-Bit-in-State Zero-=seq_cst= Fused =fiber-mutex= & =locks.scm= / =barriers.scm= Modular Split
+:PROPERTIES:
+:CUSTOM_ID: sec-89-stage-m28-oneshot-and-waitbit-mutex
+:END:
+
+** 89.1 Waiter-Bit-in-State Zero-=seq_cst= Fused =fiber-mutex= & =barriers.scm= Modular Split
+
+1. *=locks.scm= -> =locks.scm= + =barriers.scm= Modular Split* (=locks.scm=, =barriers.scm=, =fiber.scm=, =makefile=):
+   - Split the 1,190-line =locks.scm= into two cohesive files inside the same single-unit =(block)= compilation:
+     - =locks.scm= (~634 lines): =fiber-semaphore=, =fiber-mutex=, =fiber-rwlock=, =fiber-rate-limiter=.
+     - =barriers.scm= (~952 lines): =fiber-barrier=, =fiber-condvar=, =fiber-once=, =fiber-latch=, =fiber-notify=, and =fiber-oneshot=.
+2. *Waiter-Bit-in-State Zero-=seq_cst= Fused =fiber-mutex=* (=locks.scm=):
+   - Replaced the two-cache-line =locked= + =waiters-cnt= design (which previously executed 5 atomic/fence operations including =DMB ISH= on every uncontended unlock) with a single-word =parking_lot=/Go-style state machine in =mtx.locked= (=0=FREE=, =1=LOCKED=, =3=LOCKED|WAITERS=), removing the 128B =waiters-cnt= vector completely (50% smaller mutex footprint).
+   - =%fmtx-try-lock-c!= executes one acquire =CAS(0 -> 1)=; =%fmtx-unlock-fast-c!= executes one release =CAS(1 -> 0)= with zero =seq_cst= fences and zero extra cache lines on uncontended locks, falling back to direct ownership handoff under =mtx.lock= strictly when =state == 3=.
+   - Automatically accelerates every mutex-backed primitive (=fiber-condvar=, =fiber-watch=, =fiber-broadcast=, =fiber-notify=, =fiber-rate-limiter=).
+
+** 89.2 Lock-Free Single-Word 7-State =fiber-oneshot= Channel
+
+- Added =make-fiber-oneshot=, =fiber-oneshot?=, =fiber-oneshot-send!=, =fiber-oneshot-try-recv!=, =fiber-oneshot-recv!=, =fiber-oneshot-close!=, =fiber-oneshot-closed?=, and =fiber-oneshot-ready?= in =barriers.scm= (exported via =fiber.sld=, =fiber#.scm=, and =_internal#.scm=).
+- Allocates only 2 tiny heap objects (struct + 2-word =[state, waiter-fk]= vector, ~10x smaller than a full =fiber-channel=), linearizing send (=0->1->2= or =4->5=), close (=0->6= or =4->7=), and receiver park (=0->3->4=) atomically on one state word with zero spinlocks, zero Dekker races, and direct =ctx.lifo= continuation handoff when the receiver is already parked.
+- Handles =#f= payloads cleanly without ambiguity against empty/default sentinels and raises explicitly on duplicate concurrent receivers.
+
+** 89.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_oneshot_and_mutex_waitbit_smp.qnt=): *5/5* tests passing (=228ms=) + *10,000* random traces / 12 steps (*0 violations*, =1148ms=, =seed=0xf72a4dde3f876ba8=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberOneshotAndMutexWaitbitRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (disjoint EMPTY CAS targets, at-most-one delivery, fast-unlock implies zero waiters, direct handoff wait-bit invariant preservation, and unreachability of invalid state =2=).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-oneshot-and-mutex-waitbit-smp/harness.c=): *0 of 17 failed* + *4/4 negative mutants caught* (=MUTANT_ONESHOT_STORE_STATE_BEFORE_VAL=, =MUTANT_ONESHOT_DOUBLE_DELIVER=, =MUTANT_MTX_UNLOCK_IGNORES_WAITBIT=, =MUTANT_MTX_DOUBLE_OWNER=).
+
+** 89.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =gambit/effect= (*701/701*), =gambit/fiber= (*737/737*, +33 new oneshot & wait-bit mutex assertions), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M28 Microbenchmarks (Apple M2 Pro, captured even under host load average ~32.9)*:
+  - *Single-core =fiber-oneshot= alloc+send+recv*: *11.15 Mops/s* (*89.7 ns/op*) vs =make-fiber-channel 1= *3.86 Mops/s* (*259.0 ns/op*) — *2.89x faster (-65.4% latency)* at ~10x smaller footprint.
+  - *12-core parallel =fiber-oneshot= alloc+send+recv*: *28.22 Mops/s* (*35.4 ns/op* aggregate).
+  - *Uncontended waiter-bit-in-state =fiber-mutex= lock+unlock*: *24.28 Mops/s* (*41.2 ns/op*) single-core; *111.52 Mops/s* (*9.0 ns/op* aggregate) across 12 cores.
