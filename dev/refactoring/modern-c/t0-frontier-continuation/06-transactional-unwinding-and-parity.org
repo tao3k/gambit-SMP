@@ -1325,3 +1325,50 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Lock-free 3-state =fiber-notify= uncontended notify+wait*: *27.26 Mops/s* (*36.7 ns/op*) single-core; *100.03 Mops/s* (*10.0 ns/op* aggregate) across 12 cores.
   - *Lazy =fiber-latch= fast countdown*: *20.34 Mops/s* (*49.2 ns/op*) single-core; full alloc+countdown+wait *5.16 Mops/s* single-core / *14.61 Mops/s* (*68.4 ns/op*) across 12 cores.
   - *Structured =fiber-join-set= spawn + =join-next!=*: *0.52 Mops/s* (*1.93 us/op*) single-core; *1.68 Mops/s* (*595.6 ns/op* aggregate, *3.23x* 12-core scaling).
+
+* Section 92: Stage M31 (Phase C84) — Wait-Free Atomic-Snapshot =fiber-watch=, Power-of-2 Bitmask =fiber-broadcast=, Wait-Free =fiber-once-try-get=, =barriers.scm= / =oneshot.scm= Split & =lib/_thread.scm= -> =lib/_thread/*.scm= Modularization Verification
+:PROPERTIES:
+:CUSTOM_ID: sec-92-stage-m31-waitfree-watch-broadcast-and-thread-split
+:END:
+
+** 92.1 Wait-Free Atomic-Snapshot =fiber-watch= & Power-of-2 Bitmask =fiber-broadcast=
+
+1. *GC/SATB-Safe Atomic Object Box (=atomics.scm=)*:
+   - Added =%objbox-load-acq= (=___gc_atomic_slot_load(..., 1)=) and =%objbox-store-rel!= (=___gc_atomic_slot_exchange(..., 2, ...)=) so immutable Scheme pairs can be published lock-free across SMP cores with full SATB and generational write-barrier safety.
+2. *Wait-Free Atomic-Snapshot =fiber-watch= (=pubsub.scm=)*:
+   - Replaced mutex-locked reads with an immutable =(version . value)= snapshot pair in =w.snap= plus a 128B-padded =state = (version << 1) | closed_bit= word and waiter-count gated condvar broadcast (=w.waiters=).
+   - =fiber-watch-ref=, =fiber-watch-version=, =fiber-watch-closed?=, =fiber-watch-subscribe=, new =fiber-watch-has-changed?=, and ready/closed fast paths of =fiber-watch-changed!= are *100% wait-free* (single acquire load, zero locks, zero torn reads, zero closures).
+   - =fiber-watch-send!= and =fiber-watch-close!= eliminate closure and =with-finally= allocation and skip =fiber-condvar-broadcast!= completely when =waiters == 0=.
+3. *Power-of-2 Bitmask =fiber-broadcast= (=pubsub.scm=)*:
+   - Rounds the backing ring up to the smallest power-of-2 =ring-cap >= capacity= (replacing =fxmodulo= division with =fxand= bitmask while preserving exact logical retention window =cap=), packs =(tail << 1) | closed_bit= into a 128B-padded atomic word for wait-free =fiber-broadcast-closed?= and new =fiber-broadcast-len=, adds a wait-free fast-empty check to =fiber-broadcast-try-recv!=, and gates =fiber-condvar-broadcast!= on =bc.waiters > 0=.
+4. *=barriers.scm= / =oneshot.scm= Modular Split & =fiber-once-try-get=*:
+   - Split the 1,162-line =barriers.scm= cleanly into =barriers.scm= (572 lines: barrier, condvar, once, latch) and =oneshot.scm= (607 lines: lock-free 3-state =fiber-notify= & 7-state =fiber-oneshot=) inside the same single-unit =(block)= compilation.
+   - Added and exported wait-free =(fiber-once-try-get once #!optional (default #f))=.
+
+** 92.2 =lib/_thread.scm= -> =lib/_thread/*.scm= Modularization Blueprint & Bit-for-Bit Verification
+
+- Verified a clean 15-file modular decomposition of Gambit's 9,458-line =lib/_thread.scm= into =lib/_thread/*.scm= (10 SMP files =smp-*.scm=, 5 Non-SMP files =nonsmp-*.scm=, 184--973 lines each, plus a 31-line =lib/_thread.scm= =(cond-expand (enable-smp ...))= dispatcher and =THREAD_SOURCES= in =lib/makefile.in=, directly mirroring =lib/_mem/*.inc=, =lib/_setup/*.inc=, and =lib/_c_intf/*.inc=) inside an isolated worktree (=.data/worktrees/thread-modularize=) so zero interference occurred with the active sibling working copy of =vendor/gambit/lib/_thread.scm=.
+- *Exact bit-for-bit C codegen equivalence proof*:
+  - SMP target (=-target C=, =enable-smp=): *0 lines diff* out of *40,963* generated C lines.
+  - Non-SMP target (=-target C=): *0 lines diff* out of *40,963* generated C lines.
+  - JS target (=-target js=): compiles cleanly (=631 KB=, 0 errors, 0 warnings).
+
+** 92.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_waitfree_watch_broadcast_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =230ms=, =seed=0x3ecd12daa2145059=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberWaitfreeWatchBroadcastRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (zero torn watch snapshot, exact closed-bit encoding, power-of-2 ring zero aliasing across live window, wait-free broadcast =len= bound, and waiter-count gated broadcast soundness).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-waitfree-watch-broadcast-smp/harness.c=): *0 of 25 failed* + *4/4 negative mutants caught* (=MUTANT_WATCH_TORN_PAIR_PUBLISH=, =MUTANT_WATCH_SKIP_WAKE_WITH_WAITERS=, =MUTANT_BC_RING_SMALLER_THAN_CAP=, =MUTANT_ONCE_PUBLISH_BEFORE_VAL=).
+
+** 92.4 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings* (=barriers.scm= 572 lines, =oneshot.scm= 607 lines, =pubsub.scm= 507 lines).
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =srfi/230= (*121/121*), =gambit/effect= (*701/701*), =gambit/concurrent= (*79/79*), =gambit/fiber= (*850/850*, +32 new assertions + deterministic oneshot-gated broadcast/join-set tests), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M31 Microbenchmarks (Apple M2 Pro, captured under heavy host load average ~13.1--33.4)*:
+  - *Wait-free =fiber-watch-ref=*: *44.49 Mops/s* (*22.5 ns/op*) single-core; *192.46 Mops/s* (*5.2 ns/op* aggregate) across 12 cores reading ONE shared watch with zero lock contention.
+  - *Wait-free =fiber-watch-send!= + =fiber-watch-changed!=*: *7.35 Mops/s* (*136.1 ns/op*) single-core.
+  - *Power-of-2 bitmask =fiber-broadcast= =send!= + =try-recv!=*: *6.53 Mops/s* (*153.1 ns/op*) single-core; *20.75 Mops/s* (*48.2 ns/op* aggregate) across 12 cores.
+  - *Wait-free =fiber-once-try-get=*: *23.06 Mops/s* (*43.4 ns/op*) single-core.
