@@ -1456,3 +1456,41 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Wait-free idempotent =fiber-cancel-token-cancel!= (shared)*: *37.33 Mops/s* single-core; *176.82 Mops/s* (*5.7 ns/op*, *4.74x* scaling) across 12 cores.
   - *Leader zero-capture =fiber-barrier=*: *294.9 Kgens/s* (*1.18M party-arrivals/s*, =parties=4=); *72.4 Kgens/s* (*869K party-arrivals/s*, =parties=12=).
   - *Structured =fiber-timeout= fast completion*: *134.6 Kops/s* single-core; *163.6 Kops/s* across 12 cores (global timer wheel overhead identified as Stage M34 optimization target).
+
+* Section 95: Stage M34 (Phase C87) — Amortized Lock-Free Timer Wheel Compaction, Dekker Lock-Free Timed =fiber-oneshot-recv-timeout!=, Zero-Timer Fast Path =fiber-timeout= & Symmetric =fiber-promise-try-await= / =fiber-promise-await-timeout=
+:PROPERTIES:
+:CUSTOM_ID: sec-95-stage-m34-timer-compact-oneshot-timeout-promise-parity
+:END:
+
+** 95.1 Architecture & Implementation
+
+1. *Amortized Lock-Free Timer Wheel Compaction* (=timer.scm=, =_internal#.scm=):
+   - Added a padded atomic =dead= counter to =%timer-wheel= and stored the owning wheel reference in slot 4 of each timer node so O(1) lock-free =%timer-cancel!= (=CAS(0 -> 1)= winner) clears =payload = #f= and increments =dead= without ever acquiring =tw.mtx=.
+   - Added in-place O(K) Floyd bottom-up heap compaction (=%th-compact!=) invoked under =tw.mtx= inside =%th-push!= before heap doubling or whenever =len >= 32= and =dead * 2 >= len=, eliminating unbounded dead-node accumulation and GC retention across millions of cancelled long-deadline timeouts.
+   - Added ='oneshot-timeout= dispatch in =%timer-loop= calling =%oneshot-timeout-wake!=.
+2. *Dekker Lock-Free Single-Word Timed =fiber-oneshot-recv-timeout!=* (=oneshot.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Extended the lock-free single-word =fiber-oneshot= state machine with transient state =8 = UNPARKING= and C/JS =%oneshot-unpark-timeout-c!= (=CAS(4 -> 8 -> 0)= with =expected-fk= ABA check and SATB write barrier) so timed-out receivers cleanly revert the oneshot to =EMPTY(0)= for full post-timeout reusability with zero channel allocation.
+   - Implemented the =seq_cst= Dekker handshake in =%oneshot-park-timeout-cont!= (=arm timer -> park 0->3->4 -> seq_cst fence -> check tstate=) paired with =%oneshot-timeout-wake!= (=tstate := 1 -> unpark 4->8->0=), guaranteeing zero lost timeouts, zero double-wakes, and zero holding of spinlocks across mutex calls.
+3. *Deadline-Preserving Zero-Timer Fast Path =fiber-timeout= & Symmetric =fiber-promise= Parity* (=sync.scm=, =fiber#.scm=, =fiber.sld=):
+   - Upgraded =fiber-timeout= to compute =deadline = (+ (real-time) seconds)=, spawn =(fiber-async thunk)= onto the caller's private LIFO slot, perform a single cooperative =(fiber-yield)= on the hot local core, and return/re-raise directly when already completed (zero channel allocation, zero timer registration, zero timer-mutex traffic), falling back to =fiber-await-timeout= with remaining budget only when still pending.
+   - Added wait-free =fiber-promise-try-await= and timed =fiber-promise-await-timeout= matching =fiber-task='s =fiber-try-await= / =fiber-await-timeout= API surface (preserving =#f= payload distinction and exception re-raising).
+
+** 95.2 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_timer_compact_oneshot_timeout_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =210ms=, =seed=0x86fd4a81cf4b232f=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberTimerCompactOneshotTimeoutRefinement.lean=): *6* theorems verified with *0 =sorry=*, *0 warnings* (live-timer compaction preservation, exact compacted length, CAS(0->1) unique owner, Dekker SC no-lost-timeout proof, unique CAS(4) waker across send/close/timeout, and wait-free promise try-await visibility).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-timer-compact-oneshot-timeout-smp/harness.c=): *0 of 29 failed* + *4/4 negative mutants caught* (=MUTANT_ONESHOT_SKIP_DEKKER_RECHECK=, =MUTANT_ONESHOT_TIMEOUT_NO_CAS4=, =MUTANT_TIMER_COMPACT_DROPS_LIVE=, =MUTANT_PROMISE_PUBLISH_BEFORE_VAL=).
+
+** 95.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*933/933*, +27 new assertions covering =fiber-oneshot-recv-timeout!= post-timeout reuse, 200-timer compaction burst + live-timer accuracy, 120-round tight Dekker timeout-vs-send SMP race stress, 200-task fast-path =fiber-timeout= burst, and =fiber-promise-try-await= / =fiber-promise-await-timeout=).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M34 Microbenchmarks (Apple M2 Pro, compiled native =.o1=, load average ~10.9)*:
+  - *Zero-timer fast-path =fiber-timeout=*: *0.951 Mops/s* single-core (*+7.07x* vs Stage M33 =134.6 Kops/s=); *0.941 Mops/s* across 12 cores (*+5.75x* vs Stage M33 =163.6 Kops/s=).
+  - *Dekker lock-free =fiber-oneshot-recv-timeout!= (ready fast path)*: *9.53 Mops/s* (*104.9 ns/op*) single-core; *47.41 Mops/s* (*21.1 ns/op* aggregate, *4.97x* scaling) across 12 cores.
+  - *Dekker lock-free =fiber-oneshot-recv-timeout!= (parked + woken + live compaction)*: *451.9 Kops/s* single-core; *470.0 Kops/s* across 12 cores (zero heap bloat across 120,000 cancelled 10.0s timers; single global =tw.mtx= identified as Stage M35 sharded-timer-wheel target).
+  - *Wait-free shared =fiber-promise-try-await=*: *33.33 Mops/s* single-core; *239.45 Mops/s* (*4.18 ns/op* aggregate, *7.18x* scaling) across 12 cores reading one shared promise.
