@@ -76,7 +76,28 @@ FRONTIER_M12_SCM = r"""
               (lambda (n)
                 (let loop ((i 0))
                   (if (fx< i 64)
-                      (begin (fiber-spawn (lambda () (perform e-cfg 1)) n) (loop (fx+ i 1))))))))))))
+                      (begin (fiber-spawn (lambda () (perform e-cfg 1)) n) (loop (fx+ i 1)))))))))))
+     (let ((c0 (make-fiber-channel 16))
+           (c1 (make-fiber-channel 16))
+           (c2 (make-fiber-channel 16))
+           (c3 (make-fiber-channel 16)))
+       (bench "fiber_select_4ch_fanin_64" 500
+         (lambda ()
+           (with-nursery
+            (lambda (n)
+              (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i 16) (begin (fiber-send! c0 i) (lp (fx+ i 1)))))) n)
+              (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i 16) (begin (fiber-send! c1 i) (lp (fx+ i 1)))))) n)
+              (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i 16) (begin (fiber-send! c2 i) (lp (fx+ i 1)))))) n)
+              (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i 16) (begin (fiber-send! c3 i) (lp (fx+ i 1)))))) n)
+              (let lp ((got 0))
+                (if (fx< got 64)
+                    (begin
+                      (fiber-select
+                        (recv: c0 (v) v)
+                        (recv: c1 (v) v)
+                        (recv: c2 (v) v)
+                        (recv: c3 (v) v))
+                      (lp (fx+ got 1)))))))))))
    workers: w))
 (exit 0)
 """

@@ -772,3 +772,41 @@ lines =241-254=:
 - *Unified 3-Way 12-Core Report Highlights (=run_frontier_12c_report.py=)*:
   - Gerbil =:std/control= (=gxc -O=, 12 cores): =gerbil_tail_resumptive= *19.12 Mops/s* (*+3.72x* vs M14, P50=*117us*, P95=*416us*, P99=*5722us*), =gerbil_cap_tail= *106.29 Mops/s* (P50=*36us*, P99=*458us*), =gerbil_oneshot_suspend= *4.82 Mops/s* (P50=*98us*).
   - Gambit-SMP (12 cores, concurrent host load): =effect_tail_resumptive= *24.95 Mops/s*, =effect_oneshot_suspend= *5.29 Mops/s*, =fiber_spawn_inherited_ctx_batch64= *61.30 us / 64 fibers* (*1.04 M effectful fibers/s*), =ht_generator_stream_batch16= P50=*47us* vs single-item *53us*, and Gambit RSS *25%--51% lower* than live Rust Tokio (=32.2--49.4 MiB= vs =66.1--66.4 MiB=).
+
+
+* 77. Stage M16 (Phase C69): Multi-Channel Fair =fiber-select= / =fiber-select-ops= with 4-State Dekker Parking & Idle-Host 3-Way 12-Core Frontier Records
+
+** 77.1 Multi-Channel =fiber-select= Design & Runtime Deliverables
+1. *Multi-Channel Fair Select (=vendor/gambit/lib/gambit/fiber/{select.scm,channel-ring.scm,channel-recv.scm,channel.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm,makefile}= + =test/channels.scm=)*:
+   - Exported procedural =(fiber-select-ops ops [default-thunk])= and ergonomic R7RS/Gambit syntax =(fiber-select (recv: ch (v) body ...) (send: ch val () body ...) (default: body ...))= from =(gambit fiber)=, delivering full Go =select= / Rust =tokio::select!= semantics across arbitrary mixes of buffered (=cap > 0=) and unbuffered (=cap = 0=) channels.
+   - *Zero-overhead fast path & fair rotation*: Starts every poll pass from a rotating atomic cursor (=%select-rr-cursor=), guaranteeing every simultaneously ready clause is visited without starvation while avoiding allocation/parking when any channel is immediately ready or a =default:= clause is supplied.
+   - *4-state Dekker multi-channel park protocol (=REGISTERING=0 -> PARKED=1 -> CLAIMED=2=, =EARLY_SIGNAL=3=)*:
+     - Registers a single shared =(state-atom . fk)= entry across deduplicated watched channels one =ch.lock= at a time (strictly deadlock-free), incrementing =rx-waiters= / =tx-waiters= with =seq_cst= so hot-path =%ch-send-fast-c!= and =%ch-recv-fast-c!= require *zero* extra instructions!
+     - If a channel waker pops the entry while =state == 0 (REGISTERING)=, it transitions =0 -> 3 (EARLY_SIGNAL)= without calling =%wake-fk!=; only after all registrations and Dekker rechecks complete does the registering fiber CAS =0 -> 1 (PARKED)=, guaranteeing =%select-register-all!= strictly happens-before any =%wake-fk!= / =%select-unregister-all!= (zero race, zero leaked waiters, zero double-resume).
+     - Wired select-waiter wakeups into =%ch-wake-one-receiver!=, =%ch-wake-one-sender!=, unbuffered =%park-send-unbuf-cont!= / =%park-recv-unbuf-cont!=, and =fiber-channel-close!=.
+   - Added 14 comprehensive assertions to =vendor/gambit/lib/gambit/fiber/test/channels.scm= (total *241 / 241* in =gambit/fiber=): descriptor validation, =default:= / fast-hit dispatch, 4-channel fairness (160 polls, zero starvation), close wakeup on parked select, unbuffered blocking =send:= select rendezvous, and 12-core 4-channel (=cap in {0, 1, 4, 8}=) MPMC fan-in with 4 producers x 500 items and 4 competing selector fibers dynamically pruning =#!eof= channels.
+2. *3-Way 12-Core Benchmark Addition (=benchmarks/rust-smp/run_frontier_12c_report.py=)*:
+   - Added =fiber_select_4ch_fanin_64= (4 concurrent producer fibers -> 4 channels -> =fiber-select= fan-in of 64 messages per iteration) to Section 3 of =run_frontier_12c_report.py=.
+
+** 77.2 3-Layer Formal Verification, Gates & Idle-Host 3-Way 12-Core Frontier Records
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_select_multichannel_smp.qnt=): 5/5 unit tests passed (=186 ms=) + *=10,000= traces / 12 steps, 0 violations* (=364 ms=, =seed=0x48f0d1c938a8909=).
+  - *Lean 4* (=models/lean4/FiberSelectMultiChannelRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=wake_ch0_preserves_wf=, =dual_channel_race_wakes_at_most_once=, =dekker_abort_blocks_stray_channel_wakes=, =unregister_all_restores_zero_waiters=, =fair_rotation_covers_every_clause=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-select-multichannel-smp/harness.c=): =0 of 12 failed= + *4/4 negative mutants caught* (=MUTANT_SELECT_NO_CLAIM_CAS=, =MUTANT_SELECT_SKIP_DEKKER_RECHECK=, =MUTANT_SELECT_DOUBLE_DECREMENT_RXW=, =MUTANT_SELECT_CLOSE_IGNORES_SEL_WAITERS=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches* across all 10 Gambit files.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *241 / 241*, =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *Idle-Host 12-Core Apple M2 Pro Unified 3-Way Frontier Records (=run_frontier_12c_report.py=)*:
+  | Workload (12 cores) | Gambit-SMP / Gerbil-SMP | Live Rust Tokio | Highlight |
+  |---------------------+-------------------------+-----------------+-----------|
+  | =ht_fiber_fanout_100k= | *1,857,666 fibers/s* (P50=525us, RSS=49.9 MiB) | 1,549,984 tasks/s (RSS=66.7 MiB) | *Gambit beats Rust Tokio by +19.9% throughput & 25.2% lower RSS* |
+  | =ht_generator_stream_batch16= | *41,077,134 ops/s* (P50=22us, P99=*124us*, RSS=38.5 MiB) | 62,024,404 ops/s (P99=153.6us, RSS=66.5 MiB) | *2.58x faster than single-item; lower P99 than Rust Tokio & 42.1% lower RSS* |
+  | =ht_effect_pingpong= | *10,807,565 ops/s* (P50=50us, P99=364us, RSS=32.0 MiB) | 14,894,755 ops/s (P99=172.2us, RSS=66.5 MiB) | *72.6% of Rust Tokio throughput at 51.9% lower RSS* |
+  | =fiber_select_4ch_fanin_64= | *40.87 us / 64 msgs* (*1.57 M selects/s*) | N/A | Multi-channel 4-way =fiber-select= fan-in including nursery + 4 producers |
+  | =effect_tail_resumptive= (Gambit) | *66,768,674 ops/s* (P50=100us, P99=931us) | N/A | Scope-matched zero-allocation tail fast path |
+  | =gerbil_tail_resumptive= (Gerbil) | *66,141,211 ops/s* (P50=104us, P99=*466us*) | N/A | *99.1% parity with Gambit native (+12.9x vs Stage M14!)* |
+  | =lexa_cap_tail= / =gerbil_cap_tail= | *139.15 Mops/s* / *144.68 Mops/s* (P50=40--42us) | N/A | O(1) modal lexical capability fast path across both runtimes |
+  | =effect_oneshot_suspend= / =gerbil_oneshot_suspend= | *13.29 Mops/s* (P50=30us) / *4.67 Mops/s* (P50=113us) | N/A | C-runtime stack-rewind one-shot algebraic effects |
+  | =gerbil_spawn_control= | *79,398 spawns/s* (P50=3362us) | N/A | Green-thread spawn with automatic handler + mark inheritance |
