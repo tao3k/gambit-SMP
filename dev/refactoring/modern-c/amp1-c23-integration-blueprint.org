@@ -2661,3 +2661,121 @@ Implemented across 12 native =vendor/gambit= source files:
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 24. Wave 20: Rest-Handler Local Nursery Compaction, Hybrid Spin+Futex Ticketlocks, Single-Override Primitive Fast-Skip, and Blocking-FFI Post-Spin Gate Retry
+
+Driven directly by Wave 19 post-optimization =sample= flamegraphs and GC logs
+(=par_rest_alloc_m65536= spending 39.4% of runtime in 9 STW GCs on 0% live
+heaps; =swtch_pri= consuming 2,226 samples in =par_sync_mailbox_cas [p12]=,
+1,817 in =par_oldgen_churn_live [p12]=, and 766 in =par_alloc_gc_m65536 [p12]=;
+=___binding_prm_load= expanding a 14-instruction bloom-filter check on every
+primitive call; and =___leave_blocking_ffi_nodrain= falling straight into
+=SYNC_PART_LOCK= after spinning to idle), Wave 20 lands four formally verified
+native C23 runtime protocols across 14 =vendor/gambit= files (zero internal
+plan labels):
+
+- *Protocol A — In-Place Processor-Local Nursery Compaction for Rest & Keyword-Rest Handlers (=lib/_mem/local-nursery.inc=, =lib/lifecycle.h=, =lib/_kernel.scm=, =lib/_kernel.c=)*:
+  Parameterized =try_local_movable_nursery_gc_ext= (also adding an
+  =___END_OF_CONT_MARKER= multi-section stack break-frame guard and Pass-1
+  =min_free_words= room pre-check before any root or heap mutation) and
+  exported =___rest_try_local_nursery_gc=. On the clean hookless physical-tail-
+  short path inside =handler_get_rest= and =handler_get_key_rest= (strictly
+  before =___rest_take_free_section=), the processor traces and remaps GVM
+  registers, =___ps->temp1= (callee closure), pushed call arguments
+  (=saved_fp[0..na-1]=), parsed keyword values (=key_vals[0..nb_key-1]=), and
+  caller frames starting at =saved_fp + na= with =caller_ra = ___R0=, reclaiming
+  the current nursery msection in-place with zero STW and zero heap growth.
+- *Protocol B — Hybrid Spin + OS-Futex Ticketlocks (=include/_gambit/activity_log.h.in=, =include/_gambit/global_state.h.in=, =include/_gambit/runtime_protocols.h.in=, =include/_gambit/gvm_operations.h.in=, =lib/setup.h=, =lib/setup.c=)*:
+  Added =___WORD_LOAD_SEQ_CST= and =___WORD_FETCH_ADD_SEQ_CST= across all
+  atomic backends and upgraded =___TICKETLOCK_LOCK2= / =___TICKETLOCK_UNLOCK2=
+  to park waiters past 1024 spins via exported =___gc_primlock_wait_slow= and
+  wake waiters conditionally (=next != ___FIXWRAPADD(old_cur, ___FIX(1))=) via
+  =___gc_primlock_wake_all= backed by a 64-slot 128-byte-padded
+  =gc_primlock_sleepers[64]= table and Darwin =os_sync_wait_on_address= /
+  Linux =FUTEX_WAIT_PRIVATE= (preserving pure tagged Scheme fixnums with zero
+  ABI/GC-tag changes and C11 =SEQ_CST= Dekker ordering).
+- *Protocol C — Single-Override Primitive Fast-Skip (=include/_gambit/native_platform.h.in=, =include/_gambit/declarations_end.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_mem/global-bindings.inc=)*:
+  Replaced the always-inlined 256-bit bloom calculation in =___binding_prm_load=
+  with a single =___WORD prim_override_sole_glo= pointer check (=0= none,
+  =(___WORD)g= sole overridden global — handling =lib/_thread.scm='s boot-time
+  =call/cc= override — and =1= multiple overrides falling back to the outlined
+  =___binding_prm_slow= bloom filter). This cuts inlined =___PRM= expansion to
+  2 basic blocks and cuts giant single-host ASan compile time on =wave12.o1.c=
+  by >3x (>600s timeout -> 207.79s).
+- *Protocol D — Blocking-FFI Post-Spin Lock-Free Gate Retry & Barrier Spin Tuning (=lib/setup.c=)*:
+  Added a post-spin =sync_ffi_gate_try_enter(life)= lock-free unpark retry in
+  =___leave_blocking_ffi_nodrain= before falling back to =SYNC_PART_LOCK=, and
+  evaluated raising =barrier_sync_noop= spin threshold =2048 -> 4096= (with
+  post-Wave-20 flamegraphs empirically confirming that shorter barrier spins
+  are preferable on oversubscribed hosts — informing Wave 21 tuning).
+- *8-Thread Weak-Memory CBMC PSO Proof (=dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c=)*:
+  =cbmc --sat-solver cadical --mm pso --unwind 4= passes *0 of 21 failed*
+  (=VERIFICATION SUCCESSFUL=, 73.10s) and kills *5/5* weak-memory mutants:
+  =MUTANT_1= (skip wake when =next != new_cur=, 65.09s),
+  =MUTANT_2= (drop =SEQ_CST= Dekker fence, 46.12s),
+  =MUTANT_3= (transition =prim_override_sole_glo -> MANY= before =bits=/=val=, 49.17s),
+  =MUTANT_4= (omit =key_vals= from rest local nursery GC Pass 1/2 remapping, 312.03s),
+  =MUTANT_5= (post-spin FFI retry skips =sync_ffi_gate_try_enter=, 33.14s).
+- *Track A — Unified Multicore Matrix (164/164) + Stress (50/50) + Official Stdlib (=.cache/tasks/wave20-profile/track_a_summary.json=)*:
+  - *100/100 PASS* on =run-multicore-suite.py= across =p1, p4, p8, p12=.
+  - *64/64 PASS* on =amp4= + =wave6..20= adversarial suites across =p1, p4, p8, p12=
+    (=wave20= exercises 16 workers across rest/keyword-rest live-root local
+    nursery compaction, contended futex ticketlocks, =prim_override_sole_glo=
+    live transition, and blocking-FFI post-spin retry under STW GC).
+  - *50/50 PASS* stress: =amp4[p8]= 10/10, =wave20[p8]= 5/5, =wave20[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5.
+  - Official stdlib suites: =srfi/230= *121/121 PASS* and =gambit/concurrent=
+    *79/79 PASS* across =p1, p4, p8, p12=.
+- *Track B — Native Apple Clang 21 ASan+UBSan (=.cache/tasks/wave20-profile/runtime_asan_ubsan_w20_results.json=)*:
+  - *30/30 PASS, 0 ASan errors, 0 UBSan errors* (including 16-worker
+    =wave20/19/18/17/16[p8]=), plus official =srfi/230= (=121/121=) &
+    =gambit/concurrent= (=79/79=) at =p4= and =p8= (*4/4 PASS, 0/0*).
+- *Track C — Native Apple Clang 21 TSan (=.cache/tasks/wave20-profile/runtime_tsan_w20_results.json=)*:
+  - *30/30 PASS, 0 TSan warnings* (including 16-worker =wave20/19/18/17/16[p8]=),
+    plus official =srfi/230= & =gambit/concurrent= at =p4= and =p8= (*4/4 PASS,
+    0 warnings*), and bonus =c8[p4]= (*PASS, 0 warnings*).
+- *Post-Wave-20 Binary & 3-Second =sample= Flamegraph Confirmation (=.cache/tasks/wave20-profile/sample_w20_summary.json=)*:
+  - =230.o1= and =concurrent.o1=: *0* outlined =___gc_atomic_slot_*= calls and
+    *0* =group_demand_commit= calls.
+  - =swtch_pri= contention collapse (Protocol B):
+    =par_rest_alloc_m65536 [p12]= *12 -> 0 (-100.0%)*,
+    =par_oldgen_churn_live [p12]= *1,817 -> 14 (-99.2%)*,
+    =par_sync_mailbox_cas [p12]= *2,226 -> 27 (-98.8%)*,
+    =par_oldgen_churn_live [p8]= *535 -> 38 (-92.9%)*,
+    =par_alloc_gc_m65536 [p12]= *766 -> 59 (-92.3%)*.
+  - =par_rest_alloc_m65536 [p12]= GC barrier drop (Protocol A):
+    =barrier_sync_noop= *277 -> 188 (-32.1%)*, =mark_array= *19 -> 13 (-31.6%)*.
+- *5-Pair Interleaved A/B LBO (=wave19-pre20-build= vs =unified-1d72c8cb-build=, =.cache/tasks/wave20-profile/lbo_wave20_results.json=)*:
+  - =par_rest_alloc_m65536=: *2.64x* at =p4= (=166.29 -> 62.95ms=, GC
+    =51.34 -> 5.28ms= [-89.7%], GCs =9 -> 3=, sys =20 -> 10ms=) and *2.46x* at
+    =p12= (=170.85 -> 69.43ms=, GC =72.34 -> 9.48ms= [-86.9%], GCs =9 -> 2=,
+    sys =30 -> 10ms= [-66.7%], RSS =88.5 -> 68.0 MiB= [-23.2%], =cpuRatio=0.833=).
+  - =ht_concurrent_kv_ycsb=: *2.19x* at =p4= (=94.83 -> 43.39ms=,
+    =p999 48272 -> 7962us=), *1.15x* at =p8= (=21.15 -> 18.41ms=,
+    =p999 6115 -> 3399us=).
+  - =par_oldgen_churn_live=: *1.83x* at =p8= (=95.65 -> 52.35ms=, GC
+    =57.40 -> 32.62ms=, =cpuRatio=0.632=), *1.18x* at =p1=, *1.09x* at =p12=
+    (=23.72 -> 21.69ms=).
+  - =ht_mpmc_pipeline=: *1.29x* at =p8= (=102.18 -> 79.14ms=,
+    =p999 82598 -> 65105us=); =par_sync_mailbox_cas=: *1.10x* at =p12=
+    (=13.48 -> 12.30ms=, =cpuRatio=0.750=).
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 20 Gambit SMP (=.cache/tasks/wave20-profile/rust-vs-gambit-wave20/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - Recorded on a shared host with concurrent sibling compiler/verifier load
+    (so raw Rust wall ratios are not claimed as quiet-host records); absolute
+    Wave 20 Gambit =p12= medians confirm sustained low-latency throughput:
+    =par_oldgen_churn_live= *24.8ms*, =par_sync_mailbox_cas= *29.6ms*,
+    =par_gc_pause_live_heap= *39.4ms*, =par_alloc_gc_m65536= *44.2ms*,
+    =ht_concurrent_kv_ycsb= *46.6ms*, =ht_graph_bfs_churn= *60.8ms*
+    (51.71M ops/s), and =par_rest_alloc_m65536= *66.5ms* (=52.8ms= at =p8=).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave20-gerbil-spot/=)*:
+  Clean =configure=, =prepare=, =boot-gxi=, and from-scratch =stage0= full
+  bootstrap build (=[*] Done=, =exit=0=) against final Wave 20
+  =unified-1d72c8cb-build=, plus =GAMBOPT=p4= and =GAMBOPT=p12= 16-worker smoke
+  PASS (=(GERBIL_W20_OK 16 32497920)=); original
+  =../gerbil-gambit-bootstrap-audit= verified completely unchanged (=0 dirty=).
+- *Cleanliness & Architectural Audits*: Zero plan-label hits (=PLAN_LABEL_HITS=0=)
+  across all added lines of all 14 modified =vendor/gambit= source files; all
+  Modern GC unittest suites pass; =sysml -strict -validate dev= zero errors.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.

@@ -39,6 +39,7 @@ CBMC_WAVE16_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave16_futex_mut
 CBMC_WAVE17_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave17_futex_cond_gc_barrier_cas_and_steal_pso.c"
 CBMC_WAVE18_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mpmc_fast_major_gc_backoff_and_barrier_pso.c"
 CBMC_WAVE19_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave19_padded_srfi230_young_wb_lockfree_ffi_and_steal_pso.c"
+CBMC_WAVE20_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -887,6 +888,55 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w19["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w19["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w19["unifiedMulticoreMatrixAndStress"]["passed"], 160)
+
+        # Wave 20 8-thread CBMC PSO weak-memory mutants + rest/keyword-rest local nursery
+        # compaction, hybrid spin+OS-futex ticketlocks, single-override primitive fast-skip,
+        # and blocking-FFI post-spin lock-free gate retry
+        cbmc_w20 = CBMC_WAVE20_PATH.read_text()
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w20)
+            self.assertIn(macro, blueprint)
+
+        act_h = (ROOT / "vendor/gambit/include/_gambit/activity_log.h.in").read_text()
+        np_h = (ROOT / "vendor/gambit/include/_gambit/native_platform.h.in").read_text()
+        de_h = (ROOT / "vendor/gambit/include/_gambit/declarations_end.h.in").read_text()
+        gs_h = (ROOT / "vendor/gambit/include/_gambit/global_state.h.in").read_text()
+        setup_h = (ROOT / "vendor/gambit/lib/setup.h").read_text()
+        gb_inc = (ROOT / "vendor/gambit/lib/_mem/global-bindings.inc").read_text()
+        ml_inc = (ROOT / "vendor/gambit/lib/_mem/memory-lifecycle.inc").read_text()
+        ln_inc = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
+        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text()
+
+        for sym in ("___WORD_LOAD_SEQ_CST", "___WORD_FETCH_ADD_SEQ_CST"):
+            self.assertIn(sym, act_h)
+            self.assertIn(sym, gvm_ops)
+        for sym in ("___gc_primlock_wait_slow", "___gc_primlock_wake_all"):
+            self.assertIn(sym, gs_h)
+            self.assertIn(sym, rp_h)
+            self.assertIn(sym, gvm_ops)
+            self.assertIn(sym, setup_h)
+            self.assertIn(sym, setup_src)
+        self.assertIn("gc_primlock_sleepers", setup_src)
+        for txt in (np_h, de_h, gb_inc, ml_inc):
+            self.assertIn("prim_override_sole_glo", txt)
+        self.assertIn("___rest_try_local_nursery_gc", life_h)
+        self.assertIn("___rest_try_local_nursery_gc", ln_inc)
+        self.assertIn("try_local_movable_nursery_gc_ext", ln_inc)
+        self.assertIn("___END_OF_CONT_MARKER", ln_inc)
+        self.assertIn("___rest_try_local_nursery_gc", kernel_scm)
+
+        w20 = receipt["verificationResults"]["wave20RestLocalNurseryFutexTicketlockPrimSoleAndFfiRetry"]
+        self.assertEqual(w20["cbmcWave20PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
+        self.assertEqual(w20["cbmcWave20PsoSafe"]["threads"], 8)
+        self.assertEqual(w20["cbmcWave20PsoSafe"]["totalChecks"], 21)
+        self.assertEqual(w20["cbmcWave20PsoSafe"]["failedChecks"], 0)
+        self.assertEqual(w20["cbmcWave20PsoMutants"]["killed"], 5)
+        self.assertEqual(w20["runtimeTsanQualification"]["passed"], 30)
+        self.assertEqual(w20["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w20["runtimeAsanUbsanQualification"]["passed"], 30)
+        self.assertEqual(w20["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w20["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w20["unifiedMulticoreMatrixAndStress"]["passed"], 164)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
