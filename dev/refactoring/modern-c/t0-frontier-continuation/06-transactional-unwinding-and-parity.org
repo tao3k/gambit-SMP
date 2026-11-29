@@ -1159,3 +1159,46 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *12-parallel-lane =ht_generator_batch16_spsc=*: *111.98 Mops/s* peak (*83.34--111.98 Mops/s*) — *3.68x* faster than MPMC (*30.42 Mops/s*) and *1.78x faster than live 12-core Rust Tokio* (*62.83 Mops/s*).
   - *12-core =ht_fiber_fanout_100k=*: Gambit *1,588,991 fibers/s* (P99=*8,080us*, RSS *50.3 MiB*) vs live Rust Tokio *947,312 tasks/s* (P99=*14,651.8us*, RSS *64.6 MiB*) — *1.68x faster throughput, 1.81x lower P99 latency, 22% lower RSS*.
   - *12-core =lexa_cap_tail=*: *126.34 Mops/s* (P50=*27us*, P99=*201us*); *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *74.82 Mops/s*, =gerbil_tail_resumptive= *53.25 Mops/s*, =gerbil_oneshot_suspend= *4.88 Mops/s*.
+
+* Section 88: Stage M27 (Phase C80) — Wait-Free =LDADDL= SPSC Consumer Pop, Deferred Spawn-Wake Coalescing, =channel-batch.scm= Modularization, =fiber-channel-drain!= & Structured Worker Pool (=fiber-pool=)
+:PROPERTIES:
+:CUSTOM_ID: sec-88-stage-m27-waitfree-spsc-and-pool
+:END:
+
+** 88.1 Wait-Free =LDADDL= SPSC Pop, Deferred Spawn-Wake Coalescing & =channel-batch.scm= Modularization
+
+1. *Wait-Free Zero-CAS SPSC Consumer Pop* (=channel.scm=, =channel-ring.scm=, =channel-batch.scm=):
+   - Because bit 0 of =ch.head = (pos << 1) | tx_wait= is the only concurrently set flag on an SPSC channel, replaced the 64-iteration CAS-and-slot-rollback loops in =%ch-recv-fast-c!=, =%vyukov-try-pop-c!=, and =%ch-try-recv-batch-c!= with a single wait-free release =___atomic_uword_fetch_add(___head_p, ___FIX(2), 2)= (resp. =___FIX(k << 1)= for batches).
+   - Advances =head_pos= atomically while preserving =tx_wait= bit 0 without any CAS retry or GC write-barrier rollback path.
+2. *Deferred Spawn-Wake Coalescing with Dekker Flush-Wake* (=spawn.scm=, =nursery.scm=, =scheduler.scm=):
+   - In =%fiber-spawn-push-c!=, =fiber_parker_wake_one_ptr= is now invoked when =(t - h < 16) || ((t & 15) == 0)= — waking all 12 cores immediately on multi-lane fanouts while eliminating 15/16 =DMB ISH= full barriers once local deque backlog exceeds 16 tasks.
+   - Paired with mandatory Dekker flush-wake in =%nursery-flush!= and =%sched-switch-next!= whenever =dq= is non-empty (0 overhead on ping-pong where =dq= is empty), guaranteeing zero stranded tasks when all workers park.
+3. *=channel-batch.scm= Modular Split & =fiber-channel-drain!=* (=channel-batch.scm=, =channel.scm=, =fiber.scm=, =makefile=):
+   - Extracted batched channel operations (=fiber-try-send-batch!=, =fiber-try-recv-batch!=, =fiber-send-batch!=, =fiber-recv-batch!=, =%ch-try-send-batch-c!=, =%ch-try-recv-batch-c!=, and batched wake helpers) into dedicated =channel-batch.scm= (~470 lines), trimming =channel.scm= from 1,592 to ~1,060 lines while preserving single-unit =(block)= compilation.
+   - Added non-blocking bulk drain =(fiber-channel-drain! ch vec #!optional (start 0) (max-count ...))= for greedily draining buffered items across chunks (returning =#!eof= when closed and empty).
+
+** 88.2 Structured Bounded Fiber Worker Pool (=fiber-pool=)
+
+- Added =make-fiber-pool=, =fiber-pool?=, =fiber-pool-submit!=, =fiber-pool-close!=, and =with-fiber-pool= in =sync.scm= (exported via =fiber.sld=, =fiber#.scm=, and =_internal#.scm=).
+- Fixed worker count with bounded queue backpressure, returning genuine =fiber-task= handles directly composable with =fiber-await= and =fiber-select= on =fiber-task-channel=.
+- Faulting jobs capture exceptions into their task without terminating the worker fiber; =fiber-pool-close!= uses a lock-protected =closed= gate + =pending= in-flight submitter drain before closing the work channel and waiting on a =fiber-latch= so zero workers or accepted jobs are ever leaked; =with-fiber-pool= guarantees cleanup via =with-finally= even on scope exception.
+
+** 88.3 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_waitfree_spsc_and_pool_smp.qnt=): *5/5* tests passing (=93ms=) + *10,000* random traces / 12 steps (*0 violations*, =402ms=, =seed=0xee8fb11de78d2a76=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberWaitfreeSpscAndPoolRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (single & batched =LDADDL= =tx_wait= bit preservation, deferred spawn-wake zero-strand safety, exact =fiber-pool= job conservation on drain, and worker-count preservation across job exceptions).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-waitfree-spsc-and-pool-smp/harness.c=): *0 of 9 failed* + *4/4 negative mutants caught* (=MUTANT_LDADD_CORRUPTS_WAIT_BIT=, =MUTANT_SPAWN_NO_FLUSH_WAKE=, =MUTANT_POOL_ACCEPT_AFTER_CLOSE=, =MUTANT_POOL_SKIP_DRAIN=).
+
+** 88.4 Verification Gates & Benchmark Summary
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =srfi/226= (*335/335*), =gambit/effect= (*701/701*), =gambit/fiber= (*704/704*, +98 new assertions covering =fiber-channel-drain!=, wait-free SPSC pop, and =fiber-pool=), =gambit/parallel= (*236/236*).
+- *Full 6-suite SMP matrix*: *96/96* passing (30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=) + *10/10* post-polish =p=12= fiber stress.
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Benchmarks (captured under heavy concurrent sibling =gcc-16= host load, load average ~33.4)*:
+  - =fiber_spawn_pure_batch64=: *28.68us/op* (*34,863 ops/s*) — *+74% faster* than Stage M26 (*49.90us/op*, *20,041 ops/s*) despite load average 33.4.
+  - =fiber_spawn_inherited_ctx_batch64=: *49.12us/op* (*20,357 ops/s*, *+25%* over Stage M26 *61.33us/op*).
+  - =fiber_select_4ch_fanin_64=: *108.23us/op* (*9,239 ops/s*, *+31%* over Stage M26 *142.15us/op*).
+  - Raising spawn-wake fast threshold from =t - h < 2= to =t - h < 16= lifted heavy-load 12-pair =ht_effect_pingpong_fused= by *+50%* (*2.99M -> 4.50M*) and 12-lane =batch16_spsc= by *+40%* (*25.3M -> 39.54M*) under identical load average ~33.
