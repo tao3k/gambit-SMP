@@ -24,6 +24,7 @@ LEAN_PATH = ROOT / "dev/refactoring/modern-c/models/lean/ModernGcAmplificationRe
 LEAN_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/lean/AmpDeepAlgorithmsRefinement.lean"
 LEAN_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Amp4PacingAndRefcRefinement.lean"
 LEAN_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave22ZeroHardcodeConcurrencyRefinement.lean"
+LEAN_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -43,6 +44,7 @@ CBMC_WAVE19_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave19_padded_sr
 CBMC_WAVE20_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c"
 CBMC_WAVE21_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c"
 CBMC_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c"
+CBMC_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1051,6 +1053,69 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w22["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w22["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w22["unifiedMulticoreMatrixAndStress"]["passed"], 172)
+
+        # Wave 23 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + Mitzenmacher P2C SMP thread placement, non-idling cross-core ##thread-yield-steal!,
+        # single-vector 304-word movable lf-queue + batch APIs, Chase-Lev empty-recheck,
+        # and 2-way mature-skip + 2-slot prefetch in mark_array
+        lean_w23 = LEAN_WAVE23_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w23))
+        for thm in (
+            "p2c_target_in_bounds",
+            "p2c_prefers_empty_first",
+            "p2c_prefers_empty_second",
+            "p2c_cand1_distinct_from_self",
+            "cross_proc_dekker_no_lost_wake",
+            "decAt_sum",
+            "incAt_sum",
+            "steal_yield_conserves_total_runnable",
+            "getAt_decAt_self",
+            "getAt_incAt_other",
+            "steal_yield_reduces_victim_backlog",
+            "lfq_single_vec_slot_disjoint_from_ctrl",
+            "lfq_single_vec_slot_injective",
+            "lfq_single_vec_movable_bound",
+            "two_way_mature_skip_sound",
+        ):
+            self.assertRegex(lean_w23, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w23 = CBMC_WAVE23_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w23)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w23)
+            self.assertIn(macro, blueprint)
+
+        conc_sld = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.sld").read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent#.scm").read_text()
+
+        self.assertIn("spawn_cursor_", ms_h)
+        self.assertIn("spawn_cursor_", ml_inc)
+        self.assertIn("spawn_cursor_", thread_scm)
+        for sym in ("add-balanced-p2c!", "##thread-yield-steal!"):
+            self.assertIn(sym, thread_scm)
+        for sym in ("lf-queue-enqueue-batch!", "lf-queue-try-dequeue-batch!"):
+            self.assertIn(sym, conc_src)
+            self.assertIn(sym, conc_sld)
+            self.assertIn(sym, conc_hdr)
+        for sym in ("mskip_base2", "mskip_sec2", "__builtin_prefetch"):
+            self.assertIn(sym, copy_res_src)
+
+        w23 = receipt["verificationResults"]["wave23P2cSchedStealYieldSingleVecMpmcAndMarkPrefetch"]
+        self.assertEqual(w23["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w23["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w23["lean4UnboundedNProof"]["theoremsProved"], 15)
+        self.assertEqual(w23["cbmcWave23ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w23["cbmcWave23ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w23["cbmcWave23ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w23["cbmcWave23PsoMutants"]["killed"], 5)
+        self.assertEqual(w23["runtimeTsanQualification"]["passed"], 36)
+        self.assertEqual(w23["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w23["runtimeAsanUbsanQualification"]["passed"], 36)
+        self.assertEqual(w23["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w23["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w23["unifiedMulticoreMatrixAndStress"]["passed"], 176)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

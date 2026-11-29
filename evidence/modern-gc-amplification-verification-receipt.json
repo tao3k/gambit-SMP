@@ -16640,6 +16640,247 @@
       },
       "cleanZeroPlanLabelsVerified": true,
       "vendorGambitWave22Commit": "56761cbf"
+    },
+    "wave23P2cSchedStealYieldSingleVecMpmcAndMarkPrefetch": {
+      "lean4UnboundedNProof": {
+        "modelFile": "dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean",
+        "status": "PASS",
+        "errors": 0,
+        "warnings": 0,
+        "sorryCount": 0,
+        "theoremsProved": 15,
+        "quantification": "arbitrary unbounded np, hw : Nat (zero hardcoded processor/core counts)",
+        "theorems": [
+          "p2c_target_in_bounds",
+          "p2c_prefers_empty_first",
+          "p2c_prefers_empty_second",
+          "p2c_cand1_distinct_from_self",
+          "cross_proc_dekker_no_lost_wake",
+          "decAt_sum",
+          "incAt_sum",
+          "steal_yield_conserves_total_runnable",
+          "getAt_decAt_self",
+          "getAt_incAt_other",
+          "steal_yield_reduces_victim_backlog",
+          "lfq_single_vec_slot_disjoint_from_ctrl",
+          "lfq_single_vec_slot_injective",
+          "lfq_single_vec_movable_bound",
+          "two_way_mature_skip_sound"
+        ]
+      },
+      "cbmcWave23ZeroHardcodeDynamicPso": {
+        "modelFile": "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c",
+        "memoryModel": "pso",
+        "satSolver": "cadical",
+        "dynamicThreadPattern": "for (tid = 0; tid < n_workers; tid++) { __CPROVER_ASYNC_W: proto_worker(tid, n_workers); } with symbolic n_workers in [2, MODEL_MAX_WORKERS]",
+        "sweeps": {
+          "N=4": {
+            "p0": "0/10 (4.00s)",
+            "p1": "0/5 (1.83s)",
+            "p2": "0/6 (0.58s)",
+            "p3": "0/7 (2.77s)",
+            "total": "0/28 failed"
+          },
+          "HOST_CPUS=12": {
+            "p0": "0/10 (20.72s)",
+            "p1": "0/5 (2.07s)",
+            "p2": "0/6 (1.70s)",
+            "p3": "0/7 (4.77s)",
+            "total": "0/28 failed"
+          },
+          "N=16": {
+            "p0": "0/10 (32.60s)",
+            "p1": "0/5 (2.11s)",
+            "p2": "0/6 (1.43s)",
+            "p3": "0/7 (4.83s)",
+            "total": "0/28 failed"
+          }
+        },
+        "safeSweepsPassed": 12,
+        "safeSweepsTotal": 12,
+        "failedChecksAcrossAllSweeps": 0,
+        "totalChecksAcrossAllSweeps": 84
+      },
+      "cbmcWave23PsoMutants": {
+        "scale": "live HOST_CPUS=12 (n_workers in [2, 12])",
+        "killed": 5,
+        "total": 5,
+        "details": {
+          "MUTANT_1": "proto=0, rc=10, 1/10 failed (18.19s): drop SEQ_CST Dekker fence in notify-idle -> lost wakeup under PSO",
+          "MUTANT_2": "proto=1, rc=10, 3/5 failed (2.12s): drop RELEASE fence on victim btq_leftmost publish -> stealing yielder reads uninit payload",
+          "MUTANT_3": "proto=1, rc=10, 1/5 failed (1.89s): drop atomic trylock(cand) ownership guard -> duplicate execution",
+          "MUTANT_4": "proto=2, rc=10, 2/6 failed (0.90s): drop RELEASE fence on seg[32]=next link -> uninit successor read",
+          "MUTANT_5": "proto=3, rc=10, 2/7 failed (4.20s): drop RELEASE fence on ws-deque push(bot=1) -> empty-recheck thief reads uninit slot"
+        }
+      },
+      "nativeVendorChanges": [
+        "include/_gambit/memory_state.h.in",
+        "lib/_mem/copy-reservations.inc",
+        "lib/_mem/memory-lifecycle.inc",
+        "lib/_thread.scm",
+        "lib/gambit/concurrent/concurrent#.scm",
+        "lib/gambit/concurrent/concurrent.scm",
+        "lib/gambit/concurrent/concurrent.sld"
+      ],
+      "unifiedMulticoreMatrixAndStress": {
+        "summaryFile": ".cache/tasks/wave23-profile/track_a_summary.json",
+        "passed": 176,
+        "total": 176,
+        "breakdown": "100/100 run-multicore-suite + 76/76 adversarial (amp4 + wave6..23 across p1,p4,p8,p12)",
+        "stressRepeats": {
+          "amp4_p8": "10/10",
+          "wave23_p8": "5/5",
+          "wave23_p12": "5/5",
+          "c14_p8": "20/20",
+          "c8_p8": "5/5",
+          "c8_p12": "5/5"
+        },
+        "officialStdlib": {
+          "srfi/230": "121/121 PASS across p1,p4,p8,p12",
+          "gambit/concurrent": "79/79 PASS across p1,p4,p8,p12"
+        }
+      },
+      "runtimeTsanQualification": {
+        "resultsFile": ".cache/tasks/wave23-profile/tsan_w23.log",
+        "passed": 36,
+        "total": 36,
+        "totalTsanWarnings": 0,
+        "officialStdlib": {
+          "srfi/230": "121/121 PASS at p4 and p8 (0 warnings)",
+          "gambit/concurrent": "79/79 PASS at p4 and p8 (0 warnings)"
+        },
+        "extraStress": {
+          "c8_p4": "PASS (0 warnings)"
+        }
+      },
+      "runtimeAsanUbsanQualification": {
+        "resultsFile": ".cache/tasks/wave23-profile/asan_w23.log",
+        "passed": 36,
+        "total": 36,
+        "totalAsanErrors": 0,
+        "totalUbsanErrors": 0,
+        "officialStdlib": {
+          "srfi/230": "121/121 PASS at p4 and p8 (0 errors)",
+          "gambit/concurrent": "79/79 PASS at p4 and p8 (0 errors)"
+        }
+      },
+      "binaryAndFlamegraphConfirmation": {
+        "summaryFile": ".cache/tasks/wave23-profile/sample_w23_summary.json",
+        "concurrentO1EmutlsCalls": 0,
+        "threadOEmutlsCalls": 0,
+        "srfi230O1OutlinedAtomicSlotCalls": 0,
+        "concurrentO1OutlinedAtomicSlotCalls": 0,
+        "diagProcsCoreSpreadP12": {
+          "beforeWave23": "5/6 producers serialized on single core (procs=[5,5,5,5,5,1] / [2,2,2,2,7,2])",
+          "afterWave23": "6/6 producers spread across distinct cores (procs=[0,9,11,4,10,7] / [7,4,2,10,11,0]); no-ctr 8.16->6.61ms (-19.0%), no-clock 6.16->4.89ms (-20.6%, mutator 2.91ms)"
+        },
+        "htMpmcPipelineP12Drops": {
+          "lf_queue_try_dequeue": "3220->2319 (-28.0%)",
+          "run_ht_mpmc_pipeline": "4298->3824 (-11.0%)"
+        },
+        "parOldgenChurnLiveDrops": {
+          "mark_array_p12": "2192->1191 (-45.7%)",
+          "mark_array_p8": "2184->1385 (-36.6%)",
+          "scan_p8": "926->543 (-41.4%)"
+        },
+        "htWorkstealingDagP12Drops": {
+          "swtch_pri": "6508->4305 (-33.9%)",
+          "ws_deque_try_steal": "5659->5255 (-7.1%)"
+        },
+        "parSyncMailboxCasP12Drops": {
+          "cas_inc": "3744->1568 (-58.1%)",
+          "cas_contention_backoff": "3582->958 (-73.3%)"
+        }
+      },
+      "interleavedAbLbo": {
+        "resultsFile": ".cache/tasks/wave23-profile/lbo_wave23_results.json",
+        "baseline": "wave22-pre23-build (56761cbf)",
+        "pairs": 5,
+        "highlights": {
+          "ht_mpmc_pipeline_p4": {
+            "wallSpeedup": 1.318,
+            "workMs": "22.85->17.33",
+            "gcMs": "7.90->3.82",
+            "p50Us": "13657->5543",
+            "p999Us": "16311->8801",
+            "cpuLboRatio": 0.667,
+            "rssMib": "40.5->33.8"
+          },
+          "ht_mpmc_pipeline_p8": {
+            "wallSpeedup": 1.337,
+            "workMs": "25.42->19.01",
+            "gcMs": "6.91->3.90",
+            "p50Us": "10673->5233",
+            "p999Us": "14469->7973",
+            "cpuLboRatio": 0.75
+          },
+          "ht_mpmc_pipeline_p12": {
+            "wallSpeedup": 1.197,
+            "workMs": "19.25->16.08",
+            "gcMs": "4.06->3.24",
+            "p50Us": "4820->3567",
+            "p999Us": "10797->7208",
+            "cpuLboRatio": 0.778
+          },
+          "par_oldgen_churn_live_p4": {
+            "wallSpeedup": 1.58,
+            "workMs": "34.55->21.87",
+            "gcMs": "16.47->10.25"
+          },
+          "ht_workstealing_dag_p4": {
+            "wallSpeedup": 1.336,
+            "workMs": "12.20->9.13",
+            "p50Us": "88.0->53.0",
+            "cpuLboRatio": 0.6
+          },
+          "par_alloc_gc_m65536_p4": {
+            "wallSpeedup": 1.182,
+            "workMs": "33.43->28.29",
+            "cpuLboRatio": 0.778
+          },
+          "par_sync_mailbox_cas_p4": {
+            "wallSpeedup": 1.16,
+            "workMs": "11.23->9.68"
+          },
+          "ht_graph_bfs_churn_p12": {
+            "wallSpeedup": 1.129,
+            "workMs": "21.54->19.08"
+          },
+          "par_rest_alloc_m65536_p4": {
+            "wallSpeedup": 1.1,
+            "workMs": "74.06->67.34"
+          }
+        }
+      },
+      "rustVsGambitComparison": {
+        "resultsFile": ".cache/tasks/wave23-profile/rust-vs-gambit-wave23/comparison_w12.json",
+        "hostLoadNote": "Concurrent sibling gerbil-smp compiler build added background load during Stage 2; both same-run ratios and conservative ratios vs Wave 22 quiet-host Rust baseline are reported honestly.",
+        "highlights": {
+          "ht_mpmc_pipeline_p12": "28.9->18.6ms (-35.6%; LBO 16.08ms); 3.65x same-run (18.6 vs 5.1ms; p4 2.13x) and 4.23x-4.89x conservative vs Wave 22 quiet Rust 3.8ms (down from 7.61x)",
+          "par_gc_pause_live_heap_p12": "0.38x same-run (11.7 vs 31.2ms) and 0.77x vs quiet Rust 15.1ms",
+          "ht_graph_bfs_churn_p12": "0.48x same-run (16.3 vs 34.3ms, 193.0M ops/s) and 0.55x vs quiet Rust 29.7ms",
+          "ht_concurrent_kv_ycsb_p12": "0.57x same-run (13.6 vs 23.9ms) and 0.61x vs quiet Rust 22.2ms",
+          "par_oldgen_churn_live": "0.7x-0.8x sweeping all 4 topologies p1/p4/p8/p12 (p12 9.9 vs 12.8ms)",
+          "par_alloc_gc_m65536_p12": "0.86x same-run (12.5 vs 14.5ms)",
+          "par_compute_fib_p12": "0.88x same-run (121.6 vs 138.2ms)"
+        }
+      },
+      "gerbilV019NonDestructiveSpotCheck": {
+        "gerbilCommit": "1cfb032c",
+        "workspace": ".cache/tasks/wave23-gerbil-spot",
+        "originalAuditTreeUntouched": true,
+        "stage0": {
+          "exit": 0,
+          "status": "PASS",
+          "log": ".cache/tasks/wave23-profile/gerbil_stage0_w23.log"
+        },
+        "smpSmokeTopologies": {
+          "p4": "(GERBIL-W23-P4-OK v0.19-dev-178-gdf2c5ee8 4 1240)",
+          "p12": "(GERBIL-W23-P12-OK v0.19-dev-178-gdf2c5ee8 12 4324)"
+        }
+      },
+      "cleanZeroPlanLabelsVerified": true,
+      "vendorGambitWave23Commit": "f0c13bc1"
     }
   },
   "admissionBoundaries": {
@@ -16649,7 +16890,7 @@
     "amp1ImplementationAdmitted": true,
     "nativeRuntimeAdmitted": false,
     "releaseAdmitted": false,
-    "note": "Phase A/B/C (c1d51213), Amp-1..4 (1d72c8cb), Wave 5 C23 hardening (fc05571b), Wave 6 remembered-set parallelism (1f33e5d5), Wave 7 OS futex GC barrier / spare pool / GEN_STATIC (6ba979c0), Wave 8 lock-free concurrent primitives / OS-futex sync barrier / anti-convoy ticketlock (7ec30f67), Wave 9 O(1) direct global binding / 256-bit primitive bloom / inline concurrent+SRFI-230 / conditional FFI unpark (38078063), Wave 10 inline_pages[32] / relaxed bloom / universal inline ___group_demand_commit / ___rest_hooks_gate / packed scan_state GC stealing / selective-evac admission (a0ef95be), Wave 11 256-page inline globals / COW flat vector buckets / zero-closure call-with-values / dual-cache Minor GC mature-skip / progress-aware ticketlock (e938fcfb), and Wave 12 (CBMC --mm pso 0/34 failed, 5/5 mutants killed; forced-inline ___BINDING_FAST_ATTR eliminating 100% of ___binding_glo_load [1797->0], 504-slot single-vector movable ___UNB2 sentinel MPMC segments with tail-cacheline-elided dequeue and bounded CAS backoff, zero-barrier relaxed-peek Chase-Lev steal with 4-attempt peer retry, 128-byte cacheline-padded SRFI-230 atomic boxes, and target-first + local-nursery generational write barrier cutting slow-path samples by 49-83%) are verified on Apple Silicon M2 Pro: 17/17 PASS (0 warnings) native Apple Clang 21 TSan (+ 68/68 srfi/230 & 55/55 concurrent 0 warnings), 17/17 PASS (0 ASan, 0 UBSan) native Apple Clang 21 ASan+UBSan (+ 68/68 srfi/230 & 55/55 concurrent 0 errors), 132/132 PASS unified multicore matrix + stress (+ c8[p8] 5/5, amp4[p8] 10/10, c14[p8] 20/20), Wave 12 interleaved A/B LBO 1.51x wall / -46.4% GC / 0.714x CPU on ht_mpmc_pipeline[p8] and 1.22x on [p12], 1.10x wall / 0.846x CPU / -41.1% p99.9 on ht_graph_bfs_churn[p8], 1.16x on par_oldgen_churn_live[p12], 10/10 paired Rust vs Wave 12 Gambit surpassing Rust on THREE concurrent multicore workloads (ht_graph_bfs_churn[p12] 220.8M ops/s = 0.61x of Rust [1.65x faster, 2.23x lower RSS], ht_concurrent_kv_ycsb[p12] 39.56M ops/s = 0.77x of Rust [1.31x faster, 2.12x lower RSS], par_gc_pause_live_heap[p12] = 0.69x of Rust [1.45x faster]), and real non-destructive Gerbil v0.19 (1cfb032c) prepare/boot-gxi/stage0 (peak RSS 1034.23 MiB, -4.10 MiB vs Wave 11) + GAMBOPT=p4/p12 smoke PASS. Both nativeRuntimeAdmitted and releaseAdmitted remain strictly false pending an upstream macOS-clean Gerbil tree completing full recursive gxtest ./... with OK. Wave 14 (CBMC --mm pso 0/71 failed, 5/5 mutants killed; immediate-fast-path & TTAS-pointer CAS, minimal-hold bump_heap_section_for_demand + 1024-spin ticketlock cutting par_alloc_gc_m65536[p12] swtch_pri 4082->100 [-97.6%] and yielding 1.43x LBO speedup / 1.29x on par_rest_alloc_m65536[p12], zero-global-lookup ___UNB2/___DELETED + read-only empty-ret concurrent queues, and object-disjoint remset_cards_split_safe splitting) is verified: 140/140 PASS unified matrix + stress, 19/19 PASS native TSan (0 warnings), 19/19 PASS native ASan+UBSan (0 errors), and non-destructive Gerbil v0.19 (1cfb032c) stage0 (user 556.34s, sys 42.55s, peak RSS 1090.16 MiB) + p4/p12 smoke PASS. Wave 15 (4-thread CBMC --mm pso 0/107 failed, 5/5 mutants killed; ARM64 NEON/8-wide homogeneous vector fill preserving -0.0, 128-byte cache-line isolated & single-load ___rest_hooks_gate + register-cached fp_cur, TSan-clean lock-free empty-runqueue SMP ##thread-yield! with polite ___CPU_RELAX() backoff, and constant-order SRFI-230 leaf lowering) is verified: 144/144 PASS unified matrix + stress, 20/20 PASS native TSan (0 warnings), 20/20 PASS native ASan+UBSan (0 errors), flamegraph hotspot collapses of -82.0% / -75.0% / -74.5% / -91.6%, LBO 1.52x [p1/p8] / 1.32x [p12] on par_alloc_gc_m65536 and 1.15x on ht_workstealing_dag[p12], first-ever Rust win on par_alloc_gc_m65536 (0.65x [p8], 0.45x [p12] = 2.22x faster than Rust), and non-destructive Gerbil v0.19 (1cfb032c) stage0 (peak RSS 1032.44 MiB, -57.72 MiB vs Wave 14) + p4/p12 smoke PASS. Wave 16 (8-thread CBMC --sat-solver cadical --mm pso 0/28 failed, 5/5 mutants killed; 128-byte isolated 3-state OS-futex alloc_mem_lock eliminating FIFO convoy swtch_pri 1632->0, 94.7% smaller ___H___kernel stack frame [16752B->896B] with ___rest_key_scratch & overflow-free byte-shift fast rest grant, and zero-frame tail-check leaf concurrent.scm) is verified: 148/148 PASS unified matrix + stress (+ wave16[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 22/22 PASS native TSan (0 warnings, incl. wave16[p8] 16 workers & official p4/p8), 22/22 PASS native ASan+UBSan (0/0 errors, incl. wave16[p8] 16 workers & official p4/p8), LBO 2.61x on par_oldgen_churn_live[p12], 1.78x on ht_workstealing_dag[p12], all-topology wins on ht_concurrent_kv_ycsb, first-ever Rust win on par_rest_alloc_m65536[p4] (0.5x = 2.05x faster) with 5/10 multicore workloads beating/matching Rust, and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (user 633.73s [-11.9%], sys 50.71s [-20.4%], peak RSS 1051.58 MiB) + p4/p12 smoke PASS. Wave 17 (8-thread CBMC --sat-solver cadical --mm pso 0/64 failed, 5/5 mutants killed; 128-byte isolated OS-futex sync_part condvar + decoupled sync_bar_lock eliminating __psynch_cvwait 17316->0 [-100%], 4-barrier Minor GC fusion 12->8 [-33.3%], zero-frame <=3-arg leaf ws-deque & concurrent-table-ref cutting ws-deque-try-steal! 8708->3676 [-57.8%], universal Acquire-TTAS CAS, atomic ___UNCHECKEDSTRUCTUREREF, and C23 atomic major_remote_inbox.count fixing a 16-worker TSan data race) is verified: 152/152 PASS unified matrix + stress (+ wave17[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 24/24 PASS native TSan (0 warnings, incl. 16-worker wave17[p8] & wave16[p8] + official p4/p8), 24/24 PASS native ASan+UBSan (0/0 errors, incl. 16-worker wave17[p8] & wave16[p8] + official p4/p8), LBO 1.37x on ht_graph_bfs_churn[p8], 1.31x on par_alloc_gc_m65536[p12] (GC -38.7%), 1.22x on ht_mpmc_pipeline[p12] (p50 -26.1%, cpuRatio=0.857), Rust comparison beating Rust across all multicore topologies on ht_concurrent_kv_ycsb (0.37x-0.56x, 38.56M ops/s) and ht_graph_bfs_churn (0.69x-0.80x, 150.90M ops/s) plus par_gc_pause_live_heap (0.71x [p4], 0.74x [p12]), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (real 737.94s, user 532.21s [-16.0%], sys 39.74s [-21.6%], max RSS 1068.23 MiB) + p4/p12 smoke PASS. Wave 18 (8-thread CBMC --sat-solver cadical --mm pso 0/35 failed, 5/5 mutants killed; cold-path _Thread_local slot-keyed exponential CAS contention backoff cutting par_sync_mailbox_cas[p12] ___H_cas_2d_inc_21_ 16752->4763 [-71.6%], Adaptive Hybrid CAS/FAA zero-overshoot MPMC dequeue [depth<=2 CAS / >=3 FAA] cutting lf-queue-try-dequeue! 5830->3759 [-35.5%], zero-spill 2-arg %ct-vec-copy-all! + native ##vector-cas! table updates, active-frame-validated fast O(M+n) Major & selective-evac GC admission guarded by zero-extra-mmap pool fit cutting barrier_sync_noop 5056->399 [-92.1%] at p8 and 4821->348 [-92.8%] at p12, and SYNC_GET_MSG/FFI spin tuning) is verified: 156/156 PASS unified matrix + 50/50 stress (+ wave18[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 26/26 PASS native TSan (0 warnings, incl. 16-worker wave18/17/16[p8] + official p4/p8), 26/26 PASS native ASan+UBSan (0/0 errors, incl. 16-worker wave18/17/16[p8] + official p4/p8), clean 5-pair LBO 7.47x [p4] / 2.32x [p8] / 2.07x [p12] on par_sync_mailbox_cas, 1.85x on par_alloc_gc_m65536[p4], 1.72x on par_oldgen_churn_live[p8], 1.48x on ht_workstealing_dag[p8], 1.23x on ht_graph_bfs_churn[p12], 1.14x on ht_concurrent_kv_ycsb[p12], 1.11x on par_rest_alloc_m65536[p12], first-ever all-SMP Rust sweep on par_sync_mailbox_cas (0.3x [p4], 0.8x [p8], 0.8x [p12]) plus all-SMP Rust sweep on ht_graph_bfs_churn (0.7x-0.9x) and 0.8x on ht_concurrent_kv_ycsb[p8], and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (peak RSS 1031.77 MiB, -36.46 MiB vs Wave 17) + p4/p12 smoke PASS. Wave 19 (8-thread CBMC --sat-solver cadical --mm pso 0/23 failed, 5/5 mutants killed; single-object 128-byte padded SRFI-230 atomic-flag/box/fxbox + forced-inline ___ATOMIC_SLOT_ALWAYS_INLINE [0 outlined ___gc_atomic_slot_* & 0 group_demand_commit in 230.o1 and concurrent.o1], exact young-object write-barrier range filter wb_young_lo_/wb_young_span_ cutting par_oldgen_churn_live ___gc_write_barrier_slow_val 209->0 [-100%], lock-free idle-path blocking-FFI gate sync_ffi_gate_u32 + device_close/lifecycle_drain deadlock & shutdown NULL-lifecycle fix + relaxed ___STILL_DIRTY parallel minor-GC race fix, and bounded 2-attempt Chase-Lev peer-thief CAS retry) is verified: 160/160 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4 (+ 100/100 gambit/concurrent[p12] extra stress), 28/28 PASS native TSan (0 warnings, + official p4/p8 4/4, c8[p4], 5/5 wave7[p4]), 28/28 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4, 30/30 gambit/concurrent[p12]), 5-pair interleaved A/B LBO 2.49x on ht_workstealing_dag[p12], 1.64x on ht_mpmc_pipeline[p12], 1.43x on par_rest_alloc_m65536[p12], 1.34x on par_alloc_gc_m65536[p12], 1.13x on ht_graph_bfs_churn[p12], 1.10x on ht_concurrent_kv_ycsb[p12], Rust comparison matching/beating Rust on 4/10 workloads at p12 (par_gc_pause_live_heap 0.5x, par_alloc_gc_m65536 0.8x, ht_graph_bfs_churn 0.9x, ht_concurrent_kv_ycsb 1.0x), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 20 (8-thread CBMC --sat-solver cadical --mm pso 0/21 failed, 5/5 mutants killed; in-place rest/keyword-rest local nursery compaction ___rest_try_local_nursery_gc + ___END_OF_CONT_MARKER stack break-frame guard cutting par_rest_alloc_m65536 STW GCs 9->2 [-77.8%] and GC time 72.34->9.48ms [-86.9%], hybrid spin+OS-futex ___TICKETLOCK_LOCK2/UNLOCK2 via 64-slot 128B-padded gc_primlock_sleepers[64] + C11 SEQ_CST Dekker ordering collapsing swtch_pri by 92.3%-100.0% across all contended workloads [par_oldgen_churn_live p12 1817->14, par_sync_mailbox_cas p12 2226->27, par_alloc_gc_m65536 p12 766->59], single-override primitive fast-skip prim_override_sole_glo handling boot call/cc in 2 inline basic blocks, and blocking-FFI post-spin lock-free sync_ffi_gate_try_enter retry) is verified: 164/164 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 30/30 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 30/30 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 2.64x [p4] / 2.46x [p12] on par_rest_alloc_m65536 (RSS 88.5->68.0 MiB, cpuRatio=0.833), 2.19x [p4] / 1.15x [p8] on ht_concurrent_kv_ycsb, 1.83x [p8] / 1.09x [p12] on par_oldgen_churn_live, 1.29x [p8] on ht_mpmc_pipeline, 1.10x [p12] on par_sync_mailbox_cas, and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 21 (8-thread CBMC --sat-solver cadical --mm pso 0/35 failed, 5/5 mutants killed; lock-free publish-once Acquire/Release mailbox macro-thread-mailbox-atomic-ref/set! + single-lock empty receive cutting par_sync_mailbox_cas[p12] ___H_thread_2d_send 226->105 [-53.5%], processor-private epoch-keyed 64-way SATB dedup + young/bounds filter cutting major_shade_obj_q 1139->5 [-99.6%], oversubscription-aware adaptive barrier_sync_noop & SYNC_GET_MSG spin budget [<=4: 1024, >4: 256] cutting barrier_sync_noop by 82.5%-88.8% across all 5 GC-active p12 workloads, and Chase-Lev contention backoff + progressive 64-poll ___gc_yield_os_hint cutting ht_workstealing_dag[p12] spin 13794->3527 [-74.4%] / useful work +177.8% and par_oldgen_churn_live[p12] ##thread-yield! 3572->86 [-97.6%]) is verified: 168/168 PASS unified matrix + 50/50 stress (+ 30/30 t6[p4]) + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 32/32 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 32/32 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 1.68x on ht_workstealing_dag[p12] (p999 -57.4%, cpuRatio=0.571), 1.24x [p4] / 1.11x [p8] / 1.15x [p12] on ht_mpmc_pipeline, 1.10x [p1] / 1.11x [p8] / 1.14x [p12] on par_sync_mailbox_cas, 1.14x on ht_concurrent_kv_ycsb[p12], 1.24x on par_alloc_gc_m65536[p4], cpuRatio=0.389 (-61.1% CPU) on par_oldgen_churn_live[p12], 10-workload Rust vs Wave 21 Gambit beating Rust on 5/10 workloads at p12 (ht_graph_bfs_churn 0.55x [197.1M ops/s], ht_concurrent_kv_ycsb 0.84x, par_gc_pause_live_heap 0.89x, par_alloc_gc_m65536 0.93x, par_sync_mailbox_cas 0.96x [all-SMP sweep 0.30x/0.86x/0.96x]), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 22 (zero-hardcode unbounded-N Lean 4 proof [11 theorems, 0 sorry] + dynamic-thread CBMC --mm pso sweeps across N=4, live HOST_CPUS=12, and N=16 [12/12 safe 0/408 failed, 5/5 mutants killed at N=12]; batched processor-local Minor-GC mature shading + initial-mark drain & 128B-padded TTAS major_mark_lock_ eliminating major_mark_stack_push_batch_inflight 713->0 [-100%]; zero-emutls ___pstate_mem CAS backoff & empty_yield_streak_ [0 emutls in concurrent.o1 and _thread.o] + live ___cpu_count(-1) hardware-adaptive oversubscription budgets SYNC_IS_OVERSUBSCRIBED; direct-publish FAA lf-queue enqueue + single-winner segment linking + soft shallow-regime/steal backoff; single-instruction LSE fetch-or packed scan_state cutting scan samples 1125->799 [-29.0%] on par_oldgen_churn_live[p12] and 147->101 [-31.3%] on ht_graph_bfs_churn[p12]; and two TSan-caught C11/C23 DRF fixes on Phase R-A mbits[w] and port/symbol field stores) is verified: 172/172 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 34/34 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 34/34 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 1.57x [p4] / 1.35x [p8] / 1.83x [p12] on par_sync_mailbox_cas (cpuRatio=0.421), 1.29x [p8] / 1.13x [p4] on ht_workstealing_dag (p999 -59.4%), 1.24x [p12] / 1.17x [p8] on par_alloc_gc_m65536, 1.13x on ht_graph_bfs_churn[p12], 1.12x on par_rest_alloc_m65536[p12], 1.06x [p8] / 1.04x [p12] on ht_mpmc_pipeline, 1.04x on ht_concurrent_kv_ycsb[p12], Rust comparison sweeping all 3 parallel topologies on par_gc_pause_live_heap (0.7x-0.9x) and ht_graph_bfs_churn (0.6x-0.9x) plus 0.5x/0.8x on par_sync_mailbox_cas[p4/p8] and 2.4x on ht_workstealing_dag[p12], and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + boot-gxi p4/p12 smoke PASS."
+    "note": "Phase A/B/C (c1d51213), Amp-1..4 (1d72c8cb), Wave 5 C23 hardening (fc05571b), Wave 6 remembered-set parallelism (1f33e5d5), Wave 7 OS futex GC barrier / spare pool / GEN_STATIC (6ba979c0), Wave 8 lock-free concurrent primitives / OS-futex sync barrier / anti-convoy ticketlock (7ec30f67), Wave 9 O(1) direct global binding / 256-bit primitive bloom / inline concurrent+SRFI-230 / conditional FFI unpark (38078063), Wave 10 inline_pages[32] / relaxed bloom / universal inline ___group_demand_commit / ___rest_hooks_gate / packed scan_state GC stealing / selective-evac admission (a0ef95be), Wave 11 256-page inline globals / COW flat vector buckets / zero-closure call-with-values / dual-cache Minor GC mature-skip / progress-aware ticketlock (e938fcfb), and Wave 12 (CBMC --mm pso 0/34 failed, 5/5 mutants killed; forced-inline ___BINDING_FAST_ATTR eliminating 100% of ___binding_glo_load [1797->0], 504-slot single-vector movable ___UNB2 sentinel MPMC segments with tail-cacheline-elided dequeue and bounded CAS backoff, zero-barrier relaxed-peek Chase-Lev steal with 4-attempt peer retry, 128-byte cacheline-padded SRFI-230 atomic boxes, and target-first + local-nursery generational write barrier cutting slow-path samples by 49-83%) are verified on Apple Silicon M2 Pro: 17/17 PASS (0 warnings) native Apple Clang 21 TSan (+ 68/68 srfi/230 & 55/55 concurrent 0 warnings), 17/17 PASS (0 ASan, 0 UBSan) native Apple Clang 21 ASan+UBSan (+ 68/68 srfi/230 & 55/55 concurrent 0 errors), 132/132 PASS unified multicore matrix + stress (+ c8[p8] 5/5, amp4[p8] 10/10, c14[p8] 20/20), Wave 12 interleaved A/B LBO 1.51x wall / -46.4% GC / 0.714x CPU on ht_mpmc_pipeline[p8] and 1.22x on [p12], 1.10x wall / 0.846x CPU / -41.1% p99.9 on ht_graph_bfs_churn[p8], 1.16x on par_oldgen_churn_live[p12], 10/10 paired Rust vs Wave 12 Gambit surpassing Rust on THREE concurrent multicore workloads (ht_graph_bfs_churn[p12] 220.8M ops/s = 0.61x of Rust [1.65x faster, 2.23x lower RSS], ht_concurrent_kv_ycsb[p12] 39.56M ops/s = 0.77x of Rust [1.31x faster, 2.12x lower RSS], par_gc_pause_live_heap[p12] = 0.69x of Rust [1.45x faster]), and real non-destructive Gerbil v0.19 (1cfb032c) prepare/boot-gxi/stage0 (peak RSS 1034.23 MiB, -4.10 MiB vs Wave 11) + GAMBOPT=p4/p12 smoke PASS. Both nativeRuntimeAdmitted and releaseAdmitted remain strictly false pending an upstream macOS-clean Gerbil tree completing full recursive gxtest ./... with OK. Wave 14 (CBMC --mm pso 0/71 failed, 5/5 mutants killed; immediate-fast-path & TTAS-pointer CAS, minimal-hold bump_heap_section_for_demand + 1024-spin ticketlock cutting par_alloc_gc_m65536[p12] swtch_pri 4082->100 [-97.6%] and yielding 1.43x LBO speedup / 1.29x on par_rest_alloc_m65536[p12], zero-global-lookup ___UNB2/___DELETED + read-only empty-ret concurrent queues, and object-disjoint remset_cards_split_safe splitting) is verified: 140/140 PASS unified matrix + stress, 19/19 PASS native TSan (0 warnings), 19/19 PASS native ASan+UBSan (0 errors), and non-destructive Gerbil v0.19 (1cfb032c) stage0 (user 556.34s, sys 42.55s, peak RSS 1090.16 MiB) + p4/p12 smoke PASS. Wave 15 (4-thread CBMC --mm pso 0/107 failed, 5/5 mutants killed; ARM64 NEON/8-wide homogeneous vector fill preserving -0.0, 128-byte cache-line isolated & single-load ___rest_hooks_gate + register-cached fp_cur, TSan-clean lock-free empty-runqueue SMP ##thread-yield! with polite ___CPU_RELAX() backoff, and constant-order SRFI-230 leaf lowering) is verified: 144/144 PASS unified matrix + stress, 20/20 PASS native TSan (0 warnings), 20/20 PASS native ASan+UBSan (0 errors), flamegraph hotspot collapses of -82.0% / -75.0% / -74.5% / -91.6%, LBO 1.52x [p1/p8] / 1.32x [p12] on par_alloc_gc_m65536 and 1.15x on ht_workstealing_dag[p12], first-ever Rust win on par_alloc_gc_m65536 (0.65x [p8], 0.45x [p12] = 2.22x faster than Rust), and non-destructive Gerbil v0.19 (1cfb032c) stage0 (peak RSS 1032.44 MiB, -57.72 MiB vs Wave 14) + p4/p12 smoke PASS. Wave 16 (8-thread CBMC --sat-solver cadical --mm pso 0/28 failed, 5/5 mutants killed; 128-byte isolated 3-state OS-futex alloc_mem_lock eliminating FIFO convoy swtch_pri 1632->0, 94.7% smaller ___H___kernel stack frame [16752B->896B] with ___rest_key_scratch & overflow-free byte-shift fast rest grant, and zero-frame tail-check leaf concurrent.scm) is verified: 148/148 PASS unified matrix + stress (+ wave16[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 22/22 PASS native TSan (0 warnings, incl. wave16[p8] 16 workers & official p4/p8), 22/22 PASS native ASan+UBSan (0/0 errors, incl. wave16[p8] 16 workers & official p4/p8), LBO 2.61x on par_oldgen_churn_live[p12], 1.78x on ht_workstealing_dag[p12], all-topology wins on ht_concurrent_kv_ycsb, first-ever Rust win on par_rest_alloc_m65536[p4] (0.5x = 2.05x faster) with 5/10 multicore workloads beating/matching Rust, and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (user 633.73s [-11.9%], sys 50.71s [-20.4%], peak RSS 1051.58 MiB) + p4/p12 smoke PASS. Wave 17 (8-thread CBMC --sat-solver cadical --mm pso 0/64 failed, 5/5 mutants killed; 128-byte isolated OS-futex sync_part condvar + decoupled sync_bar_lock eliminating __psynch_cvwait 17316->0 [-100%], 4-barrier Minor GC fusion 12->8 [-33.3%], zero-frame <=3-arg leaf ws-deque & concurrent-table-ref cutting ws-deque-try-steal! 8708->3676 [-57.8%], universal Acquire-TTAS CAS, atomic ___UNCHECKEDSTRUCTUREREF, and C23 atomic major_remote_inbox.count fixing a 16-worker TSan data race) is verified: 152/152 PASS unified matrix + stress (+ wave17[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 24/24 PASS native TSan (0 warnings, incl. 16-worker wave17[p8] & wave16[p8] + official p4/p8), 24/24 PASS native ASan+UBSan (0/0 errors, incl. 16-worker wave17[p8] & wave16[p8] + official p4/p8), LBO 1.37x on ht_graph_bfs_churn[p8], 1.31x on par_alloc_gc_m65536[p12] (GC -38.7%), 1.22x on ht_mpmc_pipeline[p12] (p50 -26.1%, cpuRatio=0.857), Rust comparison beating Rust across all multicore topologies on ht_concurrent_kv_ycsb (0.37x-0.56x, 38.56M ops/s) and ht_graph_bfs_churn (0.69x-0.80x, 150.90M ops/s) plus par_gc_pause_live_heap (0.71x [p4], 0.74x [p12]), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (real 737.94s, user 532.21s [-16.0%], sys 39.74s [-21.6%], max RSS 1068.23 MiB) + p4/p12 smoke PASS. Wave 18 (8-thread CBMC --sat-solver cadical --mm pso 0/35 failed, 5/5 mutants killed; cold-path _Thread_local slot-keyed exponential CAS contention backoff cutting par_sync_mailbox_cas[p12] ___H_cas_2d_inc_21_ 16752->4763 [-71.6%], Adaptive Hybrid CAS/FAA zero-overshoot MPMC dequeue [depth<=2 CAS / >=3 FAA] cutting lf-queue-try-dequeue! 5830->3759 [-35.5%], zero-spill 2-arg %ct-vec-copy-all! + native ##vector-cas! table updates, active-frame-validated fast O(M+n) Major & selective-evac GC admission guarded by zero-extra-mmap pool fit cutting barrier_sync_noop 5056->399 [-92.1%] at p8 and 4821->348 [-92.8%] at p12, and SYNC_GET_MSG/FFI spin tuning) is verified: 156/156 PASS unified matrix + 50/50 stress (+ wave18[p8/p12] 5/5, official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4), 26/26 PASS native TSan (0 warnings, incl. 16-worker wave18/17/16[p8] + official p4/p8), 26/26 PASS native ASan+UBSan (0/0 errors, incl. 16-worker wave18/17/16[p8] + official p4/p8), clean 5-pair LBO 7.47x [p4] / 2.32x [p8] / 2.07x [p12] on par_sync_mailbox_cas, 1.85x on par_alloc_gc_m65536[p4], 1.72x on par_oldgen_churn_live[p8], 1.48x on ht_workstealing_dag[p8], 1.23x on ht_graph_bfs_churn[p12], 1.14x on ht_concurrent_kv_ycsb[p12], 1.11x on par_rest_alloc_m65536[p12], first-ever all-SMP Rust sweep on par_sync_mailbox_cas (0.3x [p4], 0.8x [p8], 0.8x [p12]) plus all-SMP Rust sweep on ht_graph_bfs_churn (0.7x-0.9x) and 0.8x on ht_concurrent_kv_ycsb[p8], and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 (peak RSS 1031.77 MiB, -36.46 MiB vs Wave 17) + p4/p12 smoke PASS. Wave 19 (8-thread CBMC --sat-solver cadical --mm pso 0/23 failed, 5/5 mutants killed; single-object 128-byte padded SRFI-230 atomic-flag/box/fxbox + forced-inline ___ATOMIC_SLOT_ALWAYS_INLINE [0 outlined ___gc_atomic_slot_* & 0 group_demand_commit in 230.o1 and concurrent.o1], exact young-object write-barrier range filter wb_young_lo_/wb_young_span_ cutting par_oldgen_churn_live ___gc_write_barrier_slow_val 209->0 [-100%], lock-free idle-path blocking-FFI gate sync_ffi_gate_u32 + device_close/lifecycle_drain deadlock & shutdown NULL-lifecycle fix + relaxed ___STILL_DIRTY parallel minor-GC race fix, and bounded 2-attempt Chase-Lev peer-thief CAS retry) is verified: 160/160 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4 (+ 100/100 gambit/concurrent[p12] extra stress), 28/28 PASS native TSan (0 warnings, + official p4/p8 4/4, c8[p4], 5/5 wave7[p4]), 28/28 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4, 30/30 gambit/concurrent[p12]), 5-pair interleaved A/B LBO 2.49x on ht_workstealing_dag[p12], 1.64x on ht_mpmc_pipeline[p12], 1.43x on par_rest_alloc_m65536[p12], 1.34x on par_alloc_gc_m65536[p12], 1.13x on ht_graph_bfs_churn[p12], 1.10x on ht_concurrent_kv_ycsb[p12], Rust comparison matching/beating Rust on 4/10 workloads at p12 (par_gc_pause_live_heap 0.5x, par_alloc_gc_m65536 0.8x, ht_graph_bfs_churn 0.9x, ht_concurrent_kv_ycsb 1.0x), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 20 (8-thread CBMC --sat-solver cadical --mm pso 0/21 failed, 5/5 mutants killed; in-place rest/keyword-rest local nursery compaction ___rest_try_local_nursery_gc + ___END_OF_CONT_MARKER stack break-frame guard cutting par_rest_alloc_m65536 STW GCs 9->2 [-77.8%] and GC time 72.34->9.48ms [-86.9%], hybrid spin+OS-futex ___TICKETLOCK_LOCK2/UNLOCK2 via 64-slot 128B-padded gc_primlock_sleepers[64] + C11 SEQ_CST Dekker ordering collapsing swtch_pri by 92.3%-100.0% across all contended workloads [par_oldgen_churn_live p12 1817->14, par_sync_mailbox_cas p12 2226->27, par_alloc_gc_m65536 p12 766->59], single-override primitive fast-skip prim_override_sole_glo handling boot call/cc in 2 inline basic blocks, and blocking-FFI post-spin lock-free sync_ffi_gate_try_enter retry) is verified: 164/164 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 30/30 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 30/30 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 2.64x [p4] / 2.46x [p12] on par_rest_alloc_m65536 (RSS 88.5->68.0 MiB, cpuRatio=0.833), 2.19x [p4] / 1.15x [p8] on ht_concurrent_kv_ycsb, 1.83x [p8] / 1.09x [p12] on par_oldgen_churn_live, 1.29x [p8] on ht_mpmc_pipeline, 1.10x [p12] on par_sync_mailbox_cas, and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 21 (8-thread CBMC --sat-solver cadical --mm pso 0/35 failed, 5/5 mutants killed; lock-free publish-once Acquire/Release mailbox macro-thread-mailbox-atomic-ref/set! + single-lock empty receive cutting par_sync_mailbox_cas[p12] ___H_thread_2d_send 226->105 [-53.5%], processor-private epoch-keyed 64-way SATB dedup + young/bounds filter cutting major_shade_obj_q 1139->5 [-99.6%], oversubscription-aware adaptive barrier_sync_noop & SYNC_GET_MSG spin budget [<=4: 1024, >4: 256] cutting barrier_sync_noop by 82.5%-88.8% across all 5 GC-active p12 workloads, and Chase-Lev contention backoff + progressive 64-poll ___gc_yield_os_hint cutting ht_workstealing_dag[p12] spin 13794->3527 [-74.4%] / useful work +177.8% and par_oldgen_churn_live[p12] ##thread-yield! 3572->86 [-97.6%]) is verified: 168/168 PASS unified matrix + 50/50 stress (+ 30/30 t6[p4]) + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 32/32 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 32/32 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 1.68x on ht_workstealing_dag[p12] (p999 -57.4%, cpuRatio=0.571), 1.24x [p4] / 1.11x [p8] / 1.15x [p12] on ht_mpmc_pipeline, 1.10x [p1] / 1.11x [p8] / 1.14x [p12] on par_sync_mailbox_cas, 1.14x on ht_concurrent_kv_ycsb[p12], 1.24x on par_alloc_gc_m65536[p4], cpuRatio=0.389 (-61.1% CPU) on par_oldgen_churn_live[p12], 10-workload Rust vs Wave 21 Gambit beating Rust on 5/10 workloads at p12 (ht_graph_bfs_churn 0.55x [197.1M ops/s], ht_concurrent_kv_ycsb 0.84x, par_gc_pause_live_heap 0.89x, par_alloc_gc_m65536 0.93x, par_sync_mailbox_cas 0.96x [all-SMP sweep 0.30x/0.86x/0.96x]), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + p4/p12 smoke PASS. Wave 22 (zero-hardcode unbounded-N Lean 4 proof [11 theorems, 0 sorry] + dynamic-thread CBMC --mm pso sweeps across N=4, live HOST_CPUS=12, and N=16 [12/12 safe 0/408 failed, 5/5 mutants killed at N=12]; batched processor-local Minor-GC mature shading + initial-mark drain & 128B-padded TTAS major_mark_lock_ eliminating major_mark_stack_push_batch_inflight 713->0 [-100%]; zero-emutls ___pstate_mem CAS backoff & empty_yield_streak_ [0 emutls in concurrent.o1 and _thread.o] + live ___cpu_count(-1) hardware-adaptive oversubscription budgets SYNC_IS_OVERSUBSCRIBED; direct-publish FAA lf-queue enqueue + single-winner segment linking + soft shallow-regime/steal backoff; single-instruction LSE fetch-or packed scan_state cutting scan samples 1125->799 [-29.0%] on par_oldgen_churn_live[p12] and 147->101 [-31.3%] on ht_graph_bfs_churn[p12]; and two TSan-caught C11/C23 DRF fixes on Phase R-A mbits[w] and port/symbol field stores) is verified: 172/172 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 34/34 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 34/34 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 1.57x [p4] / 1.35x [p8] / 1.83x [p12] on par_sync_mailbox_cas (cpuRatio=0.421), 1.29x [p8] / 1.13x [p4] on ht_workstealing_dag (p999 -59.4%), 1.24x [p12] / 1.17x [p8] on par_alloc_gc_m65536, 1.13x on ht_graph_bfs_churn[p12], 1.12x on par_rest_alloc_m65536[p12], 1.06x [p8] / 1.04x [p12] on ht_mpmc_pipeline, 1.04x on ht_concurrent_kv_ycsb[p12], Rust comparison sweeping all 3 parallel topologies on par_gc_pause_live_heap (0.7x-0.9x) and ht_graph_bfs_churn (0.6x-0.9x) plus 0.5x/0.8x on par_sync_mailbox_cas[p4/p8] and 2.4x on ht_workstealing_dag[p12], and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + boot-gxi p4/p12 smoke PASS. Wave 23 (zero-hardcode unbounded-N Lean 4 proof [15 theorems, 0 sorry] + dynamic-thread CBMC --mm pso sweeps across N=4, live HOST_CPUS=12, and N=16 [12/12 safe 0/84 failed, 5/5 mutants killed at N=12]; Mitzenmacher P2C SMP thread placement add-balanced-p2c! via processor-private spawn_cursor_ and single-writer slot15 Dekker notify spreading 6/6 pipeline producers across distinct cores; non-idling cross-core ##thread-yield-steal!; single-vector 304-word movable lf-queue segment + lf-queue-enqueue-batch!/lf-queue-try-dequeue-batch! cutting lf-queue-try-dequeue! samples 3220->2319 [-28.0%]; Chase-Lev empty-recheck before backoff cutting ht_workstealing_dag[p12] swtch_pri 6508->4305 [-33.9%]; and 2-way mature-skip + 2-slot prefetch in mark_array cutting par_oldgen_churn_live mark_array.part.0 2192->1191 [-45.7%] at p12 and 2184->1385 [-36.6%] at p8) is verified: 176/176 PASS unified matrix + 50/50 stress + official srfi/230 121/121 x4 & gambit/concurrent 79/79 x4, 36/36 PASS native TSan (0 warnings, + official p4/p8 4/4 & c8[p4]), 36/36 PASS native ASan+UBSan (0/0 errors, + official p4/p8 4/4), 5-pair interleaved A/B LBO 1.32x [p4] / 1.34x [p8] / 1.20x [p12] on ht_mpmc_pipeline (p50 -59.4%/-51.0%/-26.0%, gc -51.6%/-43.6%/-20.2%, cpuRatio 0.667/0.750/0.778), 1.58x on par_oldgen_churn_live[p4], 1.34x on ht_workstealing_dag[p4], 1.18x on par_alloc_gc_m65536[p4], 1.16x on par_sync_mailbox_cas[p4], 1.13x on ht_graph_bfs_churn[p12], Rust comparison narrowing ht_mpmc_pipeline[p12] from 7.61x (28.9ms) to 3.65x same-run (18.6 vs 5.1ms; 4.23x-4.89x conservative vs Wave 22 quiet Rust 3.8ms) while beating quiet-host Rust on ht_graph_bfs_churn (0.55x), ht_concurrent_kv_ycsb (0.61x), and par_gc_pause_live_heap (0.77x), and clean from-scratch Gerbil v0.19 (1cfb032c) stage0 + boot-gxi -:p4/p12 SMP spawn smoke PASS."
   },
   "lockedPdfSha256": {
     "ocaml5-retropar-2020": "7f770b96a59ffe11ca4d03deeb00cc7eb6c595e8c48ba65842a2f5c5abb4fb42",
@@ -16674,7 +16915,7 @@
     "evidence/papers-modern-gc-architecture.lock.json": "ef7831f2070af442bee3fc5caf05dd9a31b6371e042d88d8cf833d4038a6e600",
     "dev/modeling/inputs/papers-modern-gc-amplification.json": "66155f9e14bc19fea27bdf8e79d28599687d8ac32de447d610ee77f04b184927",
     "dev/refactoring/modern-c/modern-gc-structural-amplification-design.org": "57d87a90af15cd00ee9245fdd2fe51d633617151e4758c32657d752caaf482ea",
-    "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org": "c98fa7ec0888666a6dccb9dcea3517afda2755fe7a6ac2026060531179555647",
+    "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org": "f1ecfd5115add4a41f9267e02f23852bcdaf1f473436c8d6767e490a886a5b94",
     "dev/refactoring/modern-c/diagrams/modern-gc-amplification-chain.d2": "fc2cedbc6c205762be477f584e125b8f8c9ec0e0c54f0b68feac1298990a0b8c",
     "dev/refactoring/modern-c/diagrams/modern-gc-amplification-chain.svg": "b424128e4ab8cab4f053ad795708344306d33c8d41c353179a0286f7277a2958",
     "dev/refactoring/modern-c/models/sysml/modern-gc-amplification.sysml": "315817c91aadbaa50a3265434fcf8a26a7e0948804e5752eaa1ec91b36913658",
@@ -16686,7 +16927,7 @@
     "docs/papers/lxr-immix-and-g1.md": "4fc7acabe120ec0cd47e33e2f5409e7bc14960a279bcc59c4a37f61050a8ca52",
     "docs/papers/local-heaps-dlg-marlow.md": "20224630dbdf3a331d2ed2727c42d87a3cb8d00024b944de87d5f70c3ce33222",
     "docs/papers/chez-racket-and-membalancer.md": "c120bb9952b895a0e9e6f08e5ca5f2f601380e8a94fa752b13e92bc5ffea078d",
-    "docs/papers/workstealing-and-polling.md": "df659b525b94c13de8d5ef24a384bcd3106e2623f598ff4f95784cada6c5a48f",
+    "docs/papers/workstealing-and-polling.md": "2e81ddb86b14a56e6b23ff34e849f98967ae93c4fd3c9013575d00444591b0f1",
     "docs/papers/evented-io-kqueue-epoll.md": "be40ef308a49b762b2dbceb317f561fd28b4fbeaee242e122b71d68901163272",
     "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org": "2996a2fdbbbf244dbd73308e164e02f5b9dcdf95657492e0ddd7e6cb8cfcbbb0",
     "dev/refactoring/modern-c/models/sysml/amp-algorithms-and-adversarial-contracts.sysml": "ccaa770b6fc956618e633a66a422b9a1669a19ea5c645c459e1cf44c0f988a97",
@@ -16696,7 +16937,7 @@
     "dev/refactoring/modern-c/models/lean/AmpDeepAlgorithmsRefinement.lean": "d6a7dc852691ece1ce9c715f49a604f2095f69f02c27f25955088e6cc0c83593",
     "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c": "12ee847e0b2393016ec0da46bc15b6565671bd3431392e6d8254385168a3cf3d",
     "tests/test_amplification_algorithms.py": "5a7633813a5102b0ce098e39513a2cfc08e5569496ba78ec7b42a5f5a57b51ae",
-    "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org": "cc145697e7638d3251216201810ee7f567c601b8757153dee4bf31f3c9bcbf04",
+    "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org": "9ac552f6a1d4a9372e970c9e4f0a1416f2bb1017af94126e45ac9ac48cf26939",
     "dev/refactoring/modern-c/models/sysml/amp4-pacing-refc-and-amp1-cut.sysml": "9b52076c5c8c28f84f7196b175a34037ba0b2f1a2301268fb66399f2fea11f72",
     "dev/refactoring/modern-c/diagrams/amp1-cut-and-amp4-pacing.d2": "22a49b07c9dc7b2468adf5eeb3b8f70d0823450658ed2a65e92102b082cc27fb",
     "dev/refactoring/modern-c/diagrams/amp1-cut-and-amp4-pacing.svg": "1557183a665da0fcbc760c07cf120ced35d49fc35746f889946b3af6d63353ca",
@@ -16723,6 +16964,8 @@
     "dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c": "4c604e5164ede2c34bcc334181923e81cbf5d0fada512edd4f831c0d77086d1c",
     "dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c": "9aef22304212b9e45adcdc747aa2b528d17a4bef5a0f965df965df624dc0d649",
     "dev/refactoring/modern-c/models/lean/Wave22ZeroHardcodeConcurrencyRefinement.lean": "5bc1b19ff4496286fd7f7b8b0df06db83e250849b83e96269eada33d3634891c",
-    "dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c": "307d830028b9212d0d1ec2e17f2028f9c7e5a29c37ea2b4beacee10c2f70b821"
+    "dev/refactoring/modern-c/models/cbmc/wave22_batched_minor_shade_pstate_backoff_lfq_and_lse_scan_pso.c": "307d830028b9212d0d1ec2e17f2028f9c7e5a29c37ea2b4beacee10c2f70b821",
+    "dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean": "bc200238bf5d2ff2cc39c8b006cd709012729cc451cc7738300144e6cd76d78f",
+    "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c": "4a77eb2f9e437efdffec00674c61f61d94638aaa072871a8b684882ed48b46f1"
   }
 }

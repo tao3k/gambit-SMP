@@ -3114,3 +3114,156 @@ fixes across 13 =vendor/gambit= files (zero internal plan labels):
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 27. Wave 23: Mitzenmacher Power-of-Two-Choices SMP Placement, Non-Idling Work-Stealing Yield, Single-Vector 304-Word Movable =lf-queue= + Batch APIs, Chase-Lev Empty-Recheck, & 2-Way Mature-Skip Prefetch
+
+- *Empirical Root-Cause Diagnosis (Post-Wave-22 Rust 7.6x =ht_mpmc_pipeline= Gap & Core Affinity Audit)*:
+  - Direct processor-affinity instrumentation (=.cache/tasks/wave23-diag/diag_procs.scm=)
+    revealed why Wave 22's =ht_mpmc_pipeline= stalled at =28.9ms= (=7.6x= vs Rust
+    =3.8ms=): when =idle == 0=, =##add-thread-to-run-queue-of-some-processor-out-of-line!=
+    unconditionally pushed all newly spawned threads onto =current-processor=,
+    serializing *5 of 6 pipeline producers onto a single CPU core*
+    (=procs=[5,5,5,5,5,1 | ...]=), while peer cores spinning in =##thread-yield!=
+    returned immediately on empty local =btq= without stealing queued work.
+  - Meanwhile, =lf-queue= segments still allocated 3 separate vectors (=seg=,
+    =slots[256]=, =ctrl[32]=) forcing 2 pointer chases per enqueue/dequeue;
+    =%ws-steal-raw!= invoked contention backoff without re-checking =load(top) >= b=
+    on empty races; and =mark_array= cached only a 1-way mature-skip section,
+    thrashing =___gc_find_msection_cached= on graphs spanning >=2 mature sections.
+- *7 Native =vendor/gambit= Files Modified (Base =56761cbf=, Zero Plan Labels)*:
+  1. =include/_gambit/memory_state.h.in= & =lib/_mem/memory-lifecycle.inc=:
+     Added processor-private =unsigned int spawn_cursor_;= right after
+     =empty_yield_streak_;= (reusing existing 4-byte alignment padding with zero
+     struct size growth), zero-initialized in both processor init and reset paths.
+  2. =lib/_thread.scm=:
+     - *Protocol A (Mitzenmacher Power-of-Two-Choices Placement, =add-balanced-p2c!=)*:
+       When =idle <= 0= and =np > 1=, chooses two distinct remote candidates
+       =id1, id2= from processor-private =spawn_cursor_=, probes emptiness
+       lock-free via =macro-processor-runq-nonempty?=, inserts into the preferred
+       peer under non-blocking =macro-trylock-processor!=, and notifies idle
+       waiters via =macro-notify-idle-after-local-enqueue! (macro-current-processor)=
+       so =slot15= stays strictly single-writer (0 TSan races) while preserving
+       the global =##vm-enqueue-epoch-sum= =SEQ_CST= Dekker wakeup invariant.
+     - *Protocol B (Non-Idling Cross-Core Work-Stealing Yield, =##thread-yield-steal!=)*:
+       On empty local =btq= at =s == 4u || (s & 15u) == 0u=, probes up to
+       =min(np - 1, 4)= rotating peers lock-free and steals one unpinned runnable
+       thread under deadlock-free =trylock(victim)= + =trylock(cand)=, pushing
+       =current-thread= into =current-processor='s =btq= and restoring =cand=.
+  3. =lib/gambit/concurrent/concurrent.scm=, =concurrent.sld=, & =concurrent#.scm=:
+     - *Protocol C (Single-Vector 304-Word Movable =lf-queue= + Batch APIs + Chase-Lev Empty-Recheck)*:
+       Replaced the 3-vector segment with one 304-word movable vector (=305= words
+       with header <= =___MSECTION_BIGGEST = 512=): =seg[0]=head= (CL0),
+       =seg[16]=tail= (CL1), =seg[32]=next= (CL2), =seg[48..303]=256= 16-way
+       cache-line-permuted slots (CL3..18), updating all write barriers and both
+       compiled and interpreted paths. Exported =lf-queue-enqueue-batch!= and
+       =lf-queue-try-dequeue-batch!=. Added =if (___INT(___atomic_word_load(tp, 0)) >= b) break;=
+       before calling =___gc_cas_contention_backoff(___ps, tp, 0)= in =%ws-steal-raw!=.
+  4. =lib/_mem/copy-reservations.inc=:
+     - *Protocol D (2-Way Mature-Skip Cache + 2-Slot-Ahead Prefetch)*:
+       Added register-cached 2nd mature-skip way (=mskip_base2= / =mskip_sec2=)
+       and 2-slot-ahead =__builtin_prefetch(___BODY0(pf_obj) - 1, 0, 1)= inside
+       =mark_array= (using =hdr_addr= to avoid macOS =<netdb.h>= =h_addr= macro
+       collision).
+- *Zero-Hardcode Formal Verification — Unbounded-N Lean 4 Proof + Dynamic-Thread CBMC PSO Sweep*:
+  - *Lean 4 Unbounded-N Proof (=dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean=)*:
+    =lean= verifies *0 errors, 0 warnings, 0 =sorry=* across *15* theorems for
+    arbitrary unbounded =np, hw : Nat=:
+    =p2c_target_in_bounds=, =p2c_prefers_empty_first=, =p2c_prefers_empty_second=,
+    =p2c_cand1_distinct_from_self=, =cross_proc_dekker_no_lost_wake=,
+    =decAt_sum=, =incAt_sum=, =steal_yield_conserves_total_runnable=,
+    =getAt_decAt_self=, =getAt_incAt_other=, =steal_yield_reduces_victim_backlog=,
+    =lfq_single_vec_slot_disjoint_from_ctrl=, =lfq_single_vec_slot_injective=,
+    =lfq_single_vec_movable_bound=, and =two_way_mature_skip_sound=.
+  - *Zero-Hardcode Dynamic-Thread CBMC PSO Model (=dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c=)*:
+    Native dynamic loop =for (tid = 0; tid < n_workers; tid++) { __CPROVER_ASYNC_W: proto_worker(tid, n_workers); }=
+    with symbolic =n_workers in [2, MODEL_MAX_WORKERS]=, parameterized by
+    =-DMODEL_PROTOCOL=0..3= and =-DMODEL_MAX_WORKERS=${N}u=. Passes *12/12* safe
+    sweeps (*0/84 failed* across all 3 scales: =N=4= [0/28], live =HOST_CPUS=12=
+    [0/28], =N=16= [0/28]) and kills *5/5* weak-memory/ownership mutants (=rc=10=)
+    at live =HOST_CPUS=12=:
+    =MUTANT_1= (=proto=0=, 1/10 failed: drop =SEQ_CST= Dekker fence in notify-idle -> lost wakeup),
+    =MUTANT_2= (=proto=1=, 3/5 failed: drop RELEASE fence on victim =btq_leftmost= publish -> uninit payload),
+    =MUTANT_3= (=proto=1=, 1/5 failed: drop atomic =trylock(cand)= ownership guard -> duplicate execution),
+    =MUTANT_4= (=proto=2=, 2/6 failed: drop RELEASE fence on =seg[32]=next= link -> uninit successor read),
+    =MUTANT_5= (=proto=3=, 2/7 failed: drop RELEASE fence on =ws-deque= =push(bot=1)= -> empty-recheck thief reads uninit slot).
+- *Track A — Unified Multicore Matrix (176/176) + Stress (50/50) + Official Stdlib (=.cache/tasks/wave23-profile/track_a_summary.json=)*:
+  - *100/100 PASS* on =run-multicore-suite.py= across =p1, p4, p8, p12=.
+  - *76/76 PASS* on =amp4= + =wave6..23= adversarial suites across =p1, p4, p8, p12=
+    (=wave23= verifies oversubscribed P2C core spread + cross-core =thread-yield!=
+    stealing, single-vector 304-word =lf-queue= + batch enqueue/dequeue across
+    >45 segment boundaries & GC, Chase-Lev empty-recheck steal under 16 workers,
+    and 2-way mature-skip + prefetch across multi-section mature live graphs).
+  - *50/50 PASS* stress: =amp4[p8]= 10/10, =wave23[p8]= 5/5, =wave23[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5.
+  - Official stdlib suites: =srfi/230= *121/121 PASS* and =gambit/concurrent=
+    *79/79 PASS* across =p1, p4, p8, p12= (*8/8 PASS*).
+- *Track B — Native Apple Clang 21 ASan+UBSan (=.cache/tasks/wave23-profile/asan_w23.log=)*:
+  - *36/36 PASS, 0 ASan errors, 0 UBSan errors* (including 16-worker
+    =wave23/22/21/20/19/18/17/16[p8]=), plus official =srfi/230= (=121/121=) &
+    =gambit/concurrent= (=79/79=) at =p4= and =p8= (*4/4 PASS, 0/0*).
+- *Track C — Native Apple Clang 21 TSan (=.cache/tasks/wave23-profile/tsan_w23.log=)*:
+  - *36/36 PASS, 0 TSan warnings* (including 16-worker
+    =wave23/22/21/20/19/18/17/16[p8]=), plus official =srfi/230= &
+    =gambit/concurrent= at =p4= and =p8= (*4/4 PASS, 0 warnings*), and
+    =c8[p4]= (*PASS, 0 warnings*).
+- *Post-Wave-23 Binary, Core-Spread & 3-Second =sample= Flamegraph Confirmation (=.cache/tasks/wave23-profile/sample_w23_summary.json=)*:
+  - =concurrent.o1= and =_thread.o=: *0* =__emutls_get_address= symbols;
+    =230.o1= and =concurrent.o1=: *0* outlined =___gc_atomic_slot_*= calls.
+  - =diag_procs.scm [p12]= core affinity: 6 producers spread across *6/6 distinct
+    cores* (=procs=[0,9,11,4,10,7]= and =[7,4,2,10,11,0]= vs Wave 22's
+    =[2,2,2,2,7,2]= / =[5,5,5,5,5,1]=), cutting =no-ctr= *8.16 -> 6.61ms (-19.0%)*
+    and =no-clock= *6.16 -> 4.89ms (-20.6%, mutator 2.91ms)*.
+  - =ht_mpmc_pipeline [p12]=: =lf-queue-try-dequeue!= *3220 -> 2319 (-28.0%)*,
+    =run-ht-mpmc-pipeline= *4298 -> 3824 (-11.0%)*.
+  - =par_oldgen_churn_live=: =mark_array.part.0= *2192 -> 1191 (-45.7%)* at =p12=
+    and *2184 -> 1385 (-36.6%)* at =p8=; =scan= *926 -> 543 (-41.4%)* at =p8=.
+  - =ht_workstealing_dag [p12]=: =swtch_pri= *6508 -> 4305 (-33.9%)*,
+    =ws-deque-try-steal!= *5659 -> 5255 (-7.1%)*.
+  - =par_sync_mailbox_cas [p12]=: =___H_cas_2d_inc_21_= *3744 -> 1568 (-58.1%)*,
+    =___gc_cas_contention_backoff= *3582 -> 958 (-73.3%)*.
+- *5-Pair Interleaved A/B LBO (=wave22-pre23-build= vs =unified-1d72c8cb-build=, =.cache/tasks/wave23-profile/lbo_wave23_results.json=)*:
+  - =ht_mpmc_pipeline=: *1.32x* at =p4= (=22.85 -> 17.33ms=, GC =7.90 -> 3.82ms=
+    [-51.6%], =p50 13657 -> 5543us= [-59.4%], =p999 16311 -> 8801us= [-46.0%],
+    =cpuRatio=0.667=, RSS =40.5 -> 33.8 MiB=), *1.34x* at =p8= (=25.42 -> 19.01ms=,
+    GC =6.91 -> 3.90ms= [-43.6%], =p50 10673 -> 5233us= [-51.0%], =p999 14469 -> 7973us=
+    [-44.9%], =cpuRatio=0.750=), and *1.20x* at =p12= (=19.25 -> 16.08ms=, GC
+    =4.06 -> 3.24ms= [-20.2%], =p50 4820 -> 3567us= [-26.0%], =p999 10797 -> 7208us=
+    [-33.2%], =cpuRatio=0.778=).
+  - =par_oldgen_churn_live=: *1.58x* at =p4= (=34.55 -> 21.87ms=, GC =16.47 -> 10.25ms=
+    [-37.8%]), *1.10x* at =p1=, *1.06x* at =p8=, parity at =p12= (GC =10.26 -> 8.86ms=).
+  - =ht_workstealing_dag [p4]=: *1.34x* (=12.20 -> 9.13ms=, =p50 88 -> 53us= [-39.8%],
+    =cpuRatio=0.600=); =par_alloc_gc_m65536 [p4]=: *1.18x* (=33.43 -> 28.29ms=,
+    =cpuRatio=0.778=); =par_sync_mailbox_cas [p4]=: *1.16x* (=11.23 -> 9.68ms=);
+    =ht_graph_bfs_churn [p12]=: *1.13x* (=21.54 -> 19.08ms=);
+    =par_rest_alloc_m65536=: *1.08x* [p1] / *1.10x* [p4] / *1.02x* [p8].
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 23 Gambit SMP (=.cache/tasks/wave23-profile/rust-vs-gambit-wave23/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - Note: A concurrent sibling =gerbil-smp= compiler build added host load during
+    Stage 2; we report both same-run ratios and conservative ratios vs Wave 22's
+    quiet-host Rust baseline.
+  - =ht_mpmc_pipeline=: Gambit =p12= dropped *28.9 -> 18.6ms (-35.6%)* (LBO
+    =16.08ms=), narrowing the Rust gap from =7.61x= to *3.65x* same-run
+    (=18.6ms vs 5.1ms=; =2.13x= at =p4= [=16.4ms vs 7.7ms=]; =4.23x–4.89x=
+    conservative vs Wave 22 quiet-host Rust =3.8ms=).
+  - Gambit =p12= beats Rust on *6/10* workloads same-run (and beats even Wave 22's
+    quiet-host Rust baseline on *3/10*): =par_gc_pause_live_heap= *0.38x*
+    (=11.7 vs 31.2ms=; *0.77x* vs quiet Rust =15.1ms=), =ht_graph_bfs_churn=
+    *0.48x* (=16.3 vs 34.3ms=, *193.0M ops/s*; *0.55x* vs quiet Rust =29.7ms=),
+    =ht_concurrent_kv_ycsb= *0.57x* (=13.6 vs 23.9ms=; *0.61x* vs quiet Rust
+    =22.2ms=), =par_oldgen_churn_live= *0.77x* (=9.9 vs 12.8ms=, sweeping
+    =p1/p4/p8/p12=), =par_alloc_gc_m65536= *0.86x* (=12.5 vs 14.5ms=), and
+    =par_compute_fib= *0.88x* (=121.6 vs 138.2ms=).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave23-gerbil-spot/=)*:
+  Clean =configure=, =prepare=, =boot-gxi=, and from-scratch =stage0= full
+  bootstrap build (=[*] Done=, =exit=0=) against final Wave 23
+  =unified-1d72c8cb-build=, plus =boot-gxi -:p4= 16-thread SMP =spawn=
+  (=(GERBIL-W23-P4-OK v0.19-dev-178-gdf2c5ee8 4 1240)=) and =boot-gxi -:p12=
+  24-thread SMP =spawn= (=(GERBIL-W23-P12-OK v0.19-dev-178-gdf2c5ee8 12 4324)=);
+  original =../gerbil-gambit-bootstrap-audit= verified completely unchanged
+  (=0 dirty=).
+- *Cleanliness & Architectural Audits*: Zero plan-label hits (=WAVE23_PLAN_LABEL_HITS=0=)
+  across all added lines of all 7 modified =vendor/gambit= source files; all
+  Modern GC unittest suites pass; =sysml -strict -validate dev= zero errors;
+  =lean Wave23SchedulerAndSingleVecMpmcRefinement.lean= 0 errors / 0 =sorry=.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.

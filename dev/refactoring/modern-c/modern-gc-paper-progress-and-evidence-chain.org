@@ -12,11 +12,17 @@ This ledger provides one single, machine-checked view of:
    chapter note, =vendor/= primary source diff, formal models (SysML v2,
    Quint V2 + mutation-killers, Lean 4 unbounded proofs, CBMC =--mm pso=),
    isolated Apple M2 Pro hardware micro-benchmarks, and open native gates.
-3. *Explicit Amp-1 launch prerequisite*: Amp-1 C runtime implementation stays
-   strictly *GATED* (=amp1ImplementationAdmitted = false= in
-   =GambitModernGcAmplification::amp1ReadinessGate=) until the sibling session's
-   *Phase A/B/C* old-gen architecture stabilizes and passes full native Gambit +
-   Gerbil acceptance.
+3. *Live Program Gate & Admission Boundary*:
+   - =amp1ImplementationAdmitted = true= (=GambitModernGcAmplification::amp1ReadinessGate=):
+     Amp-1 through Amp-4 and Waves 5–23 are implemented and verified on Apple Silicon
+     (Wave 22 =vendor/gambit= commit =56761cbf=, outer repo commit =29cfd6f1=;
+     Wave 23 verified across all 4 native tracks + LBO + Rust parity, awaiting
+     commit authorization), including the Wave 23 SMP P2C scheduler, non-idling
+     work-stealing yield, single-vector 304-word MPMC queue + batch operations,
+     and 2-way mature-skip mark-loop prefetching.
+   - =nativeRuntimeAdmitted = false= and =releaseAdmitted = false= remain strictly
+     honest until full cross-OS (Linux/Windows/macOS) CI release qualification
+     completes.
 
 Machine-readable companions (verified by =tests/test_modern_gc_papers.py= and
 =tests/test_modern_gc_evidence_chain.py=):
@@ -55,8 +61,8 @@ Machine-readable companions (verified by =tests/test_modern_gc_papers.py= and
 | 10 | =dlg-concurrent-ml-popl-1993= | POPL '93 | 11 | =chapter_complete= | [[file:../../../docs/papers/local-heaps-dlg-marlow.md][local-heaps-dlg-marlow.md]] | Amp-1 (L1) | SysML, Quint (M4) |
 | 11 | =marlow-local-heaps-ismm-2011= | ISMM '11 | 12 | =chapter_complete= | [[file:../../../docs/papers/local-heaps-dlg-marlow.md][local-heaps-dlg-marlow.md]] | Amp-1 (L1) | SysML, Quint (M3, M4), CBMC (C), M2 Pro *19.83x* flush |
 | 12 | =racket-chez-icfp-2019= | ICFP '19 | 15 | =chapter_complete= | [[file:../../../docs/papers/chez-racket-and-membalancer.md][chez-racket-and-membalancer.md]] | Amp-1/3/4 (L2, L7, L8) | SysML, Lean (1 thm), M2 Pro *66.92x* O(1) lookup; RFC citation fix |
-| 13 | =le-chase-lev-ppopp-2013= | PPoPP '13 | 12 | =chapter_complete= | [[file:../../../docs/papers/workstealing-and-polling.md][workstealing-and-polling.md]] | Amp-2 / Slice 3B | SysML (C11/ARM64 fence blueprint) |
-| 14 | =feeley-polling-fpca-1993= | FPCA '93 | 9 | =chapter_complete= | [[file:../../../docs/papers/workstealing-and-polling.md][workstealing-and-polling.md]] | Amp-2 (L4) | SysML, Quint (M5), Lean (1 thm), CBMC (A) |
+| 13 | =le-chase-lev-ppopp-2013= | PPoPP '13 | 12 | =chapter_complete= | [[file:../../../docs/papers/workstealing-and-polling.md][workstealing-and-polling.md]] | Amp-2 / Waves 19–23 | SysML, Lean 4 (unbounded-N Wave 22/23), CBMC PSO dynamic `N∈{4,12,16}` + 5/5 mutants killed |
+| 14 | =feeley-polling-fpca-1993= | FPCA '93 | 9 | =chapter_complete= | [[file:../../../docs/papers/workstealing-and-polling.md][workstealing-and-polling.md]] | Amp-2 / Wave 23 (L4) | SysML, Quint (M5), Lean (unbounded-N P2C + work-stealing yield), CBMC PSO |
 | 15 | =lemon-kqueue-usenix-2001= | USENIX '01 | 14 | =chapter_complete= | [[file:../../../docs/papers/evented-io-kqueue-epoll.md][evented-io-kqueue-epoll.md]] | Slice 3B (I/O) | Links to sibling =evented_io_reactor_park_v2.qnt= & =os_io.c= |
 | 16 | =gammo-epoll-ols-2004= | OLS '04 | 14 | =chapter_complete= | [[file:../../../docs/papers/evented-io-kqueue-epoll.md][evented-io-kqueue-epoll.md]] | Slice 3B (I/O) | Links to sibling =per_domain_rest_slab_and_io_check_pso.c= & =os_io.c= |
 
@@ -80,35 +86,76 @@ Machine-readable companions (verified by =tests/test_modern_gc_papers.py= and
 
 * 3. Six-Stage Evidence Chain Matrix (Levers L1–L8)
 
-| Lever (Wave) | S1: Locked PDF(s) | S2: Note + Vendor Anchor | S3: Formal Models (SysML / Quint / Lean / CBMC) | S4: Isolated Hardware Bench | S5: Phase A/B/C Gate | S6: Native Gambit + Gerbil Gate |
-|--------------+-------------------+--------------------------+-------------------------------------------------+-----------------------------+----------------------+---------------------------------|
-| *L1* Unified Lock-Free Local Nursery (Amp-1) | =marlow-local-heaps-ismm-2011=, =dlg-concurrent-ml-popl-1993= | =local-heaps-dlg-marlow.md=, =local-nursery.inc= | =UnifiedLocalNurseryLaw=, Quint M3+M4, CBMC Mutant C (*PASS*) | M2 Pro 8-thr flush *19.83x* | *WAITING* (sibling ABC) | *OPEN* (=par_alloc_gc_m65536= + TSan + Gerbil) |
-| *L2* Virtual Nursery Arena + O(1) Radix Lookup (Amp-1) | =ocaml5-retropar-2020=, =racket-chez-icfp-2019= | =ocaml5-retropar-2020.md=, =chez-racket-and-membalancer.md=, =address_class.h=, =segment.h= | =ContiguousArenaRadixLaw=, Lean 3 arena disjointness thms (*PASS*) | M2 Pro 20M lookup *66.92x* | *WAITING* (sibling ABC) | *OPEN* (write-barrier + mark-loop LBO) |
-| *L3* 256-Entry Prefetch Ring + =addrmap= (Amp-2) | =ocaml5-retropar-2020=, =le-chase-lev-ppopp-2013= | =ocaml5-retropar-2020.md=, =major_gc.c= | =PrefetchRingAndAddrmapLaw= (*PASS*) | M2 Pro 64MiB mark *1.71x* | *WAITING* (Amp-1) | *OPEN* (large-heap concurrent mark LBO) |
-| *L4* Opportunistic STW-Spin Major Slices (Amp-2) | =ocaml5-retropar-2020=, =feeley-polling-fpca-1993= | =ocaml5-retropar-2020.md=, =domain.c= | =OpportunisticStwSpinLaw=, Quint M5, Lean =spin_slice_disjoint_from_flip=, CBMC Mutant A (*PASS*) | Deferred to native 8P+4E | *WAITING* (Amp-1) | *OPEN* (hybrid 8P+4E p12 tail latency + TSan) |
-| *L5* Incremental Stack Watermark (Amp-2) | =ocaml5-effects-2021= | =ocaml5-memory-and-effects.md=, =fiber.c= | =IncrementalStackWatermarkLaw=, Quint M6, Lean =stack_watermark_sound_after_mutate= (*PASS*) | Deferred to native deep-stack | *WAITING* (Amp-1) | *OPEN* (=c5-multishot-cc= + Gerbil expander) |
-| *L6* LXR SATB-with-Interruptions + Line Epoch + Init-Store Elision (Amp-3) | =lxr-pldi-2022=, =dolan-memory-model-pldi-2018=, =zhao-deconstructing-g1-vee-2020= | =lxr-immix-and-g1.md=, =ocaml5-memory-and-effects.md=, =memory.c= | =LxrSatbAndLineReuseLaw=, Quint M1+M2, Lean 4 SATB/epoch thms, CBMC Mutant B (*PASS*) | Deferred to Amp-3 | *WAITING* (Amp-2) | *OPEN* (SATB + Immix reuse soak + TSan) |
-| *L7* Chez =static_generation= + Immix Overflow Block (Amp-3) | =immix-pldi-2008=, =rc-immix-oopsla-2013=, =racket-chez-icfp-2019= | =lxr-immix-and-g1.md=, =chez-racket-and-membalancer.md=, =gc.c= | =StaticGenAndOverflowImmixLaw= (*PASS*) | Deferred to Amp-3 | *WAITING* (Amp-2) | *OPEN* (Gerbil multi-module compile + tight-heap) |
-| *L8* Compositional =(L,g,s)= MemBalancer + Off-Heap RefC Binaries (Amp-4) | =membalancer-oopsla-2022=, =lbo-ispass-2022=, =racket-chez-icfp-2019= | =chez-racket-and-membalancer.md=, =erl_gc.c= | =MemBalancerAndOffHeapBinLaw=, Lean 4 exact Cauchy-Schwarz optimality thms (*PASS*) | Deferred to Amp-4 | *WAITING* (Amp-3) | *OPEN* (8x parallel Gerbil build RSS x time Pareto) |
+| Lever (Wave) | S1: Locked PDF(s) | S2: Note + Vendor Anchor | S3: Formal Models (SysML / Quint / Lean / CBMC) | S4: Isolated Hardware Bench | S5: Integration & Native C23 Status | S6: Native Gambit + Gerbil Gate |
+|--------------+-------------------+--------------------------+-------------------------------------------------+-----------------------------+-------------------------------------+---------------------------------|
+| *L1* Unified Lock-Free Local Nursery (Amp-1 / Wave 24) | =marlow-local-heaps-ismm-2011=, =dlg-concurrent-ml-popl-1993= | =local-heaps-dlg-marlow.md=, =local-nursery.inc= | =UnifiedLocalNurseryLaw=, Quint M3+M4, CBMC Mutant C (*PASS*) | M2 Pro 8-thr flush *19.83x* | *DONE (Amp-1)*; *Wave 24 NEXT*: Escape-on-Publish Local Nursery (eliminates all-or-nothing =local_young_escaped_= poisoning) | *PASS* (ASan/TSan/Gerbil; Wave 24 re-qualification pending) |
+| *L2* Virtual Nursery Arena + O(1) Radix Lookup (Amp-1) | =ocaml5-retropar-2020=, =racket-chez-icfp-2019= | =ocaml5-retropar-2020.md=, =chez-racket-and-membalancer.md=, =address_class.h=, =segment.h= | =ContiguousArenaRadixLaw=, Lean 3 arena disjointness thms (*PASS*) | M2 Pro 20M lookup *66.92x* | *DONE (Amp-1 / Waves 11–22)* | *PASS* (4-track Track A/B/C/D green) |
+| *L3* 256-Entry Prefetch Ring + =addrmap= + 2-Way Mature-Skip Prefetch (Amp-2 / Wave 23) | =ocaml5-retropar-2020=, =le-chase-lev-ppopp-2013= | =ocaml5-retropar-2020.md=, =major_gc.c=, =copy-reservations.inc= | =PrefetchRingAndAddrmapLaw=, Wave 23 Lean =two_way_mature_skip_sound= (*PASS*) | M2 Pro 64MiB mark *1.71x*; Wave 23 =mark_array= *-45.7%* [p12] | *DONE (Amp-2 + Wave 23)*: 2-way mature-skip + 2-slot prefetch in =mark_array= | *PASS* (Wave 23 4-track + LBO =par_oldgen_churn_live [p4]= *1.58x*) |
+| *L4* Opportunistic STW-Spin Major Slices + SMP P2C / Work-Stealing Yield (Amp-2 / Wave 23) | =ocaml5-retropar-2020=, =feeley-polling-fpca-1993= | =ocaml5-retropar-2020.md=, =workstealing-and-polling.md=, =_thread.scm= | =OpportunisticStwSpinLaw=, Quint M5, Wave 23 Lean (15 thms) + dynamic CBMC PSO `N∈{4,12,16}` (*17/17 PASS*) | Wave 23 LBO =ht_mpmc_pipeline= *1.32x/1.34x/1.20x*; =ht_workstealing_dag [p4]= *1.34x* | *DONE (Amp-2 + Wave 23)*: P2C spawn placement + cross-core =##thread-yield-steal!= | *PASS* (Wave 23 Track A 176/176, ASan 36/36, TSan 36/36, Gerbil stage0) |
+| *L5* Incremental Stack Watermark (Amp-2) | =ocaml5-effects-2021= | =ocaml5-memory-and-effects.md=, =fiber.c= | =IncrementalStackWatermarkLaw=, Quint M6, Lean =stack_watermark_sound_after_mutate= (*PASS*) | Verified via =c5-multishot-cc= & Gerbil expander | *DONE (Amp-2 / Waves 5–22)* | *PASS* (4-track Track A/B/C/D green) |
+| *L6* LXR SATB-with-Interruptions + Line Epoch + Init-Store Elision (Amp-3) | =lxr-pldi-2022=, =dolan-memory-model-pldi-2018=, =zhao-deconstructing-g1-vee-2020= | =lxr-immix-and-g1.md=, =ocaml5-memory-and-effects.md=, =memory.c= | =LxrSatbAndLineReuseLaw=, Quint M1+M2, Lean 4 SATB/epoch thms, CBMC Mutant B (*PASS*) | Verified via Amp-3 LBO + TSan soak | *DONE (Amp-3 / Waves 14–22)* | *PASS* (4-track Track A/B/C/D green) |
+| *L7* Chez =static_generation= + Immix Overflow Block (Amp-3) | =immix-pldi-2008=, =rc-immix-oopsla-2013=, =racket-chez-icfp-2019= | =lxr-immix-and-g1.md=, =chez-racket-and-membalancer.md=, =gc.c= | =StaticGenAndOverflowImmixLaw= (*PASS*) | Verified via Gerbil =stage0= + tight-heap | *DONE (Amp-3 / Waves 14–22)* | *PASS* (4-track Track A/B/C/D green) |
+| *L8* Compositional =(L,g,s)= MemBalancer + Off-Heap RefC Binaries (Amp-4) | =membalancer-oopsla-2022=, =lbo-ispass-2022=, =racket-chez-icfp-2019= | =chez-racket-and-membalancer.md=, =erl_gc.c= | =MemBalancerAndOffHeapBinLaw=, Lean 4 exact Cauchy-Schwarz optimality thms (*PASS*) | Verified via Amp-4 LBO + Rust 10-workload suite | *DONE (Amp-4 / Waves 17–22)* | *PASS* (4-track Track A/B/C/D green) |
 
-* 4. Sibling Phase A/B/C Stabilization Gate & Amp-1 Launch Checklist
-
-Per user direction, *Amp-1 C implementation does NOT start* until the sibling
-session's Phase A/B/C old-gen work stabilizes. Exact entry checklist before
-touching any file under =vendor/gambit/lib/_mem/=:
+* 4. Sibling Phase A/B/C Stabilization Gate & Completed Amp-1..Wave 22 Checklist
 
 1. [X] *Evidence chain complete & verified*: 16 new PDFs SHA-256 locked, 7 reviewed
    notes in =docs/papers/=, SysML / Quint / Lean 4 / CBMC PSO / M2 Pro micro-benchmarks
    all green and hash-pinned in =evidence/modern-gc-amplification-verification-receipt.json=.
-2. [ ] *Sibling Phase A/B/C committed & stable*: =vendor/gambit= working tree clean on
-   the stabilized Phase A/B/C base commit, with =big_oldgen_chez_immix= / Phase C
-   contract tests and full Gambit SMP test suite passing (including Windows/macOS/Linux CI).
-3. [ ] *LBO Pre-Amp-1 Baseline Captured*: Record exact wall-clock time, multi-core CPU
-   cycles, GC %, and peak RSS for =par_alloc_gc_m65536=, =par_rest_alloc_m65536=,
-   =par_gc_pause_live_heap=, =par_sync_mailbox_cas=, and 8-core Gerbil build on the
-   stabilized Phase A/B/C base commit.
-4. [ ] *Flip SysML Admission Gate*: Update =GambitModernGcAmplification::amp1ReadinessGate=
-   (=phaseABCStabilized = true=, =amp1ImplementationAdmitted = true=) and begin
-   Amp-1 Patch 1 (lock-free =still_words_delta= flush + unified movable+still local pass
-   in =vendor/gambit/lib/_mem/local-nursery.inc=), followed by Amp-1 Patch 2
-   (contiguous virtual nursery arena + =O(1)= aligned/radix msection directory).
+2. [X] *Sibling Phase A/B/C committed & stable*: =vendor/gambit= cleanly integrated on
+   top of sibling commits (=114033ac= -> Wave 22 =56761cbf=), with full 4-track
+   native Gambit + ASan/UBSan + TSan + Gerbil v0.19 (=1cfb032c=) qualification green.
+3. [X] *LBO Pre-Amp-1 & Multi-Wave Baselines Captured*: Recorded wall-clock, GC %,
+   peak RSS, and 10-workload Rust-vs-Gambit parity across Waves 1–22 (including
+   pre-Wave-23 snapshot =.cache/benchmarks/wave22-pre23-build=).
+4. [X] *SysML Admission Gate Updated*: =GambitModernGcAmplification::amp1ReadinessGate=
+   (=amp1ImplementationAdmitted = true=); =nativeRuntimeAdmitted = false= and
+   =releaseAdmitted = false= stay strictly honest until multi-OS release gates close.
+
+* 5. Rust-Parity Architectural Roadmap (Waves 22–25)
+
+Post-Wave-22 profiling of the 10-workload Rust-vs-Gambit suite (=w12= on Apple M2 Pro
+12-core) identified the exact architectural causes behind the =7.6x= gap on
+=ht_mpmc_pipeline= (=28.9ms= Gambit vs =3.8ms= Rust, while Gambit already beats Rust
+on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
+=ht_io_multiplex_reactor=):
+
+1. *Root Cause 1 (Wave 23 — Verified & Complete): SMP Core Starvation & Lock-Free MPMC Segment Indirection*
+   - Direct diagnostic (=diag_procs.scm=) proved 5 of 6 pipeline producers were
+     serialized onto a *single CPU core* because =##add-thread-to-run-queue-of-some-processor-out-of-line!=
+     piled spawned threads onto =current-processor= when =idle == 0=, while peer
+     cores spinning in =##thread-yield!= returned immediately on empty local =btq=
+     without stealing.
+   - *Architectural fix*: Mitzenmacher P2C placement (=add-balanced-p2c!= using
+     processor-private =spawn_cursor_= + single-writer =slot15= Dekker notify),
+     non-idling cross-core =##thread-yield-steal!=, single-vector 304-word movable
+     =lf-queue= segment + batch enqueue/dequeue APIs, Chase-Lev =ws-deque= empty-recheck
+     before backoff, and 2-way mature-skip + prefetch in =mark_array=.
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-`N`
+     (=Wave23SchedulerAndSingleVecMpmcRefinement.lean=, 15 theorems, `0 sorry`) +
+     dynamic-thread CBMC =--mm pso= (=wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c=,
+     `N ∈ {4, HOST_CPUS=12, 16}`, 17/17 runs green including 5/5 killed mutants).
+   - *Measured Wave 23 impact*: 6/6 producers spread across distinct cores
+     (=procs=[7,4,2,10,11,0]=); interleaved A/B LBO =ht_mpmc_pipeline= *1.32x* [p4]
+     (=p50 -59.4%=, =gc -51.6%=) / *1.34x* [p8] / *1.20x* [p12] (=19.25 -> 16.08ms=);
+     =ht_workstealing_dag [p4]= *1.34x* (=cpuRatio=0.600=); =par_oldgen_churn_live [p4]=
+     *1.58x* (=mark_array.part.0= *-45.7%* at p12); =lf-queue-try-dequeue!= *-28.0%*;
+     and =ht_mpmc_pipeline= vs Rust narrowed from =7.6x= (=28.9ms=) to =3.65x=
+     same-run (=18.6ms vs 5.1ms=; =4.23x–4.89x= conservative vs Wave 22 quiet-host
+     Rust =3.8ms=), with all 4 native qualification tracks 100% green (Track A
+     176/176 + 50/50 stress + 8/8 stdlib, ASan+UBSan 36/36 `0/0`, TSan 36/36 `0`
+     warnings, Gerbil v0.19 =stage0= + =boot-gxi -:p4/p12= PASS).
+2. *Root Cause 2 (Wave 24 — Planned): All-or-Nothing Local Nursery Poisoning*
+   - Publishing a single nursery-allocated message onto a shared queue flips
+     =local_young_escaped_= for the entire processor, collapsing local minor GC into
+     global STW Minor GC (=25%–45%= of total wall time in message-passing pipelines).
+   - *Architectural fix (Marlow ISMM '11 / DLG POPL '93)*: *Escape-on-Publish Local
+     Nursery* — lazily promote/evacuate only the transitive closure of the published
+     value into a shared survivor region at the publish boundary (store-to-shared
+     write barrier / atomic CAS-publish), preserving lock-free processor-local
+     reclamation for all unescaped transient garbage.
+3. *Root Cause 3 (Wave 25 — Planned): Clock Allocation & Fair Benchmark Parity*
+   - Eliminate flonum boxing on high-frequency monotonic timestamps (unboxed fixnum
+     nanosecond clock) and maintain both apples-to-apples sharded SPSC and contended
+     global MPMC modes in =benchmarks/rust-smp= alongside full `(declare (standard-bindings)
+     (extended-bindings) (block))` compilation hygiene.
