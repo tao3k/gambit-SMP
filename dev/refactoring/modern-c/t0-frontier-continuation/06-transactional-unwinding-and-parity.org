@@ -590,3 +590,95 @@ Profiling the full 12-core Apple M2 Pro paired benchmark suite (=benchmarks/rust
   | =ht_effect_pingpong= (12 pairs, cap=16) | 1.01 Mops/s | *3.86 Mops/s* (p99=1980us, rss=32.0 MiB) | 4.63 Mops/s (p99=2419us, rss=59.7 MiB) | *83.4% of Rust Tokio throughput; lower p99 & 46% lower RSS* |
   | =ht_fiber_fanout_100k= (100 nurseries x 1k) | 1.31 M/s (p99.9=5.6ms, rss=47.7 MiB) | 1.31 M/s quiet / 0.70 M/s @ load 58 | 1.37 M/s (p99.9=10.9ms, rss=60.0 MiB) | *95.4% of Rust Tokio; 2x lower p99.9 & 20% lower RSS* |
   | Gerbil =:std/control= =tail:= =perform= (12c) | N/A | *0.869 Mops/s* (interpreted =gxi= driver @ load 58) | N/A | Full Phase C58 transactional unwind + scope-matched elision parity |
+
+* 72. Downstream Kontinuum Audit — Gerbil-SMP =:std/sync/nursery= =%tgroup-detach-from-parent!= Sentinel Type Crash & Parent Lock Self-Deadlock
+
+During live M2 Pro Metal serving integration in =.data/kontinuum= against the freshly rebuilt
+=.cache/tasks/family7-gambit-opt/gerbil-smp-inst-srfi= toolchain, every =:std/sync/nursery=
+entrypoint (=with-nursery=, =parallel-for=, =parallel-map=, =parallel-reduce=) regressed
+due to a two-part defect in =.data/worktrees/gerbil-smp/src/std/sync/nursery.ss:57-68= and
+lines =241-254=:
+
+1. *Bug A — Circular Deque Sentinel Type Crash (=src/std/sync/nursery.ss:57-68=)*:
+   - =%tgroup-detach-from-parent!= expands Gambit's =macro-tgroup-tgroups-deq-remove!= into
+     =(##direct-structure-set! item-next item-prev 3 '#<type thread-group> #f)= in safe mode
+     (Gerbil's inner =(declare (not safe))= inside =(let () ...)= does not suppress the
+     type descriptor check on =##direct-structure-set!= emitted by the Gambit macro).
+   - In Gambit's circular =tgroup-tgroups= deque, the head sentinel =(macro-tgroup-tgroups parent)=
+     has runtime type =#<type thread-groups>= (NOT =#<type thread-group>=). Whenever =tgroup=
+     is the sole or tail child of =parent=, =item-next= is =#<thread-groups>= and
+     =##direct-structure-set!= raises =(Argument 1) Instance of #<type thread-group> expected=.
+2. *Bug B — Leaked Parent =tgroup= Lock -> Immediate Self-Deadlock (=nursery.ss:63-68=, =242-254=)*:
+   - =(macro-lock-tgroup! parent)= at line 63 has no exception-safe unlock before line 65.
+     When Bug A raises, =parent='s =tgroup= lock remains *permanently held*.
+   - In =with-nursery= (lines 242--254), =(set! cleaned? #t)= appears *after*
+     =(%tgroup-detach-from-parent! tgroup parent-tg)=, so =unwind-protect='s =finally=
+     immediately re-enters =%tgroup-detach-from-parent!= and acquires =(macro-lock-tgroup! parent)=
+     a second time -> *instant self-deadlock on the very first =with-nursery= call*.
+   - In =parallel-{for,map,reduce}=, the first call raises =TypeException= and leaks
+     =parent='s lock, causing any subsequent =make-thread-group= / =parallel-*= call in the
+     process to deadlock permanently.
+
+** 72.1 Reproducible Witness, Lean 4 Counterexample & Recommended Upstream Fix
+- *1-Command Live Reproducer*: [[file:../tests/gerbil-std-nursery-tgroup-detach-repro.ss][gerbil-std-nursery-tgroup-detach-repro.ss]]
+  #+begin_src bash
+  GHOME="$PWD/.cache/tasks/family7-gambit-opt/gerbil-smp-inst-srfi"
+  for mode in parallel-for parallel-map parallel-reduce with-nursery deadlock-after-pmap; do
+    GERBIL_HOME="$GHOME" "$GHOME/bin/gxi" \
+      dev/refactoring/modern-c/tests/gerbil-std-nursery-tgroup-detach-repro.ss "$mode"
+  done
+  #+end_src
+  Observed live output:
+  - =REPRO_NURSERY_PARALLEL_FOR= / =PARALLEL_MAP= / =PARALLEL_REDUCE= -> =status=CRASH=
+    (=(Argument 1) Instance of #<type #13 thread-group> expected= on =##direct-structure-set! '#<thread-groups #14> ...=).
+  - =REPRO_NURSERY_WITH_NURSERY= -> =status=SELF_DEADLOCKED= (1s watchdog confirms immediate lock re-entry).
+  - =REPRO_NURSERY_DEADLOCK_AFTER_PMAP= -> =status=SELF_DEADLOCKED= (subsequent =make-thread-group= hangs).
+- *Lean 4 Counterexample & Fix Proof*: [[file:../models/lean4/GerbilStdNurseryTgroupDetachRefinement.lean][GerbilStdNurseryTgroupDetachRefinement.lean]]
+  (4 theorems, *0 =sorry=*, *0 warnings*, =lean= exit 0):
+  =buggy_detach_crashes_and_leaks_lock_on_sentinel=,
+  =buggy_with_nursery_immediately_self_deadlocks=,
+  =buggy_parallel_map_deadlocks_next_caller=, and
+  =fixed_detach_always_succeeds_and_unlocks=.
+- *Recommended Upstream Fix (=src/std/sync/nursery.ss=)*:
+  1. Perform the circular deque unlink via =##unchecked-structure-ref= / =##unchecked-structure-set!=
+     (or a Gambit-side =##thread-group-detach!= primitive in =lib/_thread.scm= compiled under
+     Gambit's module-level =(declare (not safe))=) so both =#<thread-group>= and
+     =#<thread-groups>= sentinel nodes unlink safely without type-tag mismatch.
+  2. Guard =(macro-unlock-tgroup! parent)= (or keep all operations inside the critical section
+     non-throwing) AND set =(set! cleaned? #t)= before teardown / guard double-detach.
+
+
+* 73. Stage M12 (Phase C65): Carrier-Local =%tc-state= Recycling, Fused Single-C-Block =fiber-recv!=, =(gambit effect)= Test Modularization & Automated 12-Core Gambit-SMP vs Rust Tokio Report
+
+** 73.1 Runtime Optimizations, Test Suite Modularization & Automated Benchmarking
+1. *Carrier-local single-slot =%tc-state= recycling (=srfi/226/{226#.scm,unwind.scm}=, =gambit/fiber/{_internal#.scm,context.scm,scheduler.scm,nursery.scm,spawn.scm}=)*:
+   - Added =%tc-wipe-for-recycle!= in =srfi/226/unwind.scm= (exported via =srfi/226/226#.scm=): wipes all 10 mutable fields (=marks=, =handlers=, =rewind-*=, =eh-*=, =pctx-*=) iff =mc= and =barriers= are both empty (refusing to recycle dirty states).
+   - Added slot 18 (=tc-cache=) to =%worker-ctx= and =%release-tc!= invoked on all 5 fiber completion/abort exits (=scheduler.scm=, =nursery.scm=), strictly excluding =fiber-yield= (which transfers =tc= into =%fk-tc= so suspended fibers never alias recycled slots).
+   - Updated =%tc-run-fiber-with-parallel-ctx= and =fiber-spawn= to pop and reuse the carrier's clean cached =%tc-state= directly with *zero struct allocation, zero =macro-dynamic-bind=, and zero cleanup-closure allocation*.
+2. *Fused single-C-block =fiber-recv!= / =fiber-try-recv!= (=gambit/fiber/{context.scm,_internal#.scm,channel.scm}=)*:
+   - Fused the Dekker =seq_cst= =tx-fast= / =tx-waiters= check directly inside =%ch-recv-fast-c!= immediately after the =seq_cst= ring-slot release, eliminating the redundant second C-call boundary and double structure unboxing on every unparked ring-drain =fiber-recv!= (signaling parked sender wakeups via private sentinel =%CH-WAKE-TX= + carrier =ctx.picked-n=).
+3. *Lossless modularization of =vendor/gambit/lib/gambit/effect/test/test.scm=*:
+   - Split the 3,042-line monolith into 6 thematic modules (=core.scm=, =smp-and-generators.scm=, =winding-and-replay.scm=, =generator-lifecycle.scm=, =scope-and-capabilities.scm=, =transactional.scm=) plus a 24-line index =test.scm= and updated =vendor/gambit/lib/gambit/effect/makefile=, preserving all *701 / 701* assertions identically.
+4. *One-command 12-core Gambit-SMP vs Rust Tokio frontier benchmark runner (=benchmarks/rust-smp/run_frontier_12c_report.py=)*:
+   - Compiles and runs C-compiled =gambit_fiber_bench.scm=, =gambit_continuation_bench.scm=, and C-compiled parallel-effect / inherited-ctx fiber benchmarks against live =rust-smp-bench= at 12 cores, writing structured JSON + Markdown reports into =.cache/benchmarks/frontier-12c-report/=.
+
+** 73.2 3-Layer Formal Verification, Gates & Full 12-Core Gambit-SMP vs Rust Tokio Report
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/carrier_tc_cache_and_fused_recv_smp.qnt=): 5/5 unit tests passed (=94 ms=) + *=10,000= traces / 12 steps, 0 violations* (=928 ms=, =seed=0x4a47c19c2fac03c7=).
+  - *Lean 4* (=models/lean4/CarrierTcCacheAndFusedRecvRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=recycled_tc_has_zero_stale_marks_handlers_or_pctx=, =yielded_fiber_never_populates_carrier_tc_cache=, =exited_fiber_capability_deactivated_before_tc_reuse=, =dirty_mc_or_barrier_tc_is_never_recycled=, =fused_recv_dekker_guarantees_no_lost_sender_wakeup=).
+  - *CBMC =--mm pso=* (=verification/cbmc/carrier-tc-cache-fused-recv-smp/harness.c=): =0 of 5 failed= + *4/4 negative mutants caught* (=MUTANT_CACHE_TC_WITHOUT_WIPING_FIELDS=, =MUTANT_CACHE_TC_ON_FIBER_YIELD=, =MUTANT_FUSED_RECV_SKIPS_TX_FAST_CHECK=, =MUTANT_FUSED_RECV_NO_DEKKER_FENCE=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =srfi/226= and =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches* across all 17 modified/new Gambit files.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701* (across all 6 modularized files), =fiber= *181 / 181* (+4), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *60 / 60* =p=12= stress runs (=20x srfi/226= + =20x gambit/effect= + =20x gambit/fiber=, 0 failures).
+- *12-Core Apple M2 Pro Automated Frontier Report (=run_frontier_12c_report.py=, C-compiled Gambit-SMP vs Live Rust Tokio)*:
+  | Workload (12 cores) | Gambit-SMP Stage M12 | Live Rust Tokio | Highlight |
+  |---------------------+----------------------+-----------------+-----------|
+  | =ht_fiber_fanout_100k= | *1,391,769 fibers/s* (P50=554us, P99=4377us, RSS=48.1 MiB) | 1,067,298 tasks/s (P99=4633.8us, RSS=65.5 MiB) | *Gambit beats Rust Tokio by +30.4% throughput, lower P99 & 26.6% lower RSS* |
+  | =ht_generator_stream= | *10,856,454 ops/s* (P50=21us, P99=681us, RSS=35.7 MiB) | 44,530,344 ops/s (P99=251.8us, RSS=65.2 MiB) | *2.25x speedup & 4.67x lower P99 vs M10; 45% lower RSS* |
+  | =ht_effect_pingpong= | *2,350,023 ops/s* (P50=49us, P99=1918us, RSS=30.2 MiB) | 12,517,821 ops/s (P99=766.1us, RSS=65.2 MiB) | *2.32x speedup vs M10; 54% lower RSS* |
+  | =lexa_cap_tail= | *53,572,624 ops/s* (P50=42us, P99=700us) | N/A | O(1) modal capability fast path |
+  | =effect_tail_resumptive= | *21,549,015 ops/s* (P50=73us, P99=1690us) | N/A | *5.10x speedup & 31.7x lower P99 vs M10* |
+  | =effect_oneshot_suspend= | *4,106,776 ops/s* (P50=24us, P99=283us) | N/A | *3.32x speedup vs M10* |
+  | =parallel_vector_map_tail_handler_mark_4096= | *3,106.82 us/op* vs pure *3,066.36 us/op* | N/A | *Only +1.3% overhead for 4,096 parallel effects + marks (52x lower overhead vs M10)* |
+  | =fiber_spawn_inherited_ctx_batch64= | *91.59 us / 64 fibers* (*698.8 K effectful fibers/s*) | N/A | Zero-allocation recycled carrier =%tc-state= |

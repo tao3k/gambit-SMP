@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""One-command 12-core Gambit-SMP vs Rust Tokio frontier benchmark report generator.
+
+Compiles and runs:
+  1. Gambit C-compiled `gambit_fiber_bench.scm` (12 workers)
+  2. Gambit C-compiled `gambit_continuation_bench.scm` (12 workers)
+  3. Gambit C-compiled Stage M10-M12 parallel-effect & inherited-ctx fiber benchmark (12 workers)
+  4. Rust Tokio `rust-smp-bench` (12 threads, 12 workers) when available
+
+Writes JSON + Markdown reports into `.cache/benchmarks/frontier-12c-report/`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH_DIR = Path(__file__).resolve().parent
+
+FRONTIER_M12_SCM = r"""
+(##demand-module srfi/226)
+(##demand-module gambit/effect)
+(##demand-module gambit/parallel)
+(##demand-module gambit/fiber)
+(import (gambit) (srfi 226) (gambit effect) (gambit parallel) (gambit fiber))
+
+(define (bench name iters work)
+  (work)
+  (let* ((t0 (real-time))
+         (_ (let loop ((i 0)) (if (fx< i iters) (begin (work) (loop (fx+ i 1))))))
+         (dt (- (real-time) t0))
+         (ops/s (/ iters (max dt 1e-9)))
+         (us/op (* (/ dt iters) 1e6)))
+    (display "[FRONTIER] ") (display name)
+    (display " | iters=") (display iters)
+    (display " | elapsed=") (display (/ (round (* dt 10000.0)) 10000.0)) (display "s")
+    (display " | us/op=") (display (/ (round (* us/op 100.0)) 100.0))
+    (display " | ops/s=") (display (inexact->exact (round ops/s)))
+    (newline)))
+
+(let* ((w (or (string->number (getenv "FIBER_WORKERS" "12")) 12))
+       (pool (make-work-stealing-pool w))
+       (vec (make-vector 4096 1))
+       (e-cfg (make-effect 'frontier-par-cfg)))
+  (parameterize ((current-work-stealing-pool pool))
+    (bench "parallel_vector_map_pure_4096" 2000
+      (lambda () (parallel-vector-map (lambda (x) (fx+ x 1)) vec 256)))
+    (with-handler ((tail: e-cfg (x) (fx+ x 1)))
+      (with-continuation-mark 'req 'id-1
+        (bench "parallel_vector_map_tail_handler_mark_4096" 2000
+          (lambda () (parallel-vector-map (lambda (x) (perform e-cfg x)) vec 256))))))
+  (work-stealing-pool-shutdown! pool))
+
+(let ((w (or (string->number (getenv "FIBER_WORKERS" "12")) 12))
+      (e-cfg (make-effect 'frontier-fib-cfg)))
+  (run-fibers
+   (lambda ()
+     (bench "fiber_spawn_pure_batch64" 500
+       (lambda ()
+         (with-nursery
+          (lambda (n)
+            (let loop ((i 0))
+              (if (fx< i 64)
+                  (begin (fiber-spawn (lambda () #!void) n) (loop (fx+ i 1)))))))))
+     (with-handler ((tail: e-cfg (x) (fx+ x 1)))
+       (with-continuation-mark 'trace 't1
+         (bench "fiber_spawn_inherited_ctx_batch64" 500
+           (lambda ()
+             (with-nursery
+              (lambda (n)
+                (let loop ((i 0))
+                  (if (fx< i 64)
+                      (begin (fiber-spawn (lambda () (perform e-cfg 1)) n) (loop (fx+ i 1))))))))))))
+   workers: w))
+(exit 0)
+"""
+
+GAMBIT_FIBER_RE = re.compile(
+    r"\[GAMBIT\]\s+(\S+)\s+\|\s+w=(\d+)\s+\|\s+work=([0-9.]+)s\s+\|\s+ops/s=(\d+)\s+\|"
+    r"\s+p50=(\d+)us\s+\|\s+p95=(\d+)us\s+\|\s+p99=(\d+)us\s+\|\s+p99\.9=(\d+)us\s+\|"
+    r"\s+max=(\d+)us\s+\|\s+gcs=(\d+)\s+\|\s+gc_ms=(\d+)\s+\|\s+rss=([0-9.]+)MiB"
+)
+GAMBIT_CONT_RE = re.compile(
+    r"^(\S+)\s+\|\s+w=(\d+)\s+\|\s+ops/s=(\d+)\s+\|\s+P50=(\d+)us\s+\|\s+P95=(\d+)us\s+\|"
+    r"\s+P99=(\d+)us\s+\|\s+Max=(\d+)us$",
+    re.MULTILINE,
+)
+FRONTIER_RE = re.compile(
+    r"\[FRONTIER\]\s+(\S+)\s+\|\s+iters=(\d+)\s+\|\s+elapsed=([0-9.]+)s\s+\|"
+    r"\s+us/op=([0-9.]+)\s+\|\s+ops/s=(\d+)"
+)
+RUST_HT_RE = re.compile(
+    r"\[RUST\]\s+(\S+)\s+p(\d+):\s+work=([0-9.]+)s\s+ops/s=\s*(\d+)\s+"
+    r"p50=\s*([0-9.]+)us\s+p99=\s*([0-9.]+)us\s+p99\.9=\s*([0-9.]+)us\s+"
+    r"S=\s*[0-9.]+x\s+rss=([0-9.]+)MiB"
+)
+
+
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+    return res.stdout
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run 12-core Gambit-SMP vs Rust Tokio frontier benchmark report")
+    ap.add_argument("--runtime", default=str(REPO_ROOT / ".cache/benchmarks/modern-c-head-build"))
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--out-dir", default=str(REPO_ROOT / ".cache/benchmarks/frontier-12c-report"))
+    ap.add_argument("--skip-rust", action="store_true")
+    args = ap.parse_args()
+
+    rt = Path(args.runtime).resolve()
+    gsc = rt / "gsc/gsc"
+    gsi = rt / "gsi/gsi"
+    opts = f"~~bin={rt}/bin,~~lib={rt}/lib,~~include={rt}/include"
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["FIBER_WORKERS"] = str(args.workers)
+    env["C1_WORKERS"] = str(args.workers)
+
+    report: dict = {"workers": args.workers, "gambit_fiber": {}, "gambit_cont": {}, "gambit_frontier": {}, "rust": {}}
+
+    with tempfile.TemporaryDirectory(prefix="frontier-12c-") as td:
+        tmp = Path(td)
+        fiber_o1 = tmp / "gambit_fiber_bench.o1"
+        cont_o1 = tmp / "gambit_continuation_bench.o1"
+        front_scm = tmp / "gambit_frontier_m12_bench.scm"
+        front_o1 = tmp / "gambit_frontier_m12_bench.o1"
+        front_scm.write_text(FRONTIER_M12_SCM)
+
+        for src, dst in [
+            (BENCH_DIR / "gambit_fiber_bench.scm", fiber_o1),
+            (BENCH_DIR / "gambit_continuation_bench.scm", cont_o1),
+            (front_scm, front_o1),
+        ]:
+            run_cmd([str(gsc), f"-:{opts}", "-o", str(dst), str(src)], env=env)
+
+        out_fiber = run_cmd([str(gsi), f"-:p{args.workers},{opts}", str(fiber_o1)], env=env)
+        for m in GAMBIT_FIBER_RE.finditer(out_fiber):
+            report["gambit_fiber"][m.group(1)] = {
+                "workers": int(m.group(2)),
+                "work_s": float(m.group(3)),
+                "ops_per_sec": int(m.group(4)),
+                "p50_us": int(m.group(5)),
+                "p95_us": int(m.group(6)),
+                "p99_us": int(m.group(7)),
+                "p999_us": int(m.group(8)),
+                "max_us": int(m.group(9)),
+                "gcs": int(m.group(10)),
+                "gc_ms": int(m.group(11)),
+                "rss_mib": float(m.group(12)),
+            }
+
+        out_cont = run_cmd([str(gsi), f"-:p{args.workers},{opts}", str(cont_o1)], env=env)
+        for m in GAMBIT_CONT_RE.finditer(out_cont):
+            report["gambit_cont"][m.group(1)] = {
+                "workers": int(m.group(2)),
+                "ops_per_sec": int(m.group(3)),
+                "p50_us": int(m.group(4)),
+                "p95_us": int(m.group(5)),
+                "p99_us": int(m.group(6)),
+                "max_us": int(m.group(7)),
+            }
+
+        out_front = run_cmd([str(gsi), f"-:p{args.workers},{opts}", str(front_o1)], env=env)
+        for m in FRONTIER_RE.finditer(out_front):
+            report["gambit_frontier"][m.group(1)] = {
+                "iters": int(m.group(2)),
+                "elapsed_s": float(m.group(3)),
+                "us_per_op": float(m.group(4)),
+                "ops_per_sec": int(m.group(5)),
+            }
+
+    rust_bin = BENCH_DIR / "target/release/rust-smp-bench"
+    if not args.skip_rust and rust_bin.is_file():
+        out_rust = run_cmd(
+            [str(rust_bin), "--threads", str(args.workers), "--workers", str(args.workers), "--repeats", "1", "--no-full-load"]
+        )
+        for m in RUST_HT_RE.finditer(out_rust):
+            report["rust"][m.group(1)] = {
+                "threads": int(m.group(2)),
+                "work_s": float(m.group(3)),
+                "ops_per_sec": int(m.group(4)),
+                "p50_us": float(m.group(5)),
+                "p99_us": float(m.group(6)),
+                "p999_us": float(m.group(7)),
+                "rss_mib": float(m.group(8)),
+            }
+
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    lines = [
+        f"# Frontier {args.workers}-Core Gambit-SMP vs Rust Tokio Report",
+        "",
+        "## 1. Paired Fiber & Channel Workloads",
+        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P99 | Rust RSS |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for k, gv in report["gambit_fiber"].items():
+        rv = report["rust"].get(k)
+        r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
+        r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
+        r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
+        lines.append(
+            f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p99} | {r_rss} |"
+        )
+
+    lines += [
+        "",
+        "## 2. Algebraic Effect & Continuation Benchmarks",
+        "| Workload | ops/s | P50 | P95 | P99 | Max |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for k, cv in report["gambit_cont"].items():
+        lines.append(
+            f"| `{k}` | {cv['ops_per_sec']:,} | {cv['p50_us']}us | {cv['p95_us']}us | {cv['p99_us']}us | {cv['max_us']}us |"
+        )
+
+    lines += [
+        "",
+        "## 3. Parallel Effects & Context-Inheriting Fibers (C-Compiled)",
+        "| Workload | iters | us/op | ops/s |",
+        "|---|---:|---:|---:|",
+    ]
+    for k, fv in report["gambit_frontier"].items():
+        lines.append(f"| `{k}` | {fv['iters']} | {fv['us_per_op']:.2f}us | {fv['ops_per_sec']:,} |")
+
+    md = "\n".join(lines) + "\n"
+    (out_dir / "report.md").write_text(md)
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
