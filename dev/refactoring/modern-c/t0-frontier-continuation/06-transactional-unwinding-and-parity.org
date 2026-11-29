@@ -1415,3 +1415,44 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Zero-alloc inline 4-way =fiber-select=*: *13.44 Mops/s* (*74.4 ns/op*) single-core; *55.06 Mops/s* (*18.2 ns/op* aggregate, *4.10x* scaling with zero global cursor bouncing) across 12 cores.
   - *Zero-alloc inline 2-way =fiber-select= =default:= miss*: *10.97 Mops/s* (*91.1 ns/op*) single-core.
   - *Waiter-bit 4-state =fiber-once= alloc + init*: *2.49 Mops/s* (*401.5 ns/op*) single-core; *7.27 Mops/s* (*137.6 ns/op* aggregate) across 12 cores.
+
+* Section 94: Stage M33 (Phase C86) — FIFO Multi-Permit Waiter-Bit =fiber-semaphore=, Direct Single-Waiter Zero-Channel =fiber-cancel-token=, Leader Zero-Capture =fiber-barrier= & Structured =fiber-timeout=
+:PROPERTIES:
+:CUSTOM_ID: sec-94-stage-m33-multipermit-sem-direct-cancel-leader-barrier-timeout
+:END:
+
+** 94.1 Architecture & Implementation
+
+1. *FIFO Multi-Permit Waiter-Bit-in-State =fiber-semaphore=* (=locks.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Upgraded =fiber-semaphore-try-acquire!=, =fiber-semaphore-acquire!=, and =with-fiber-semaphore= with an optional non-negative fixnum =count= (default =1=, =0= is an instant no-op) and added wait-free =fiber-semaphore-available-permits=.
+   - Added a =banked= permit pool field under =sem.lock= plus =%fsem-steal-to-waitbit!= to atomically sweep exposed permits into =banked= while raising bit 0 (=perm = 1=).
+   - Each parked waiter stores its requested permit =count= in its existing =%fk-val= slot (zero extra heap allocation). While any waiter is queued, exposed permits stay =0= (blocking line-cutters) and =fiber-semaphore-release!= wakes parked waiters strictly in FIFO head order as soon as =banked >= head.need=, guaranteeing zero starvation for large multi-permit requests and exact permit conservation.
+2. *Direct Single-Waiter Zero-Channel =fiber-cancel-token=* (=pubsub.scm=, =_internal#.scm=):
+   - Added =waiter-fk= to =fiber-cancel-token= and =%fctok-park-cont!= so the first blocking =fiber-cancel-token-wait!= parks directly without allocating a broadcast =done-ch=.
+   - Concurrent/subsequent waiters materialize =done-ch= via =fiber-cancel-token-channel= outside the spinlock (with double-checked late-close), while =fiber-cancel-token-cancel!= takes a wait-free fast path on idempotent re-cancel and wakes both =waiter-fk= and =done-ch= on the unique 0->1 transition.
+3. *Leader Zero-Capture Fast Path =fiber-barrier=* (=barriers.scm=, =_internal#.scm=):
+   - Upgraded =fiber-barrier= =remaining= to an atomic fixnum box and added a speculative leader fast path in =fiber-barrier-wait!=: when the last arriving party observes =remaining == 1= and confirms under =bar.lock=, it advances =gen=, resets =remaining = parties=, drains and wakes all =parties - 1= parked peers, and returns =#t= directly with zero =##continuation-capture=, zero =%alloc-fk!=, and zero =%nursery-flush!=.
+4. *Structured =fiber-timeout= Helper* (=sync.scm=, =fiber#.scm=, =fiber.sld=):
+   - Added =(fiber-timeout seconds thunk #!optional (timeout-val #f))= with strict validation, zero-timeout instant return, accurate =#f= payload handling, and exception propagation on timely completion.
+
+** 94.2 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_multipermit_sem_cancel_barrier_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =295ms=, =seed=0x9e3b3be7a8bc0173=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberMultiPermitSemCancelBarrierRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (semaphore permit conservation, strict FIFO zero-cutter invariant, banked-permit drain conservation, cancel-token late-channel close monotonicity, and single-leader barrier generation safety).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-multipermit-sem-cancel-barrier-smp/harness.c=): *0 of 35 failed* + *4/4 negative mutants caught* (=MUTANT_SEM_ALLOW_CUTTER_WITH_WAITBIT=, =MUTANT_SEM_DROP_BANKED_PERMITS=, =MUTANT_TOK_LATE_CH_NOT_CLOSED=, =MUTANT_BAR_TWO_LEADERS=).
+
+** 94.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*906/906*, +42 new assertions covering multi-permit FIFO zero-starvation, 12-fiber mixed 1/2/3 permit SMP conservation, 8-party x 100-generation leader zero-capture barrier stress, direct single-waiter & 6-waiter broadcast =fiber-cancel-token=, and deterministic =fiber-timeout=).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=), plus *55/55* additional =p=12= =gambit/fiber= runs (0 hangs, 0 failures).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M33 Microbenchmarks (Apple M2 Pro, compiled native =.o1=, captured under extreme host load average ~36.25)*:
+  - *FIFO multi-permit =fiber-semaphore= =acquire(4)+release(4)=*: *20.43 Mops/s* (*48.9 ns/pair*) single-core; *107.51 Mops/s* (*9.3 ns/pair* aggregate, *5.26x* scaling) across 12 cores.
+  - *Wait-free =fiber-semaphore-available-permits= (shared)*: *32.20 Mops/s* single-core; *178.21 Mops/s* (*5.6 ns/op*, *5.53x* scaling) across 12 cores on one shared semaphore.
+  - *Direct zero-channel =fiber-cancel-token= alloc+cancel+wait*: *5.15 Mops/s* single-core; *32.62 Mops/s* (*6.33x* scaling) across 12 cores.
+  - *Wait-free idempotent =fiber-cancel-token-cancel!= (shared)*: *37.33 Mops/s* single-core; *176.82 Mops/s* (*5.7 ns/op*, *4.74x* scaling) across 12 cores.
+  - *Leader zero-capture =fiber-barrier=*: *294.9 Kgens/s* (*1.18M party-arrivals/s*, =parties=4=); *72.4 Kgens/s* (*869K party-arrivals/s*, =parties=12=).
+  - *Structured =fiber-timeout= fast completion*: *134.6 Kops/s* single-core; *163.6 Kops/s* across 12 cores (global timer wheel overhead identified as Stage M34 optimization target).
