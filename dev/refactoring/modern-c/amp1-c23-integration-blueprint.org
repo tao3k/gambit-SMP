@@ -3413,3 +3413,113 @@ limiting multicore throughput and tail latency:
   modified =vendor/gambit= files; both =nativeRuntimeAdmitted= and =releaseAdmitted=
   remain strictly =false= pending an upstream macOS-clean Gerbil tree completing full
   recursive =gxtest ./...= with =OK=.
+
+* 29. Wave 25: Cached Consumer-Tail 448-Slot Movable =lf-queue=, Amortized-Fence Half-Batch Work-Stealing, Bounded Primlock Deferred-GC Trigger, & Lazy Self-Cleaning Runqueue Bitmask
+
+Wave 25 targets four structural hardware, memory-safety, and SMP scaling bottlenecks surfaced
+by Wave 24's 3s =sample= flamegraphs and =wave15[p12]= pure-yield RSS root-cause diagnosis
+(base =vendor/gambit= commit =15bf9092=):
+
+1. *Protocol A — 448-Slot Movable Single-Vector =lf-queue= Segment + Cached Consumer =svec[1]= Tail Lower Bound* (=vendor/gambit/lib/gambit/concurrent/concurrent.scm=):
+   - Expands single-vector movable segment capacity from =256= slots (=304= words) to *=448= slots*
+     (=496= words + 1-word header = =497 <= ___MSECTION_BIGGEST=512=, 100% movable in local
+     nursery) with 16-way 28-slot cache-line-permuted indexing
+     =phys = 48 + (idx & 15) * 28 + (idx >> 4)= (224-byte consecutive stride > 128B L1D cache
+     line), cutting segment allocations and segment-advance CAS transitions by *-43%*.
+   - Co-locates a relaxed monotonic consumer lower bound =cached_tail <= true_tail= in =svec[1]=
+     on CL0 alongside =head= (=svec[0]=). Whenever =h0 + 2 < t0=, deep-regime =%lfq-deq-fast!=
+     skips reading both producer-hot CL1 (=svec[16]=) and CL2 (=svec[32]=) completely and enters
+     wait-free =FAA(&svec[0], 1)= directly; when =h0 + 2 >= t0=, refreshes =t_live= from
+     =svec[16]= and updates =svec[1]= monotonically, guaranteeing zero false empties.
+2. *Protocol B — Chase-Lev Amortized-Fence Half-Batch Work-Stealing (=ws-deque-try-steal-batch!=) + Zero-Redundant-Load CAS Retry* (=vendor/gambit/lib/gambit/concurrent/{concurrent.scm,concurrent.sld,concurrent#.scm}=):
+   - Exports =ws-deque-try-steal-batch! dq dst start max-n=, stealing up to
+     =k = min(max_n, max(1, (b - t) >> 1))= tasks in one C23 loop with full SATB old-value &
+     generational write barriers on =dst=. Each stolen item executes =SEQ_CST CAS(tp, t, t+1)=
+     with =SEQ_CST load(bp)= on iterations >= 1, preserving exact Chase-Lev LIFO mutual exclusion
+     against concurrent owner =ws-deque-try-pop!= (whereas naive single-CAS multi-slot steal
+     =CAS(tp, t, t+k)= races with Dekker LIFO =pop!= on slot =t+1= and is formally refuted via
+     =MUTANT_2= in CBMC PSO!).
+   - Captures CAS return value =prev_t= in =%ws-steal-raw!= and short-circuits immediately when
+     =___INT(prev_t) >= b=, eliminating an extra atomic load of =tp= on failed CAS.
+3. *Protocol C — Bounded Primlock Deferred-GC Trigger (Fixing Pre-Existing 17.3 GiB / 120s =wave15[p12]= Pure-Yield Explosion)* (=vendor/gambit/include/_gambit/{memory_state.h.in,module_generation.h.in,gvm_operations.h.in}=, =vendor/gambit/lib/_mem/{memory-lifecycle,allocation-limits,collection-round}.inc=, =vendor/gambit/lib/_kernel.scm=):
+   - Adds =___VOLATILE ___WORD primlock_gc_deferred_;= to =___pstate_mem= (zero-initialized in
+     =memory-lifecycle.inc=, cleared across all processors at STW completion in
+     =collection-round.inc=).
+   - Records =primlock_gc_deferred_ = 1= at all three =primlock_depth > 0= emergency
+     =adjust_msections= growth sites (=allocation-limits.inc=), arms =___STACK_TRIP_ON()= inside
+     outer =___PRIMITIVEUNLOCK= when =--___ps->primlock_depth == 0= and inside
+     =___STACK_TRIP_ON_IF_INTERRUPT_REQ()=, and flushes GC safely inside =handler_stack_limit=
+     (=_kernel.scm=) -> =___stack_limit= / =___heap_limit= once =primlock_depth == 0=.
+   - Standalone =/usr/bin/time -l= on =wave15[p12]= dropped from *120.04s / 17.3 GiB RSS*
+     (pre-Wave-25) to *1.18s / 131.0 MiB RSS* (*101.7x faster*, *-99.26% peak RSS*!).
+4. *Protocol D — Lazy Self-Cleaning Wait-Free Runqueue Bitmask* (=vendor/gambit/include/_gambit/memory_state.h.in=, =vendor/gambit/lib/_mem/memory-lifecycle.inc=, =vendor/gambit/lib/_thread.scm=):
+   - Adds lock-serialized per-processor =___WORD runq_bit_active_;= on =___pstate_mem= mirroring
+     each processor's presence in =runq_nonempty_mask_= / =runq_nonempty_hi_=.
+   - =macro-processor-runq-insert!= executes =FETCH_OR_RELEASE= / =FETCH_ADD_RELEASE(+1)= ONLY
+     on =0 -> 1= transitions (0 global RMWs & 0 global mask reads when already active);
+     =macro-processor-runq-remove!= executes *0 global RMWs* on hot local dequeue;
+     =macro-processor-runq-clear-if-empty!= self-cleans stale bits strictly under =lock(proc)=
+     after verifying =(##eq? (macro-btq-leftmost p) p)= at idle/device-wait entry
+     (=##thread-schedule-with-acquired-processor-retry!=), empty local yield (=##thread-yield!=),
+     and empty-victim steal (=##thread-yield-steal!= / =##thread-schedule-with-acquired-processor-retry!=).
+
+** Zero-Hardcode Formal Verification (Lean 4 Unbounded-=N= + Dynamic-Thread CBMC =--mm pso=)
+- *Lean 4 Unbounded-=N= Proof* (=dev/refactoring/modern-c/models/lean/Wave25CachedTailLfqBatchStealPrimlockGcAndLazyMaskRefinement.lean=, =lean= exit 0, =0 errors=, =0 warnings=, =0 sorry=, *26 theorems*):
+  - Protocol A: =lfq_seg448_movable_fit=, =lfq_perm448_in_bounds=, =lfq_perm448_left_inv=,
+    =lfq_perm448_right_inv=, =lfq_perm448_injective=,
+    =lfq_perm448_window16_cache_line_disjoint=, =cached_tail_update_preserves_inv=,
+    =cached_tail_deep_regime_sound=, =cached_tail_refresh_no_false_empty=.
+  - Protocol B: =half_steal_target_bounds=, =chase_lev_step_mutual_exclusion=,
+    =batch_steal_prefix_distinct_and_bounded=, =steal_cas_prev_shortcircuit_sound=.
+  - Protocol C: =primlock_forbids_stw_gc=, =outer_primunlock_arms_stack_trip=,
+    =nested_primunlock_stays_locked=, =poll_flushes_deferred_primlock_gc=,
+    =stw_clears_all_deferred_flags=.
+  - Protocol D: =countActiveHi_update_hi=, =countActiveHi_update_lo=,
+    =countActiveHi_pos_of_witness=, =lazy_hot_remove_preserves_inv=,
+    =lazy_insert_preserves_inv=, =lazy_clear_if_empty_preserves_inv=,
+    =lazy_insert_already_active_zero_rmw=, =lazy_mask_zero_implies_all_empty=.
+- *Dynamic-Thread CBMC =--mm pso=* (=dev/refactoring/modern-c/models/cbmc/wave25_cached_tail_lfq_batch_steal_primlock_gc_and_lazy_mask_pso.c=):
+  - Zero-hardcode parameter =-DMODEL_MAX_WORKERS=N= swept across =N ∈ {4, HOST_CPUS=12, 16}=
+    for all 4 protocols (=MODEL_PROTOCOL ∈ {0, 1, 2, 3}=): *12/12 safe sweeps PASS* (=0 failed=).
+  - *5/5 Mutants Killed* (=rc=10= at live =HOST_CPUS=12=):
+    - =MUTANT_1= (p0 over-estimate =cached_tail= beyond =true_tail=) -> =rc=10= (=p0_bad_deep=, =p0_cached_tail <= p0_tail=).
+    - =MUTANT_2= (p1 single-CAS multi-slot steal =CAS(tp, t, t+2)= vs Dekker LIFO =pop!=) -> =rc=10= (=p1_dup_err=).
+    - =MUTANT_3= (p2 omit arming =stack_trip= on outer =primlock_depth 1->0= unlock) -> =rc=10= (=p2_gc_deferred=).
+    - =MUTANT_4= (p3 clear =runq_nonempty_mask_= bit without holding =lock(proc)=) -> =rc=10= (=p3_bit_active=, =p3_mask=).
+    - =MUTANT_5= (p3 omit =FETCH_OR_RELEASE= on =bit_active 0->1= transition) -> =rc=10= (=p3_mask=).
+
+** Native 4-Track Qualification, Interleaved LBO, Flamegraphs, & Rust Comparison
+- *Track A (Release Unified Matrix + Stress + Official Stdlib)*:
+  - *184/184 PASS*: =100/100= official multicore (=p1/p4/p8/p12=, =t5/t6= 8/8 PASS) +
+    =84/84= adversarial (=amp4..wave25=, 21 suites × 4 topologies; =wave25[p12]= 0.24s,
+    =wave15[p12]= 11.52s in matrix / 1.18s & 131.0 MiB standalone vs 120.04s & 17.3 GiB pre-Wave-25).
+  - *50/50 PASS* stress repeats (=amp4[p8]= 10/10, =wave25[p8]= 5/5, =wave25[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5) + *8/8 PASS* official stdlib
+    (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4); =0 emutls= & =0 ___gc_atomic_slot_=.
+- *Track B (Native ASan + UBSan)*: *40/40 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=).
+- *Track C (Native TSan)*: *40/40 PASS* (=0= TSan warnings) + *4/4* official stdlib (=0= warnings) + =c8[p4]= (=0= warnings).
+- *Track D (Gerbil v0.19 =1cfb032c= Bootstrap & SMP Spot-Check)*:
+  Clean from-scratch =stage0= (=[*] Done=) + =boot-gxi -:p4= & =-:p12= SMP threads
+  (=GERBIL_SMP_SUM=1240=) with =GERBIL_AUDIT_DIRTY=0=.
+- *5-Pair Interleaved A/B LBO (=wave24-pre25-build= vs Wave 25 =unified-1d72c8cb-build=, =.cache/tasks/wave25-profile/lbo_wave25_results.json=)*:
+  - =ht_workstealing_dag=: *1.09x* at =p8= (=15.13 -> 13.92ms=, GC =-22.2%=, =p999 604 -> 353us= [-41.6%]), *1.07x* at =p12= (=24.00 -> 22.47ms=, =cpuRatio=0.926=, =p999 988 -> 799us= [-19.1%]).
+  - =par_sync_mailbox_cas=: *1.07x* at =p12= (=36.14 -> 33.66ms=, =cpuRatio=0.917=, =rss 33.1 -> 29.1MiB= [-12.1%]), *1.03x* at =p8=.
+  - =ht_mpmc_pipeline=: *1.06x* at =p1= (=37.67 -> 35.50ms=, GC =13.38 -> 11.32ms= [-15.4%], =6 -> 5= GCs), *1.04x* at =p4= (=cpuRatio=0.800=), =p8= GC =-20.3%=, =p12 p50 4168 -> 3412us= (-18.1%).
+  - =ht_concurrent_kv_ycsb [p8]=: *1.06x* (=12.77 -> 12.04ms=, GC =-17.5%=); =par_oldgen_churn_live [p12]=: *1.03x* (=9.37 -> 9.13ms=).
+- *Post-Wave-25 3s =sample= Flamegraphs (=.cache/tasks/wave25-profile/sample_w25_summary.json=)*:
+  - =ht_mpmc_pipeline [p12]=: =__ulock_wait2= fell =3328 -> 2079 (-37.5%)= (=6300 -> 2079= [-67.0%] cumulative vs Wave 23).
+  - =ht_workstealing_dag [p12]=: =swtch_pri= fell =2293 -> 1730 (-24.6%)= (=4305 -> 1730= [-59.8%] cumulative vs Wave 23).
+  - =par_oldgen_churn_live [p12]=: =##thread-yield!= fell =1421 -> 831 (-41.5%)= (=2070 -> 831= [-59.9%] cumulative vs Wave 23).
+- *Paired 10-Workload Rust vs Wave 25 Gambit (=.cache/tasks/wave25-profile/rust-vs-gambit-wave25/comparison_w12.json=, =w12=, =r5=)*:
+  - At =p12=, Wave 25 Gambit beats/ties quiet-host Rust (Tokio + Rayon) on *5/10* workloads:
+    =ht_graph_bfs_churn= *0.63x* (=14.5 vs 23.1ms=, 1.59x faster; *0.52x* at =p8=),
+    =par_sync_mailbox_cas= *0.69x* (=35.4 vs 51.2ms=, 1.45x faster; *0.33x* at =p4=),
+    =ht_concurrent_kv_ycsb= *0.76x* (=11.0 vs 14.4ms=, 1.31x faster; *0.87x* at =p8=),
+    =par_gc_pause_live_heap= *0.89x* (=11.1 vs 12.5ms=, 1.13x faster; beats Rust at =p4/p8/p12=),
+    and =par_alloc_gc_m65536= *1.01x* tie (=6.8 vs 6.7ms=; *0.91x* at =p4=).
+  - =ht_workstealing_dag [p12]= narrowed to *2.9x* (=23.0 vs 7.8ms=) and =ht_mpmc_pipeline [p12]=
+    to =17.4ms= (=GC 18.3%=, =rss 32.8 vs 82.4MiB=).
+- *Cleanliness & Honest Admission Boundary*: =WAVE25_PLAN_LABEL_HITS=0= across all 11
+  modified =vendor/gambit= files; both =nativeRuntimeAdmitted= and =releaseAdmitted=
+  remain strictly =false= pending an upstream macOS-clean Gerbil tree completing full
+  recursive =gxtest ./...= with =OK=.

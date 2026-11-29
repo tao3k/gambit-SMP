@@ -190,12 +190,68 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
      [1.47x faster], =par_sync_mailbox_cas= *0.72x* [1.39x faster], =ht_graph_bfs_churn=
      *0.90x* [0.61x at p8], =par_gc_pause_live_heap= *0.94x*) and beats Rust at =p4/p8=
      on =par_compute_fib= (*0.91x* at p4) and =par_rest_alloc_m65536= (*0.95x* at p8).
-3. *Root Cause 3 (Wave 25 — Planned): Zero-Allocation Recycled MPMC Segments, Inline Work-Stealing Deque, & Bounded Pure-Yield Stack Section Recycling*
-   - Post-Wave-24 flamegraphs isolate the two remaining >2x gaps against quiet-host Rust:
-     (a) =ht_mpmc_pipeline [p12]= (=21.9ms vs 3.9ms=, GC =30.1%=) due to heap-allocated
-     304-word =lf-queue= segments and per-message flonum timestamp boxing (switch to
-     zero-allocation recycled segment free-list + unboxed =##current-time-nanoseconds=
-     + batch pipeline APIs); (b) =ht_workstealing_dag [p12]= (=28.8ms vs 7.2ms=) due to
-     out-of-line =ws-deque-try-steal!= Scheme-to-C call overhead and aggressive spin
-     (=swtch_pri=); plus (c) pre-existing unbounded stack msection growth under pure-yield
-     =primlock_depth > 0= spinning (=wave15[p12]=).
+3. *Root Cause 3 (Wave 25 — Verified & Quantified): Cached Consumer Tail + 448-Slot Movable MPMC Segments, Amortized-Fence Half-Batch Work-Stealing, Bounded Primlock Deferred-GC Trigger, & Lazy Self-Cleaning Runqueue Bitmask*
+   - *Architectural root causes addressed*:
+     - (a) *Cached Consumer Tail + 448-Slot Movable Segments* (=lib/gambit/concurrent/concurrent.scm=):
+       In =ht_mpmc_pipeline [p12]=, consumers read =svec[16]= (producer-hot CL1 =tail=) on every
+       dequeue and triggered segment transitions every 256 items. Expanding the single-vector movable
+       segment to *448 slots* (=496= words + 1 header = =497 <= ___MSECTION_BIGGEST=512=,
+       16-way 28-slot permutation =phys = 48 + (idx & 15)*28 + (idx >> 4)=, 224B consecutive stride)
+       cuts segment allocations & CAS handoffs by *-43%*, while caching a relaxed monotonic lower bound
+       =cached_tail <= true_tail= in =svec[1]= (co-located on CL0 with =head=) skips both CL1 (=tail=)
+       and CL2 (=next=) reads in deep-regime =%lfq-deq-fast!=.
+     - (b) *Amortized-Fence Half-Batch Work-Stealing + Zero-Redundant-Load CAS Retry*
+       (=lib/gambit/concurrent/{concurrent.scm,concurrent.sld,concurrent#.scm}=):
+       Added =ws-deque-try-steal-batch!= stealing up to =min(max_n, max(1, avail/2))= items inside
+       one C23 loop (preserving exact Chase-Lev LIFO mutual exclusion via sequential =SEQ_CST= CAS +
+       =SEQ_CST= =load(bp)= on steps >= 1 — single-CAS multi-slot steal is proven unsound against
+       Dekker LIFO =pop!= via =MUTANT_2=!) plus zero-extra-load =prev_t >= b= short-circuit in
+       =%ws-steal-raw!=.
+     - (c) *Bounded Primlock Deferred-GC Trigger* (=memory_state.h.in=, =module_generation.h.in=,
+       =gvm_operations.h.in=, =memory-lifecycle.inc=, =allocation-limits.inc=, =collection-round.inc=,
+       =_kernel.scm=):
+       Fixes pre-existing 17.3 GiB / 120s unbounded =adjust_msections= growth in =___stack_limit=
+       under pure-yield =primlock_depth > 0= spinning (=wave15[p12]=) by recording
+       =primlock_gc_deferred_ = 1= on emergency growth, arming =___STACK_TRIP_ON()= on outer
+       =___PRIMITIVEUNLOCK= (=primlock_depth == 0=), and flushing GC cleanly at the next safepoint poll.
+     - (d) *Lazy Self-Cleaning Wait-Free Runqueue Bitmask* (=memory_state.h.in=, =memory-lifecycle.inc=,
+       =lib/_thread.scm=):
+       Eliminates Wave 24's 2-RMW/msg =par_sync_mailbox_cas= regression by mirroring each processor's
+       bit in lock-serialized =runq_bit_active_=, performing *0 global RMWs* on hot local dequeue
+       (=macro-processor-runq-remove!=) and already-active insert, and self-cleaning stale bits
+       strictly under =lock(proc)= upon idle/device-wait entry or empty-victim steal
+       (=macro-processor-runq-clear-if-empty!=).
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave25CachedTailLfqBatchStealPrimlockGcAndLazyMaskRefinement.lean=, 26 theorems,
+     =0 errors, 0 warnings, 0 sorry=) + dynamic-thread CBMC =--mm pso=
+     (=wave25_cached_tail_lfq_batch_steal_primlock_gc_and_lazy_mask_pso.c=,
+     =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green: 12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 25 impact*: 4/4 native qualification tracks 100% green (Track A
+     *184/184* + *50/50* stress + *8/8* stdlib; Track B ASan+UBSan *40/40* =0/0= + *4/4* stdlib;
+     Track C TSan *40/40* =0= warnings + *4/4* stdlib + =c8[p4]=; Track D Gerbil v0.19
+     =1cfb032c= =stage0= + =boot-gxi -:p4/p12= =sum=1240= PASS, =0 dirty=). Standalone
+     =wave15[p12]= dropped from *120.04s / 17.3 GiB* pre-Wave-25 to *1.18s / 131 MiB*
+     (*101.7x faster*, *-99.26% RSS*!). 5-pair interleaved A/B LBO: =ht_workstealing_dag [p8/p12]=
+     *1.09x / 1.07x* (=p999 -41.6% / -19.1%=, =cpuRatio=0.926=), =par_sync_mailbox_cas [p12]=
+     *1.07x* (=cpuRatio=0.917=, =rss -12.1%=), =ht_mpmc_pipeline [p1/p4]= *1.06x / 1.04x*
+     (=GC -15.4% / cpu -20.0%=, =p12 p50 -18.1%=), =ht_concurrent_kv_ycsb [p8]= *1.06x* (=GC -17.5%=).
+     3s =sample= flamegraphs (=p12=): =ht_mpmc_pipeline= =__ulock_wait2= fell =3328 -> 2079 (-37.5%)=,
+     =ht_workstealing_dag= =swtch_pri= fell =2293 -> 1730 (-24.6%)=, =par_oldgen_churn_live=
+     =##thread-yield!= fell =1421 -> 831 (-41.5%)=. In 10-workload Rust vs Wave 25 Gambit
+     (=w12=, =p12=, 5 repeats), Gambit beats/ties quiet-host Rust on *5/10* workloads
+     (=ht_graph_bfs_churn= *0.63x* [1.59x faster; *0.52x* at p8], =par_sync_mailbox_cas= *0.69x*
+     [1.45x faster; *0.33x* at p4], =ht_concurrent_kv_ycsb= *0.76x* [1.31x faster; *0.87x* at p8],
+     =par_gc_pause_live_heap= *0.89x* [1.13x faster], =par_alloc_gc_m65536= *1.01x* tie [*0.91x* at p4]),
+     and narrows =ht_workstealing_dag [p12]= to *2.9x* (=23.0ms vs 7.8ms=) and =ht_mpmc_pipeline [p12]=
+     to =17.4ms= (=GC 18.3%=).
+4. *Root Cause 4 (Wave 26 — Planned): =#!rest/#!key= Kernel Fast Path, Recycled Lock-Free Segment Pool, & Inline Work-Stealing / SRFI-230*
+   - Post-Wave-25 3s =sample= flamegraphs pinpoint the next architectural speedups:
+     (a) =par_rest_alloc_m65536 [p12]= (=19.9ms vs 9.9ms=, =2.0x=): =___H___kernel= (=5956= samples)
+     dominates; optimize =___GET_REST= / =___KEY_ARGS= C fast paths and local nursery rest-list
+     construction;
+     (b) =ht_workstealing_dag [p12]= (=23.0ms vs 7.8ms=, =2.9x=): =ws-deque-try-steal!= (=7431=)
+     + =___gc_cas_contention_backoff= (=769=) + =swtch_pri= (=1730=) -> adopt =ws-deque-try-steal-batch!=
+     & inline C macros in =(gambit concurrent)= / =(srfi 230)= + adaptive steal backoff;
+     (c) =ht_mpmc_pipeline [p12]= (=17.4ms vs 3.1ms=): =lf-queue= segment free-list recycling
+     to eliminate =mark_reachable_from_marked= (=865=) + =mark_array= (=751=) GC overhead (~18.3% GC)
+     and evaluate sharded vs global MPMC topology parity.
