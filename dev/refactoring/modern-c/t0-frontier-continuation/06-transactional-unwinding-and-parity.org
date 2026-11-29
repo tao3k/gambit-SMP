@@ -922,3 +922,33 @@ lines =241-254=:
 - *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
   - *Gambit-SMP*: =ht_fiber_fanout_100k= *1,504,438 fibers/s* (*+37.9% faster than live Rust Tokio* =1,090,844 tasks/s=, RSS=*49.2 MiB* vs =64.4 MiB=), =ht_effect_pingpong= *11,332,872 ops/s* (P99=*227us*, RSS=*31.2 MiB*, 51.5% lower than Rust Tokio, new record), =ht_generator_stream= *30,208,945 ops/s* (P50=*28us*, P99=*249us*, new single-item record), =ht_generator_stream_batch16= P50=*19us*, =lexa_cap_tail= *168,563,000 ops/s* (P99=*152us*, new record), =effect_generator_yield= *10,178,980 ops/s* (new record), =effect_tail_resumptive= *69,645,966 ops/s*, =effect_oneshot_suspend= *15,875,116 ops/s*.
   - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *145,507,457 ops/s* (P50=*36us*, P99=*131us*), =gerbil_tail_resumptive= *48,237,328 ops/s*, =gerbil_oneshot_suspend= *9,448,447 ops/s* (P50=*85us*), =gerbil_spawn_control= *90,891 spawns/s*.
+
+
+* 82. Stage M21 (Phase C74): Fiber Condition Variables (=fiber-condvar= with 5-State Unlock-Before-Park & Timeout), Lock-Free One-Shot =fiber-promise= & Modular =locks.scm= Split
+
+** 82.1 Runtime Synchronization, One-Shot Promise & Subsystem Modularization
+1. *Fiber condition variables (=fiber-condvar= in =vendor/gambit/lib/gambit/fiber/{locks.scm,timer.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm,makefile}=)*:
+   - Exported =(make-fiber-condvar)=, =(fiber-condvar? obj)=, =(fiber-condvar-wait! cv mtx [timeout-secs])=, =(fiber-condvar-signal! cv)=, and =(fiber-condvar-broadcast! cv)=.
+   - *5-state unlock-before-park + timeout protocol (=0=REGISTERING, 1=PARKED, 2=CLAIMED, 3=EARLY_SIGNAL, 4=EARLY_TIMEOUT=)*:
+     - Enqueues =(state-atom . fk)= onto =cv='s FIFO waiter queue while =state == 0= *before* calling =(fiber-mutex-unlock! mtx)= (with =cv.lock= released so locking is strictly deadlock-free). Any concurrent =signal!= / =broadcast!= arriving before =CAS(0 -> 1)= transitions =0 -> 3 (EARLY_SIGNAL)= without calling =%wake-fk!=; the waiter aborts parking, cancels its timer, re-acquires =mtx=, and returns =#t= with zero lost signals.
+     - Extended =%timer-loop= (=timer.scm=) with ='cv-timeout= calling =%cv-timeout-entry!= (=1 -> 2= with =fk.val = #f=, or =0 -> 4=); if a timed-out entry sits at the head of =cv=, =fiber-condvar-signal!= observes =%cv-signal-entry!= returning =#f= and advances to wake the next live waiter. Always re-acquires =mtx= before returning =#t= (signaled) or =#f= (timed out).
+2. *Lock-free one-shot promise (=fiber-promise= in =vendor/gambit/lib/gambit/fiber/sync.scm=)*:
+   - Exported =(make-fiber-promise)=, =(fiber-promise? obj)=, =(fiber-promise-fulfilled? p)=, =(fiber-promise-channel p)=, =(fiber-promise-deliver! p val)=, =(fiber-promise-fail! p exc)=, and =(fiber-promise-await p)=.
+   - Uses 4-state atomic lifecycle (=0=PENDING -> 1=WRITING -> 2=OK / 3=ERR=) so competing multi-producer =deliver!= / =fail!= races elect strictly one writer (=CAS(0 -> 1)=), publish the payload before closing the broadcast =done-ch=, and compose natively with =(fiber-select (recv: (fiber-promise-channel p) ...) (timeout: ...))=.
+3. *Subsystem modularization (=locks.scm= vs =sync.scm=) & 400-assertion test suite*:
+   - Split lock/barrier/condvar primitives into dedicated =vendor/gambit/lib/gambit/fiber/locks.scm= (=gambit/fiber/locks#=) while keeping structured async/promise/timeout/combinator primitives in =sync.scm= (=gambit/fiber/sync#=), both compiled inside =fiber.scm='s single =(block)= unit with zero dispatch overhead.
+   - Added 42 new assertions to =vendor/gambit/lib/gambit/fiber/test/sync.scm= (crossing *400 / 400* total assertions in =gambit/fiber=): =fiber-condvar= validation, unlocked-mutex rejection, =0s=/=0.015s= timeout + mutex re-acquisition, early-cancelled =10s= timeout, 12-waiter broadcast, 4x100 producer-consumer bounded buffer built strictly on =fiber-mutex= + 2 =fiber-condvar=s, plus 8-way competing =fiber-promise= deliver/fail race, broadcast await, and =fiber-select= composition.
+
+** 82.2 3-Layer Formal Verification, Gates & Live 12-Core Telemetry
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_condvar_and_promise_smp.qnt=): 5/5 unit tests passed (=62 ms=) + *=10,000= traces / 12 steps, 0 violations* (=108 ms=, =seed=0xb5e654413e7b6c91=).
+  - *Lean 4* (=models/lean4/FiberCondvarAndPromiseRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=cv_signal_preserves_wf=, =cv_signal_timeout_race_at_most_one_wake=, =cv_early_signal_blocks_timeout=, =promise_deliver_preserves_wf=, =promise_second_deliver_is_noop=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-condvar-and-promise-smp/harness.c=): =0 of 13 failed= + *4/4 negative mutants caught* (=MUTANT_CV_UNLOCK_BEFORE_ENQUEUE=, =MUTANT_CV_DOUBLE_WAKE_SIGNAL_TIMEOUT=, =MUTANT_PROM_OVERWRITE_SECOND_DELIVER=, =MUTANT_PROM_CLOSE_BEFORE_PUBLISH=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *400 / 400* (+42), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
+  - *New all-time 12-core records*: =fiber_spawn_pure_batch64= *33.78 us / 64 fibers* (*1.89 M fibers/s*), =fiber_spawn_inherited_ctx_batch64= *39.22 us / 64 fibers* (*1.63 M effectful fibers/s*), =ht_effect_pingpong= P99=*293us* (< Rust Tokio =300.0us= at 52.8% lower RSS =32.3 MiB= vs =68.4 MiB=), =ht_fiber_fanout_100k= *1,475,993 fibers/s* (> Rust Tokio =1,453,312 tasks/s= at 29.6% lower RSS), =effect_tail_resumptive= *74,536,476 ops/s* (P99=*339us*).
+  - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *158,646,219 ops/s* (P99=*106us*, new lowest P99), =gerbil_tail_resumptive= *64,384,591 ops/s* (P99=*359us*), =gerbil_oneshot_suspend= *10,822,023 ops/s* (*92.1% parity* with Gambit =11.74 Mops/s=), =gerbil_spawn_control= *85,648 spawns/s*.
