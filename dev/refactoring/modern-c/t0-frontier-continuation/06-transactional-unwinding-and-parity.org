@@ -414,3 +414,55 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
      splice on cross-extent resumption) on return/exception (exact Phase C52 parity).
   3. Re-run =gerbil-std-control-c51-c52-repro.ss= to verify all four probes flip to
      =FIXED_C51_OK= / =FIXED_C52_OK=.
+
+
+* 67. Phase C60: Native Transactional Continuation-Barrier Frame, Gerbil =:std/control= C51/C52 Fix Resolution & 2020--2026 Literature Progress
+
+** 67.1 Phase C60 Live Semantic & Security Bugs Closed (=srfi/226/prompt.scm=)
+1. *Continuation-barrier =before=-thunk security bypass (=B31=)*:
+   - Previously, =call-with-continuation-barrier= was implemented via =dynamic-wind=. When a composable continuation =k= whose captured extent contained a =dynamic-wind= =before=-thunk was replayed inside a barrier, Phase 1 unwound the barrier's =after=-thunk (popping =barrier-token=) *before* Phase 2 ran =k='s =before=-thunk, allowing =k='s =before=-thunk to capture a continuation across the active continuation barrier.
+2. *Duplicate barrier token leaks, post-barrier thread poisoning & exception barrier leaks (=B1=, =B2=, =B3c=, =B4=, =B12=, =B13=, =B15=, =B16=)*:
+   - Replaying any composable continuation (=call-with-composable-continuation=), effect resumption (=resume= / =resume-multishot=), or generator final return inside single or nested =call-with-continuation-barrier= scopes restored =uframe.barriers= (already containing =B=) and then re-entered the barrier's =dynamic-wind= =before=-thunk, pushing duplicate copies of =B= onto =st.barriers=. On barrier exit, =%pop-barrier-token!= removed only one copy, permanently leaking =B= and poisoning subsequent captures to outer prompts with ="cannot capture across continuation barrier"=. Similarly, exceptions raised inside a replayed continuation and caught outside the barrier leaked =B= into the outer catcher (=B15=), while exceptions caught inside doubled =st.barriers= (=B16=).
+3. *Unified Fix — Native Transactional Continuation-Barrier Frame (=srfi/226/prompt.scm=)*:
+   - Replaced =dynamic-wind= in =call-with-continuation-barrier= with a native control-frame barrier push/pop on =st.barriers= paired with =%mc-make-cleanup-eh= when not enclosed by an active prompt trampoline (matching Flatt et al. ICFP '07, Flatt & Dybvig ICFP '20, and SRFI 226 §5.2).
+   - Preserves 0/1/N multiple return values, keeps =st.barriers= intact across target =before=-thunks and inner =dynamic-wind= =after=-thunks, preserves the =%mc-escaping-eh?= chain when wrapping prompts, eliminates bogus =dynamic-wind= graft churn (unlocking the =%mc-same-dynwind?= fast path for composable/effect replays inside barriers), and guarantees exact barrier linearity (=0= leaked tokens on every exit path).
+
+** 67.2 Phase C60 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/transactional_continuation_barrier_smp.qnt=): 5/5 unit tests passed (=96 ms=) + *=10,000= traces / 12 steps, 0 violations* (=577 ms=, =seed=0xf30a4a41819cb0ed=).
+  - *Lean 4* (=models/lean4/TransactionalContinuationBarrierRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=composable_replay_inside_barrier_preserves_linearity=, =before_thunk_during_replay_cannot_bypass_barrier=, =exception_from_replayed_k_caught_outside_barrier_leaks_zero=, =exception_from_replayed_k_caught_inside_barrier_preserves_count=, =bare_barrier_wrapping_prompt_preserves_escaping_chain=).
+  - *CBMC =--mm pso=* (=verification/cbmc/transactional-continuation-barrier-smp/harness.c=): =0 of 16 failed= + *4/4 negative mutants caught* (=MUTANT_BARRIER_USES_DYNWIND_DUP_PUSH=, =MUTANT_BARRIER_UNWINDS_BEFORE_TARGET_BEFORE=, =MUTANT_BARRIER_LEAKS_ON_REPLAY_EXC_OUTSIDE=, =MUTANT_BARRIER_POPS_BEFORE_INNER_DW_AFTER=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *326 / 326* (+17), =effect= *680 / 680* (+7).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, =322.0s=, 0 failures) + *50 / 50* =p=12= stress runs (=20x srfi/226= in =89.2s= + =30x effect= soak, 0 hangs).
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =barrier_in_prompt= *2.199 Mops/s* (zero =dynamic-wind=, zero =macro-dynamic-bind=),
+    =barrier_bare= *1.085 Mops/s*,
+    =composable_replay_in_barrier= *1.175 Mops/s* (zero-graft fast path).
+
+** 67.3 Resolution of Section 66 Gerbil-SMP =:std/control= Phase C51 & C52 Parity Gaps
+- Fixed both Kontinuum-reported deviations directly in =.data/worktrees/gerbil-smp/src/std/control/=:
+  1. *=prompt.ss= (Phase C51)*: Added optional =pre-check= to =%wrap-one-shot= checking =%entering-barrier?= and =continuation-prompt-available?= strictly *before* atomic =LIVE -> CONSUMED= CAS in both prompted and unprompted =call/1cc=.
+  2. *=effect.ss= (Phase C52)*: Added =%find-handler-frame-and-tail= and shifted =(&%TCState-handlers st)= to =outer-handlers= inside =%perform-dispatch='s ='tail= branch with prefix-splice restoration across normal return, escaping/continuable exceptions, and outer suspending-effect resumes.
+- *Live Verification*:
+  - Official Section 66 one-command witness (=GERBIL_HOME=.data/worktrees/gerbil-smp/build .data/worktrees/gerbil-smp/build/bin/gxi dev/refactoring/modern-c/tests/gerbil-std-control-c51-c52-repro.ss=):
+    - =REPRO_C51_BARRIER | raised=#t | consumed_after_reject=#f | status=FIXED_C51_OK=
+    - =REPRO_C51_PROMPT  | raised=#t | consumed_after_reject=#f | status=FIXED_C51_OK=
+    - =REPRO_C52_SCOPE   | expected=outer-e2 | actual=outer-e2 | status=FIXED_C52_OK=
+    - =REPRO_C52_DELEG   | expected=outer-ask | actual=outer-ask | inner_hits=1 | status=FIXED_C52_OK=
+  - Added 7 regression assertions in =.data/worktrees/gerbil-smp/src/std/control-test.ss=; =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12= plus =5/5 p=12= stress runs.
+
+** 67.4 2020--2026 Frontier Literature & Research Progress Tracker
+| Frontier Paper / Standard | Venue | Core Mechanism / Invariant | Gambit-SMP Status | Formal Proof Coverage |
+|---------------------------+-------+----------------------------+-------------------+-----------------------|
+| *Hieb, Dybvig, Bruggeman* / *Bruggeman, Waddell, Dybvig* | PLDI '90 / '96 | Segmented stacks, 1-shot ownership & lazy COW promotion | *Done* (C23 atomic =LIVE->CONSUMED->MULTISHOT_COW=, =underflow_limit= chunking) | Quint + Lean 4 + CBMC PSO (C1--C24) |
+| *Flatt, Yu, Findler, Felleisen* | ICFP '07 | Delimited prompts, composable control, native continuation barriers (non-=dynamic-wind=) | *Done* (Phase C60 closes last =dynamic-wind= barrier bypass & duplicate-push leaks) | Quint + Lean 4 + CBMC PSO (C36, C57, C60) |
+| *Flatt & Dybvig* — Continuation Marks | ICFP '20 | Tail-exact frame marks, O(1) lookup, mark-carrying unwind | *Done* (tail-checked =%mark-pop-ra=, transactional bare mark unwind in C59) | Quint + Lean 4 + CBMC PSO (C41, C59) |
+| *Sivaramakrishnan et al.* — OCaml 5 Fibers | PLDI '21 | 1-shot heap fibers, lock-free stack cache, multicore domain safety | *Done* (per-core fiber stack cache, 1-shot circular rewind, SATB watermark) | Quint + Lean 4 + CBMC PSO (C20--C25) |
+| *Xie & Leijen* — Koka Evidence Passing & Resource Finalization | ICFP '21 / MSR '21--'24 | Zero-capture =tail:= fast path, deep-handler scope isolation, strict LIFO =finally= | *Done* (C52 scope isolation, C58 transactional LIFO unwind, C59 empty-=st.mc= guards, Gerbil C52 sync) | Quint + Lean 4 + CBMC PSO (C39, C52, C58, C59) |
+| *Brachthäuser et al.* (Effekt) & *Ma et al.* (Lexa) | OOPSLA '20--'24 | Lexical effect capabilities & O(1) direct dispatch | *Done* (tail/suspend capabilities, C58 transactional unwind, C59 =call/1cc= deactivation) | Quint + Lean 4 + CBMC PSO (C44, C58, C59) |
+| *Marc Nieper-Wißkirchen* — SRFI 226 | SRFI '22--'23 | Unified prompts, barriers, =call/1cc=, marks, =dynamic-wind=, exceptions | *Done* (C51 pre-CAS =call/1cc=, C57 two-phase winding guard, C58--C60 transactional unwind & native barriers, Gerbil C51 sync) | Quint + Lean 4 + CBMC PSO (C51--C60) |
+| *Hillerström, Lindley et al.* — WasmFX & *Iris-WasmFX* | OOPSLA '23 / PLDI '26 | First-class linear stack switching & modular separation-logic reasoning | *In Progress* (runtime 4-op linear ABI + fault-safe =resume= done; next: =call-in-continuation= / =resume-with-exception= throw-into-continuation primitive) | Quint + Lean 4 + CBMC PSO (C56--C60) |
+| *Affect* (POPL '25) & *Modal Effect Types / Rows & Capabilities* (OOPSLA '25 / POPL '26) | POPL '25 / OOPSLA '25 / POPL '26 | Affine one-shot safety with mutable state & capability-scoped modal regions | *In Progress* (runtime affine CAS + capability liveness done; next: scoped capability-region cross-thread transfer & affine audits) | Quint + Lean 4 + CBMC PSO (C51, C59) |
+| *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *In Progress* (C58--C59 fork-join & nursery guards done; next: parallel handler-scope propagation & structured cancellation across work-stealing pools) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59) |
