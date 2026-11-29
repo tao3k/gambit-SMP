@@ -37,6 +37,7 @@ CBMC_WAVE14_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave14_ttas_cas_
 CBMC_WAVE15_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave15_fill_rest_yield_pso.c"
 CBMC_WAVE16_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave16_futex_mutex_rest_and_concurrent_pso.c"
 CBMC_WAVE17_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave17_futex_cond_gc_barrier_cas_and_steal_pso.c"
+CBMC_WAVE18_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mpmc_fast_major_gc_backoff_and_barrier_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -811,6 +812,40 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w17["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w17["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w17["unifiedMulticoreMatrixAndStress"]["passed"], 152)
+
+        # Wave 18 8-thread CBMC PSO weak-memory mutants + cold-path slot-keyed CAS backoff,
+        # adaptive hybrid CAS/FAA zero-overshoot MPMC queue, zero-spill COW table updates,
+        # active-frame-validated fast O(M + n) Major & selective-evac GC admission, and sync/FFI spin tuning
+        cbmc_w18 = CBMC_WAVE18_PATH.read_text()
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w18)
+            self.assertIn(macro, blueprint)
+
+        self.assertIn("___gc_cas_contention_backoff", rp_h)
+        self.assertIn("___gc_cas_contention_backoff", gvm_ops)
+        for sym in ("%ct-vec-copy-all!", "(t0 - h0) <= 2"):
+            self.assertIn(sym, conc_src)
+        for sym in (
+            "Full/Major GC fast O(M + n)",
+            "decode_source_stack_frame(top, logical_past - top, &ra, carry, &d)",
+            "need_upper <= the_msections->nb_sections",
+        ):
+            self.assertIn(sym, cp_src)
+        self.assertIn("#define SYNC_GET_MSG_SPIN_TIMEOUT 4096", setup_src)
+        self.assertIn("spins < 1024u", setup_src)
+
+        w18 = receipt["verificationResults"]["wave18HybridMpmcFastMajorGcBackoffAndBarrierSpin"]
+        self.assertEqual(w18["cbmcWave18PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
+        self.assertEqual(w18["cbmcWave18PsoSafe"]["threads"], 8)
+        self.assertEqual(w18["cbmcWave18PsoSafe"]["totalChecks"], 35)
+        self.assertEqual(w18["cbmcWave18PsoSafe"]["failedChecks"], 0)
+        self.assertEqual(w18["cbmcWave18PsoMutants"]["killed"], 5)
+        self.assertEqual(w18["runtimeTsanQualification"]["passed"], 26)
+        self.assertEqual(w18["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w18["runtimeAsanUbsanQualification"]["passed"], 26)
+        self.assertEqual(w18["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w18["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w18["unifiedMulticoreMatrixAndStress"]["passed"], 156)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

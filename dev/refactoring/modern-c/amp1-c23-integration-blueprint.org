@@ -2335,3 +2335,164 @@ and adding *16-worker (=p8=)* native ASan+UBSan and TSan qualification:
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+
+* 22. Wave 18: Cold-Path Slot-Keyed Exponential CAS Backoff, Adaptive Hybrid CAS/FAA Zero-Overshoot MPMC Queue, Zero-Spill COW Table Updates, Active-Frame-Validated Fast =O(M + n)= Major & Selective-Evac GC Admission, & Sync/FFI Spin Tuning
+
+** Empirical Bottleneck Diagnosis (Post-Wave-17 =sample= Flamegraphs & ARM64 Disassembly)
+1. *Contended CAS lockstep livelock (=par_sync_mailbox_cas [p12]=)*:
+   - =___H_cas_2d_inc_21_= consumed *16,752* top-of-stack samples because
+     Acquire-TTAS CAS loss executed a fixed single =___CPU_RELAX()= before
+     retrying, waking 11 colliding cores in lockstep onto the same hot cache
+     line.
+2. *Blind MPMC consumer =FAA= overshoot & 4/5-arg table update spills (=ht_mpmc_pipeline [p12]= & =ht_concurrent_kv_ycsb [p12]=)*:
+   - =lf-queue-try-dequeue!= consumed *5,830* samples because consumers executed
+     unconditional =FAA(ht_p, 1)= even when empty or shallow, overshooting =t0=,
+     spinning, cancelling future producer slots to =___DELETED=, and churning
+     256-slot segments.
+   - =concurrent-table-set!= / =update!= / =delete!= spilled across 5-arg
+     =%ct-vec-copy-range!= and 4-arg =%slot-cas-acqrel!= helpers.
+3. *Single-threaded Full/Major GC & selective-evac =census_array= serialization (=par_oldgen_churn_live [p8/p12]=)*:
+   - Full/Major GCs (=!g->is_minor=) and =evac_selective= rounds holding
+     =raw_marks= or =STACK_PARKED= always fell back to single-threaded
+     =census_array= / =census_drain= on Core 0, starving 7–11 peer cores in
+     =barrier_sync_noop= (*5,056* samples at =p8=, *4,821* samples at =p12=).
+   - Furthermore, extending fast admission to multi-worker Major GC uncovered
+     that =capture_continuation_source= did not validate active stack frame
+     descriptors, allowing non-decodable exit/idle frames (observed in =gsc=
+     and Gerbil =stage0= shutdown/sync-op transitions) to fault inside
+     =mark_continuation= unless validated in =O(n * stack_depth)= before
+     skipping census, and that over-admitting fast Major GC beyond existing
+     =the_msections->nb_sections= triggered transient =mmap=/=munmap= churn on
+     dead-heavy heaps.
+4. *Sub-10us sync-op message & blocking-FFI unpark kernel sleep*:
+   - =SYNC_GET_MSG_SPIN_TIMEOUT= (=2048=) and =___leave_blocking_ffi= pre-lock
+     spin (=256=) fell into kernel futex/mutex waits on brief transitions while
+     over-spinning =barrier_sync_noop= (=6144=) hurt heterogeneous P/E-core CPU
+     efficiency, making =2048= optimal on GC barriers with =4096=/=1024= on
+     message/FFI wakeups.
+
+** 5 Native =vendor/gambit= Changes (Zero ABI Break, Zero Plan Labels)
+1. =include/_gambit/runtime_protocols.h.in= & =include/_gambit/gvm_operations.h.in=:
+   - Added header-only cold helper =static __attribute__((noinline, unused)) void ___gc_cas_contention_backoff(___VOLATILE ___WORD *slot, int hard_collision)=
+     with strictly thread-private =_Thread_local= PRNG/slot/streak state (zero
+     =___GSTATE=/=___processor_state= ABI change, zero instructions on
+     uncontended CAS success, bounded jittered exponential =___CPU_RELAX()=
+     backoff capped at 64 spins with occasional polite =___THREAD_YIELD()=).
+   - Wired =___gc_cas_contention_backoff= into both immediate fast paths
+     (=___VECTORCAS=, =___UNCHECKEDSTRUCTURECAS=) and pointer barrier helpers
+     (=___gc_vector_cas_barrier=, =___gc_structure_cas_barrier=).
+2. =lib/gambit/concurrent/concurrent.scm=:
+   - Added zero-slot-touch relaxed empty pre-check (=h0 >= t0=) and Adaptive
+     Hybrid CAS/FAA ticket claim in =%lfq-deq-fast!=: shallow regime
+     (=(t0 - h0) <= 2=) claims via zero-overshoot =CAS(ht_p, h0, h0+1)=; deep
+     regime (>= 3 items) uses wait-free =FAA(ht_p, 1)=, with bounded 32-spin
+     producer-publication wait (relaxing after 8 spins) before =___DELETED=
+     cancellation.
+   - Added 2-arg zero-spill =%ct-vec-copy-all!= in =%ct-vec-replace-at= and
+     replaced 4-arg =%slot-cas-acqrel!= with native =##vector-cas!= in
+     =concurrent-table-set!=, =concurrent-table-update!=, and
+     =concurrent-table-delete!= (=concurrent.o1= =___group_demand_commit=
+     count verified =0=).
+3. =lib/_mem/copy-planning.inc=:
+   - Extended fast =O(M + n)= parallel GC admission to =evac_selective= Minor GC
+     rounds with bounded =raw_marks=/=STACK_PARKED= spans and to multi-worker
+     Full/Major GC (=!g->is_minor && w > 1 && max_heap == 0=) strictly when
+     =actual_words >= 4 * half_words= and =need_upper <= the_msections->nb_sections=
+     (guaranteeing zero extra OS =mmap=/=munmap= churn on dead-heavy heaps).
+   - Hardened fast admission for both Minor and Major GC with an
+     =O(n * stack_depth)= active-frame (=decode_source_stack_frame=) and
+     bounded (<= 64 frames) raw captured break-chain (=read_source_stack_frame=)
+     preflight validator so any non-decodable frame cleanly falls back to full
+     census refusal instead of faulting inside =mark_continuation=.
+4. =lib/setup.c=:
+   - Tuned =SYNC_GET_MSG_SPIN_TIMEOUT= (=2048 -> 4096=) and
+     =___leave_blocking_ffi= pre-lock spin (=256 -> 1024=) while keeping
+     =barrier_sync_op_ex= and =barrier_sync_noop= active spin at =2048= to
+     preserve P/E-core CPU efficiency.
+
+** 8-Thread Formal Verification & Full 4-Track Qualification Evidence
+- *8-Thread CBMC =--mm pso= Formal Proof* (=dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mpmc_fast_major_gc_backoff_and_barrier_pso.c=,
+  =cbmc --sat-solver cadical --mm pso --bounds-check --signed-overflow-check --unwind 2=):
+  - 8 concurrent threads (=T0..T7=) across 3 protocols: Protocol A (4 producers
+    + 4 consumers on Adaptive Hybrid CAS/FAA zero-overshoot MPMC queue),
+    Protocol B (fast =O(M + n)= Major & selective-evac GC upper bound + packed
+    8-thread sense-reversing OS-futex barrier), Protocol C (4 writers + 4
+    readers on COW bucket publication with bounded slot-keyed CAS backoff).
+  - *SAFE baseline*: =0 of 35 failed=, =VERIFICATION SUCCESSFUL= (=rc=0=, =49.24s=).
+  - *All 5/5 PSO & contract mutants KILLED* (=rc=10=):
+    1. =MUTANT_1= (=4 of 35 failed=, =42.11s=, hybrid MPMC consumer skips =DELETED= cancel sentinel -> lost item),
+    2. =MUTANT_2= (=4 of 35 failed=, =47.42s=, hybrid MPMC producer drops PSO release fence -> stale payload),
+    3. =MUTANT_3= (=2 of 35 failed=, =46.28s=, fast Major GC bound omits =mature_words= -> reservation overflow),
+    4. =MUTANT_4= (=2 of 35 failed=, =45.63s=, futex barrier drops PSO release fence before gen flip -> stale phase),
+    5. =MUTANT_5= (=2 of 35 failed=, =48.01s=, COW bucket set drops PSO release fence before CAS publish -> uninit read).
+- *Track A — Unified Multicore Matrix & Stress (=.cache/tasks/wave18-profile/track_a_summary.json=)*:
+  *156/156 PASS* (=run-multicore-suite= *100/100* + =amp4= *4/4* + Wave 6–18
+  adversarial *52/52* across =p1,p4,p8,p12=), plus *50/50* stress repeats
+  (=amp4[p8]= *10/10*, =wave18[p8]= *5/5*, =wave18[p12]= *5/5*, =c14[p8]=
+  *20/20*, =c8[p8]= *5/5*, =c8[p12]= *5/5*) and official =srfi/230= (*121/121*
+  x4) & =gambit/concurrent= (*79/79* x4).
+- *Track B & Track C — Native Apple Clang 21 Sanitizers (incl. 16-worker =p8= adversarial + =p4/p8= official suites)*:
+  - *TSan* (=.cache/tasks/wave18-profile/runtime_tsan_w18_results.json=,
+    =mem.o= 30, =setup.o= 23, =gsi= 35, =concurrent.o1= 13 TSan symbols):
+    *26/26 PASS*, *0 TSan warnings* (including 16-worker =wave18[p4/p8]=,
+    =wave17[p4/p8]=, =wave16[p4/p8]=), plus official =srfi/230= (121/121) &
+    =gambit/concurrent= (79/79) at =p4= and =p8= with *0 warnings*.
+  - *ASan+UBSan* (=.cache/tasks/wave18-profile/runtime_asan_ubsan_w18_results.json=,
+    =mem.o= 28/7, =setup.o= 22/6, =gsi= 38/9, =concurrent.o1= 17/6 ASan/UBSan
+    symbols): *26/26 PASS*, *0 ASan errors*, *0 UBSan errors* (including
+    16-worker =wave18[p4/p8]=, =wave17[p4/p8]=, =wave16[p4/p8]=, and
+    =t3-blocking-ffi-park[p4]=), plus official =srfi/230= (121/121) &
+    =gambit/concurrent= (79/79) at =p4= and =p8= with *0 errors*.
+- *Post-Wave-18 Binary & =sample= Flamegraph Confirmation (=.cache/tasks/wave18-profile/sample_w18_summary.json=)*:
+  - =___H_cas_2d_inc_21_= (=par_sync_mailbox_cas [p12]=): *16,752 -> 4,763 (-71.6%, 3.52x drop)*.
+  - =lf-queue-try-dequeue!= (=ht_mpmc_pipeline [p12]=): *5,830 -> 3,759 (-35.5%, 1.55x drop)*.
+  - =barrier_sync_noop= (=par_oldgen_churn_live=): *5,056 -> 399 (-92.1%, 12.7x drop)*
+    at =p8= and *4,821 -> 348 (-92.8%, 13.9x drop)* at =p12=.
+  - =concurrent.o1= verified =0= references to =___group_demand_commit= and
+    out-of-line =___gc_cas_contention_backoff= (=nm= verified).
+- *Clean Sequential Interleaved A/B LBO (Pre-Wave-18 =wave17-pre18-build= vs Post-Wave-18 =unified=, 5 pairs, =.cache/tasks/wave18-profile/ab_wave18_lbo.json=)*:
+  - =par_sync_mailbox_cas=: *7.47x* at =p4= (=30.01 -> 4.02ms=, =cpuRatio=0.091=,
+    RSS =19.6 -> 12.7 MiB=), *2.32x* at =p8= (=27.68 -> 11.93ms=, =cpuRatio=0.400=,
+    RSS =22.8 -> 20.4 MiB=), *2.07x* at =p12= (=54.20 -> 26.16ms=, =sys=
+    =10.0 -> 0.0ms=, =cpuRatio=0.500=, RSS =30.3 -> 28.7 MiB=).
+  - =par_alloc_gc_m65536=: *1.85x* at =p4= (=27.52 -> 14.90ms=, GC =4.96 -> 1.80ms=,
+    =cpuRatio=0.833=), *1.10x* at =p12= (=9.47 -> 8.65ms=).
+  - =par_oldgen_churn_live [p8]=: *1.72x* (=31.91 -> 18.58ms=, GC =18.67 -> 8.71ms=
+    *-53.3%*, =cpuRatio=0.786=); =p12= parity (=9.09 -> 9.23ms=, RSS =136.7 -> 135.2 MiB=).
+  - =ht_workstealing_dag [p8]=: *1.48x* (=23.77 -> 16.10ms=, =p999 1279 -> 386us=
+    *-69.8%*, =cpuRatio=0.800=); =p4= *1.03x* (=12.31 -> 11.94ms=).
+  - =ht_graph_bfs_churn=: *1.23x* at =p12= (=21.14 -> 17.20ms=), *1.03x* at =p8=
+    (=p999 2207 -> 1067us= *-51.7%*), *1.01x* at =p4=.
+  - =ht_concurrent_kv_ycsb=: *1.14x* at =p12= (=16.71 -> 14.71ms=, GC =3.65 -> 2.44ms=,
+    =p999 5724 -> 2975us= *-48.0%*), *1.09x* at =p8= (=14.22 -> 12.99ms=, GC
+    =2.83 -> 2.15ms=), *1.03x* at =p4=.
+  - =par_rest_alloc_m65536 [p12]=: *1.11x* (=27.09 -> 24.49ms=, GC =4.89 -> 4.41ms=);
+    =ht_mpmc_pipeline=: =p4= *1.01x* (GC =8.69 -> 6.65ms= *-23.5%*), =p8= =p50=
+    =23029 -> 15082us= (*-34.5%*), =p12= =cpuRatio=0.824=.
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 18 Gambit SMP (=.cache/tasks/wave18-profile/rust-vs-gambit-wave18/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - =par_sync_mailbox_cas= *first-ever all-SMP sweep over Rust*: =p4= *0.3x*
+    (=4.5ms vs 13.5ms=, *3.00x faster*), =p8= *0.8x* (=18.5ms vs 22.2ms=,
+    *1.20x faster*), =p12= *0.8x* (=26.8ms vs 34.9ms=, *1.30x faster*).
+  - =ht_graph_bfs_churn= *beats Rust across every multicore topology*: =p4=
+    *0.7x* (=24.3ms vs 32.7ms=, *129.48M ops/s*), =p8= *0.9x* (=27.3ms vs
+    30.6ms=, *115.03M ops/s*), =p12= *0.8x* (=21.6ms vs 25.9ms=, *145.92M ops/s*).
+  - =ht_concurrent_kv_ycsb=: =p8= *0.8x* (=15.9ms vs 19.7ms=, *30.85M ops/s*,
+    *1.24x faster*, RSS =30.4 vs 104.1 MiB=), =p12= *1.1x* (=20.2ms vs 17.8ms=,
+    RSS =32.8 vs 109.0 MiB=).
+  - =par_gc_pause_live_heap=: =p1= *0.9x*, =p12= *1.1x* (=11.6ms vs 10.7ms=);
+    =par_oldgen_churn_live=: =p1= *0.9x*, =p12= *1.4x*; =par_compute_fib [p12]=:
+    *1.3x* (=123.0ms vs 97.8ms=, scaling *7.78x* vs Rust *6.54x*).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave18-gerbil-spot/=)*:
+  =prepare=, =boot-gxi=, and from-scratch =stage0= full bootstrap compiler build
+  (=exit=0=, =real=724.94s=, =user=558.09s=, =sys=44.64s=, peak RSS
+  *1,031.77 MiB* [=1,081,884,672= bytes, *-36.46 MiB* vs Wave 17!]), plus
+  =GAMBOPT=p4= and =GAMBOPT=p12= 16-worker smoke PASS
+  (=(GERBIL_W18_OK 16 32320000)=); original =../gerbil-gambit-bootstrap-audit=
+  verified completely unchanged.
+- *Cleanliness & Architectural Audits*: Zero plan-label hits across all added
+  lines of all 5 modified =vendor/gambit= source files; all 5 Modern GC unittest
+  suites pass (*30/30 OK*); =sysml -strict -validate dev= zero errors.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.
