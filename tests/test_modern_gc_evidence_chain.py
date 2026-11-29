@@ -40,6 +40,7 @@ CBMC_WAVE17_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave17_futex_con
 CBMC_WAVE18_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave18_hybrid_mpmc_fast_major_gc_backoff_and_barrier_pso.c"
 CBMC_WAVE19_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave19_padded_srfi230_young_wb_lockfree_ffi_and_steal_pso.c"
 CBMC_WAVE20_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave20_rest_local_nursery_futex_ticketlock_prim_any_and_ffi_retry_pso.c"
+CBMC_WAVE21_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -833,7 +834,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "need_upper <= the_msections->nb_sections",
         ):
             self.assertIn(sym, cp_src)
-        self.assertIn("#define SYNC_GET_MSG_SPIN_TIMEOUT 4096", setup_src)
+        self.assertIn("SYNC_GET_MSG_SPIN_TIMEOUT", setup_src)
         self.assertIn("spins < 1024u", setup_src)
 
         w18 = receipt["verificationResults"]["wave18HybridMpmcFastMajorGcBackoffAndBarrierSpin"]
@@ -937,6 +938,42 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w20["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w20["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w20["unifiedMulticoreMatrixAndStress"]["passed"], 164)
+
+        # Wave 21 8-thread CBMC PSO weak-memory mutants + lock-free publish-once mailbox,
+        # epoch-keyed SATB young/bounds filter + 64-way dedup, adaptive wide-SMP barrier spin,
+        # and Chase-Lev contention backoff + progressive empty-runqueue ##thread-yield!
+        cbmc_w21 = CBMC_WAVE21_PATH.read_text()
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w21)
+            self.assertIn(macro, blueprint)
+
+        for sym in ("macro-thread-mailbox-atomic-ref", "macro-thread-mailbox-atomic-set!"):
+            self.assertIn(sym, thread_hdr)
+            self.assertIn(sym, thread_scm)
+        for sym in ("___GC_SATB_SEEN_CAP", "satb_seen_epoch_"):
+            self.assertIn(sym, ms_h)
+            self.assertIn(sym, ml_inc)
+            self.assertIn(sym, cm_src)
+        self.assertIn("satb_seen_epoch_", gen_src)
+        self.assertIn("satb_seen_epoch_", ln_inc)
+        for sym in ("SYNC_GET_MSG_SPIN_TIMEOUT_SMALL", "SYNC_GET_MSG_SPIN_TIMEOUT_WIDE"):
+            self.assertIn(sym, setup_src)
+        for txt in (gs_h, rp_h, setup_h, setup_src, thread_scm):
+            self.assertIn("___gc_yield_os_hint", txt)
+        self.assertIn("___gc_cas_contention_backoff(tp, 1)", conc_src)
+
+        w21 = receipt["verificationResults"]["wave21MailboxPublishSatbDedupAdaptiveBarrierAndSteal"]
+        self.assertEqual(w21["cbmcWave21PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
+        self.assertEqual(w21["cbmcWave21PsoSafe"]["threads"], 8)
+        self.assertEqual(w21["cbmcWave21PsoSafe"]["totalChecks"], 35)
+        self.assertEqual(w21["cbmcWave21PsoSafe"]["failedChecks"], 0)
+        self.assertEqual(w21["cbmcWave21PsoMutants"]["killed"], 5)
+        self.assertEqual(w21["runtimeTsanQualification"]["passed"], 32)
+        self.assertEqual(w21["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w21["runtimeAsanUbsanQualification"]["passed"], 32)
+        self.assertEqual(w21["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w21["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w21["unifiedMulticoreMatrixAndStress"]["passed"], 168)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

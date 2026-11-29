@@ -2779,3 +2779,162 @@ plan labels):
 - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
   =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
   Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 25. Wave 21: Lock-Free Publish-Once Mailbox, Epoch-Keyed SATB Dedup + Bounds Filter, Adaptive Wide-SMP Barrier Spin, and Contention-Backoff Steal / Progressive Empty-Runqueue Yield
+
+Driven directly by post-Wave-20 3-second =sample= flamegraphs on 12-core Apple
+Silicon (=par_sync_mailbox_cas [p12]= burning 1,139 samples in
+=major_shade_obj_q= and 1,322 samples across =thread-send= /
+=##thread-send-with-mb= / =##thread-mailbox-next-or-receive= acquiring
+=thread-lock= on every send and double-locking on empty receive;
+=barrier_sync_noop= burning 640 / 616 / 446 / 445 / 188 samples across all 5
+GC-active =p12= workloads after Wave 20's 4096-spin budget over-spun on
+oversubscribed topologies; =ht_workstealing_dag [p12]= spinning 13,794 samples
+in =run-ht-workstealing-dag= and 2,823 in =atomic-fxbox-ref=; and
+=par_oldgen_churn_live [p12]= burning 3,572 samples in =##thread-yield!=), Wave
+21 lands four formally verified native C23/Scheme runtime protocols across 12
+=vendor/gambit= files (zero internal plan labels):
+
+- *Protocol A — Lock-Free Publish-Once Mailbox Fast Path & Single-Lock Empty Receive (=lib/_thread#.scm=, =lib/_thread.scm=)*:
+  Added =macro-thread-mailbox-atomic-ref= (=___gc_atomic_slot_load(s, 1)=
+  Acquire) and =macro-thread-mailbox-atomic-set!=
+  (=___gc_atomic_slot_store_release= Release + GC/SATB barriers) on SMP
+  =define-type thread= slot 29. =##thread-mailbox-get!= and =thread-send= check
+  =macro-thread-mailbox-atomic-ref= lock-free first and fall back to
+  double-checked publication under =macro-lock-thread!= only for the one-time
+  =#f -> mailbox= transition, eliminating =thread-lock= acquisition on 100% of
+  steady-state mailbox sends and receives. Pre-resolved absent/=#f= timeouts to
+  =#t= (=##absrel-timeout->timeout #f= infinite wait) in
+  =##thread-mailbox-next-or-receive= so empty receives avoid double mutex
+  lock/unlock round-trips.
+- *Protocol B — Processor-Private Epoch-Keyed SATB Young/Bounds Filter & 64-Way Dedup Table (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_mem/concurrent-major.inc=, =lib/_mem/generational.inc=, =lib/_mem/local-nursery.inc=)*:
+  Extended =___ps->mem.satb_buf_= allocation by =___GC_SATB_SEEN_CAP= (64)
+  words and added =___UWORD satb_seen_epoch_= to =___pstate_mem=. Inside
+  =___gc_satb_barrier_val=, fast-filtered local nursery objects,
+  =wb_young_lo_/wb_young_span_= proven-young objects, and objects outside the
+  immutable major-snapshot bounding boxes
+  (=[mature_addr_lo_, +mature_addr_span_)= and
+  =[major_still_lo_, +major_still_span_)=), then deduplicated repeated mature
+  overwrites through the 64-way processor-private =satb_seen_= cache keyed by
+  =vm->mem.major_epoch_= (cleared whenever =satb_seen_epoch_ != ep= and reset
+  to =0= at Initial Mark, Remark, Abort, STW GC end, and all 3 local nursery GC
+  exit paths). Collapsed =par_sync_mailbox_cas [p12]= =major_shade_obj_q=
+  samples from *1,139 -> 5 (-99.6%)*.
+- *Protocol C — Oversubscription-Aware Adaptive Barrier & Sync-Message Spin Budget (=lib/setup.c=)*:
+  Replaced the flat 4096-spin budget with topology-adaptive budgets:
+  =barrier_sync_noop= uses =spin_limit = (target <= 4) ? 1024 : 256=, and
+  =SYNC_GET_MSG(expr, nproc)= / =SYNC_GET_MSG_SPIN_MARK(expr, allow_spin_mark, nproc)=
+  select =SYNC_GET_MSG_SPIN_TIMEOUT_SMALL= (=1024=) vs
+  =SYNC_GET_MSG_SPIN_TIMEOUT_WIDE= (=256=) using the snapshotted local
+  processor count =n= (avoiding any concurrent read race with
+  =OP_SET_PROCESSOR_COUNT= updating =___vms->processor_count=, verified 0 TSan
+  warnings). Collapsed =barrier_sync_noop= samples by *-82.5% to -88.8%* across
+  all 5 GC-active =p12= workloads.
+- *Protocol D — Chase-Lev Contention Backoff & Progressive Empty-Runqueue =##thread-yield!= (=include/_gambit/global_state.h.in=, =include/_gambit/runtime_protocols.h.in=, =lib/setup.h=, =lib/setup.c=, =lib/_thread.scm=, =lib/gambit/concurrent/concurrent.scm=)*:
+  Added =___gc_cas_contention_backoff(tp, 1)= on failed thief CAS (with polite
+  =___CPU_RELAX()= on empty peek) in =%ws-steal-raw!=, and exported
+  =___gc_yield_os_hint()= (invoking =___THREAD_YIELD()=) via =___GSTATE= so
+  SMP =##thread-yield!= issues an OS yield hint every 64th consecutive empty
+  runqueue poll. Cut =ht_workstealing_dag [p12]= spin samples by *-74.4%* while
+  increasing useful =dag-task-work= samples by *+177.8% (2.78x)*, and collapsed
+  =par_oldgen_churn_live [p12]= =##thread-yield!= samples by *-97.6%*
+  (*3,572 -> 86*, CPU *-61.1%*).
+- *8-Thread Weak-Memory CBMC PSO Proof (=dev/refactoring/modern-c/models/cbmc/wave21_mailbox_publish_satb_dedup_adaptive_barrier_and_steal_pso.c=)*:
+  =cbmc --sat-solver cadical --mm pso --bounds-check --signed-overflow-check --unwind 4=
+  passes *0 of 35 failed* (=VERIFICATION SUCCESSFUL=, 147s) and kills *5/5*
+  weak-memory mutants (=rc=10=):
+  =MUTANT_1= (3/35 failed, 153s: Protocol A drops RELEASE/ACQUIRE on
+  =thread->mailbox= publish -> uninitialized mailbox read under PSO),
+  =MUTANT_2= (2/35 failed, 114s: Protocol A skips double-check under
+  =thread_lock= -> duplicate mailbox / lost message),
+  =MUTANT_3= (1/35 failed, 148s: Protocol B =satb_seen_= omits =major_epoch_=
+  validation -> epoch-2 mature object left white),
+  =MUTANT_4= (1/35 failed, 152s: Protocol C =barrier_sync_noop= drops
+  waiter-bit check on wake -> lost futex wakeup under PSO),
+  =MUTANT_5= (1/35 failed, 152s: Protocol D =%ws-steal-raw!= / owner pop drops
+  Dekker =SEQ_CST= fence -> duplicate task claim under PSO).
+- *Track A — Unified Multicore Matrix (168/168) + Stress (50/50) + Official Stdlib (=.cache/tasks/wave21-profile/track_a_summary.json=)*:
+  - *100/100 PASS* on =run-multicore-suite.py= across =p1, p4, p8, p12= (plus
+    30/30 consecutive =t6-concurrent-satb-major-gc [p4]= stability verification).
+  - *68/68 PASS* on =amp4= + =wave6..21= adversarial suites across
+    =p1, p4, p8, p12= (=wave21= exercises 16 workers across lock-free mailbox
+    publish/receive under concurrent major GC, cross-epoch SATB dedup
+    retention, wide-SMP adaptive barriers, and Chase-Lev steal contention +
+    progressive yield).
+  - *50/50 PASS* stress: =amp4[p8]= 10/10, =wave21[p8]= 5/5, =wave21[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5.
+  - Official stdlib suites: =srfi/230= *121/121 PASS* and =gambit/concurrent=
+    *79/79 PASS* across =p1, p4, p8, p12=.
+- *Track B — Native Apple Clang 21 ASan+UBSan (=.cache/tasks/wave21-profile/runtime_asan_ubsan_w21_results.json=)*:
+  - *32/32 PASS, 0 ASan errors, 0 UBSan errors* (including 16-worker
+    =wave21/20/19/18/17/16[p8]=), plus official =srfi/230= (=121/121=) &
+    =gambit/concurrent= (=79/79=) at =p4= and =p8= (*4/4 PASS, 0/0*).
+- *Track C — Native Apple Clang 21 TSan (=.cache/tasks/wave21-profile/runtime_tsan_w21_results.json=)*:
+  - *32/32 PASS, 0 TSan warnings* (including 16-worker
+    =wave21/20/19/18/17/16[p8]=), plus official =srfi/230= &
+    =gambit/concurrent= at =p4= and =p8= (*4/4 PASS, 0 warnings*), and bonus
+    =c8[p4]= (*PASS, 0 warnings*).
+- *Post-Wave-21 Binary & 3-Second =sample= Flamegraph Confirmation (=.cache/tasks/wave21-profile/sample_w21_summary.json=)*:
+  - =230.o1= and =concurrent.o1=: *0* outlined =___gc_atomic_slot_*= calls and
+    *0* =group_demand_commit= calls.
+  - =par_sync_mailbox_cas [p12]=: =major_shade_obj_q= *1,139 -> 5 (-99.6%)*,
+    =___H_thread_2d_send= *226 -> 105 (-53.5%)*, =##thread-send-with-mb=
+    *546 -> 422 (-22.7%)*, =##thread-mailbox-next-or-receive=
+    *550 -> 438 (-20.4%)*.
+  - =barrier_sync_noop= collapse across all 5 GC-active =p12= workloads:
+    =par_rest_alloc_m65536= *188 -> 21 (-88.8%)* (=barrier_sync_op_ex=
+    *129 -> 32 [-75.2%]*), =par_alloc_gc_m65536= *640 -> 96 (-85.0%)*,
+    =ht_mpmc_pipeline= *445 -> 70 (-84.3%)*, =par_oldgen_churn_live=
+    *616 -> 106 (-82.8%)*, =ht_concurrent_kv_ycsb= *446 -> 78 (-82.5%)*.
+  - =ht_workstealing_dag [p12]=: =run-ht-workstealing-dag= spin
+    *13,794 -> 3,527 (-74.4%)*, =atomic-fxbox-ref= *2,823 -> 459 (-83.7%)*,
+    useful =dag-task-work= *1,375 -> 3,820 (+177.8%, 2.78x)*.
+  - =par_oldgen_churn_live [p12]=: =##thread-yield!= *3,572 -> 86 (-97.6%)*,
+    useful =make-old-node= *816 -> 1,496 (+83.3%)*.
+- *5-Pair Interleaved A/B LBO (=wave20-pre21-build= vs =unified-1d72c8cb-build=, =.cache/tasks/wave21-profile/lbo_wave21_results.json=)*:
+  - =ht_workstealing_dag=: *1.680x* at =p12= (=27.93 -> 16.63ms=,
+    =p999 1536.0 -> 655.0us= [-57.4%], =p50 126.0 -> 106.0us=,
+    =cpuRatio=0.571= [-42.9% CPU]) and *1.083x* at =p8= (=15.62 -> 14.42ms=,
+    =p999 806.0 -> 588.0us=, =cpuRatio=0.818=).
+  - =ht_mpmc_pipeline=: *1.237x* at =p4= (=27.91 -> 22.56ms=, GC
+    =8.25 -> 6.47ms=, =cpuRatio=0.800=), *1.111x* at =p8= (=26.36 -> 23.73ms=,
+    =cpuRatio=0.882=), and *1.151x* at =p12= (=22.09 -> 19.20ms=,
+    =cpuRatio=0.778=).
+  - =par_sync_mailbox_cas=: *1.095x* at =p1= (=5.58 -> 5.10ms=), *1.107x* at
+    =p8= (=23.15 -> 20.92ms=, =cpuRatio=0.812=, RSS =27.0 -> 25.4 MiB=), and
+    *1.142x* at =p12= (=27.68 -> 24.24ms=, =cpuRatio=0.909=).
+  - =ht_concurrent_kv_ycsb [p12]=: *1.142x* (=13.40 -> 11.73ms=, GC
+    =2.53 -> 2.00ms= [-20.9%]); =ht_graph_bfs_churn [p8]=: *1.111x*
+    (=16.70 -> 15.03ms=, GC =1.26 -> 0.91ms=); =par_alloc_gc_m65536 [p4]=:
+    *1.235x* (=15.85 -> 12.84ms=, GC =2.88 -> 1.73ms= [-39.9%]);
+    =par_oldgen_churn_live [p12]=: *cpuRatio=0.389* (-61.1% CPU, RSS
+    =136.3 -> 130.5 MiB=).
+- *Paired 10-Workload Rust (Tokio+Rayon) vs Wave 21 Gambit SMP (=.cache/tasks/wave21-profile/rust-vs-gambit-wave21/comparison_w12.json=, =workers=12=, 5 repeats)*:
+  - Wave 21 Gambit beats Rust on *5/10* workloads at =p12= (and *4/10* at =p4=
+    and =p8=):
+    - =ht_graph_bfs_churn=: *0.91x* at =p4= (=22.0ms vs 24.1ms=, 143.0M ops/s),
+      *0.56x* at =p8= (=16.6ms vs 29.8ms=, 189.0M ops/s), *0.55x* at =p12=
+      (=16.0ms vs 28.9ms=, *197.1M ops/s* — 1.81x faster than Rust).
+    - =ht_concurrent_kv_ycsb=: *0.79x* at =p4= (=19.9ms vs 25.3ms=), *0.91x* at
+      =p8= (=17.5ms vs 19.3ms=), *0.84x* at =p12= (=16.9ms vs 20.1ms=,
+      *29.0M ops/s*).
+    - =par_gc_pause_live_heap=: *0.80x* at =p4= (=19.8ms vs 24.8ms=), *0.91x*
+      at =p8= (=17.9ms vs 19.7ms=), *0.89x* at =p12= (=18.4ms vs 20.6ms=).
+    - =par_alloc_gc_m65536 [p12]=: *0.93x* (=7.9ms vs 8.5ms=).
+    - =par_sync_mailbox_cas= (all-SMP sweep): *0.30x* at =p4= (=5.0ms vs
+      16.5ms=), *0.86x* at =p8= (=23.9ms vs 27.8ms=), *0.96x* at =p12=
+      (=30.3ms vs 31.4ms=).
+    - Also =par_oldgen_churn_live [p1]= *0.97x* (=26.2ms vs 27.0ms=);
+      =par_compute_fib [p12]= *1.17x* (=120.5ms vs 102.6ms=).
+- *Track D — Real Non-Destructive Gerbil v0.19 (=1cfb032c=) Clean Bootstrap (=.cache/tasks/wave21-gerbil-spot/=)*:
+  Clean =configure=, =prepare=, =boot-gxi=, and from-scratch =stage0= full
+  bootstrap build (=[*] Done=, =exit=0=) against final Wave 21
+  =unified-1d72c8cb-build=, plus =GAMBOPT=p4= and =GAMBOPT=p12= 16-worker smoke
+  PASS (=(GERBIL_W21_OK 16 271864000)=); original
+  =../gerbil-gambit-bootstrap-audit= verified completely unchanged (=0 dirty=).
+- *Cleanliness & Architectural Audits*: Zero plan-label hits (=PLAN_LABEL_HITS=0=)
+  across all added lines of all 12 modified =vendor/gambit= source files; all
+  Modern GC unittest suites pass; =sysml -strict -validate dev= zero errors.
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and
+  =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean
+  Gerbil tree completing full recursive =gxtest ./...= with =OK=.
