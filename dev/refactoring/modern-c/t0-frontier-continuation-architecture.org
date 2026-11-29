@@ -3431,3 +3431,33 @@ A combined isolation audit of =(gambit parallel)= futures/work-stealing pools an
     =tail_perform_in_prompt= *1.093 Mops/s*,
     =with_finally_normal_bare= *1.510 Mops/s*,
     =parallel_vector_map_1M= *64.952 Mops/s*.
+
+
+* 63. Phase C57: Two-Phase Split Winding Guard & Fault-Safe Generator Resumption
+
+** 63.1 Live Edge-Case Bugs Closed
+1. *Generator =before=-thunk exception time-travel & permanent =%GEN-RUNNING= wedge under bare caller =dynamic-wind= (=effect/generator.scm=)*:
+   - Previously, =%gen-resume-swap-cont!= (fast-path generator) and =%gen-resume-ec-cont!= (slow-path generator suspended inside nested prompts or marks) gated winding ='unwind-guard= installation on =%gen-winding-guard-safe?=. Whenever a caller resumed a generator from inside a bare =dynamic-wind= (under a bare =with-exception-catcher=, not an active =%mc-eh-trampoline?=), =%gen-winding-guard-safe?= returned =#f= and omitted =gframe=. When the generator's target =before=-thunk raised during =##continuation-graft=, the exception *time-traveled* to the generator's first call site's catcher and left the generator permanently wedged in =%GEN-RUNNING= (="generator already running"= on every subsequent call). In addition, =gframe= stored raw =eh-scope= instead of =(or eh-scope 'replay)=.
+2. *Caller bare =after=-thunk raise permanently wedging generators in =%GEN-RUNNING= (=effect/generator.scm=)*:
+   - Because =make-generator= atomically transitions =%GEN-SUSPENDED -> %GEN-RUNNING= and clears =sub-k= before entering =##continuation-capture=, any bare caller =dynamic-wind= =after=-thunk raising during generator resumption bypassed =unwind-fn= and left the generator permanently stuck in =%GEN-RUNNING=.
+3. *Two-sided winding =gframe= leak on =st.mc= (=srfi/226/cont.scm=, =effect/resume.scm=)*:
+   - Even with =%mc-dw-has-before?= gating, whenever *both* caller and target carried =dynamic-wind= frames across a bare =with-exception-catcher=, pushing =gframe= before =##continuation-graft= meant a raising caller =after=-thunk escaped directly to the bare catcher and permanently leaked =gframe= onto =st.mc= (=mc-len= grew unboundedly on every fault).
+4. *Unified Fix — Two-Phase Split Winding (=srfi/226/unwind.scm=, =srfi/226/226#.scm=, =srfi/226/cont.scm=, =effect/resume.scm=, =effect/generator.scm=)*:
+   - Added zero-allocation =%mc-dw-lca= and unified two-phase =%mc-graft-with-winding-guard!= in =srfi/226/unwind.scm= (exported via =srfi/226/226#.scm=), replacing ad-hoc winding grafts across all 5 replay sites in =srfi/226/cont.scm=, all 3 resume sites in =effect/resume.scm=, and both generator resume sites in =effect/generator.scm= (removing =%gen-winding-guard-safe?=):
+     - *Phase 1 (Caller unwind =cur-dw -> lca=)*: Executes caller =after=-thunks *without* =gframe= on =st.mc= (guaranteeing 0 leaked frames on bare caller exceptions). When =on-caller-abort= is provided (generators), wraps each caller =after=-thunk in a suspending-aware cleanup guard (checking =(not (%tc-rewind-suspending? ...))=) so any non-suspending exception or non-local abort cleanly transitions =gen -> %GEN-DONE= while preserving outer suspending algebraic effects inside caller =after=-thunks.
+     - *Phase 2 (Target wind =lca -> sub-dw=)*: Executes only after all caller =after=-thunks succeed. If target has pending =before=-thunks beyond =lca=, pushes =gframe= (carrying =(or eh-scope 'replay)= and optional =unwind-hook=) onto =st.mc=, winds target =before=-thunks outermost-to-innermost, pops =gframe= on landing, and invokes =landing-thunk= on =sub-k=. Fast paths (=cur-dw == sub-dw=) remain untouched (0 overhead).
+
+** 63.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=two_phase_winding_guard_and_gen_fault_smp.qnt=): 5/5 unit tests passed (=195 ms=) + *=10,000= traces / 12 steps, 0 violations* (=3285 ms=, =seed=0xcb303df4b1caf19e=).
+  - *Lean 4* (=TwoPhaseWindingGuardAndGenFaultRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=phase1_caller_after_raise_leaks_zero_mc_frames=, =phase1_caller_after_raise_transitions_gen_to_done=, =phase1_suspending_effect_preserves_gen_running=, =phase2_target_before_raise_routes_to_resumer_and_cleans_gen=, =two_phase_lca_no_before_skips_gframe=).
+  - *CBMC =--mm pso=* (=two-phase-winding-gen-fault-smp/harness.c=): =0 of 15 failed= + *4/4 negative mutants caught* (=MUTANT_PUSH_GFRAME_BEFORE_PHASE1=, =MUTANT_SKIP_GFRAME_ON_BARE_CALLER_DW=, =MUTANT_NO_PHASE1_CALLER_ABORT_HOOK=, =MUTANT_PHASE1_ABORT_ON_SUSPEND=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"= & =##build-module "effect"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *292 / 292* (+5), =effect= *662 / 662* (+23, including adaptive-P SMP concurrent bare-dw generator & two-phase winding torture with =##gc=).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *40 / 40* =p=12= stress runs (=20x srfi/226= + =20x effect=).
+  - Microbenchmarks (Apple M2 Pro, =p=12=, interpreted driver):
+    =gen_yield_fast_path= *0.284 Mops/s*,
+    =gen_two_phase_winding_step= *0.174 Mops/s*,
+    =composable_fast_replay= *0.435 Mops/s*,
+    =tail_perform_in_prompt= *0.360 Mops/s*.
