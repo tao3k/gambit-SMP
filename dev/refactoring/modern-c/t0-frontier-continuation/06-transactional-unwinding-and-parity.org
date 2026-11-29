@@ -981,3 +981,30 @@ lines =241-254=:
 - *All-Time 12-Core Apple M2 Pro Unified 3-Way Frontier Records (=run_frontier_12c_report.py=)*:
   - *Gambit-SMP*: =ht_fiber_fanout_100k= *2,281,698 fibers/s* (P50=*431us*, RSS=*48.3 MiB* vs Rust Tokio =63.6 MiB=, *96.5%* of idle Rust Tokio =2.36M=), =ht_generator_stream_batch16= *46,379,799 ops/s* (P50=*21us*, RSS=*38.8 MiB*), =ht_generator_stream= *39,314,186 ops/s* (P99=*102us* < Rust Tokio =109.6us=), =ht_effect_pingpong= *12,377,089 ops/s* (P99=*160us*, RSS=*33.3 MiB*, 47.5% lower than Rust Tokio), =effect_tail_resumptive= *95,291,035 ops/s* (P99=*256us*), =effect_oneshot_suspend= *20,161,290 ops/s* (P50=*25us*), =effect_generator_yield= *10,281,895 ops/s* (P99=*283us*).
   - *Gerbil-SMP (=gxc -O=)*: =gerbil_spawn_control= *316,389 spawns/s* (P50=*264us*, new all-time record), =gerbil_cap_tail= *123,902,943 ops/s*, =gerbil_tail_resumptive= *51,505,462 ops/s*, =gerbil_oneshot_suspend= *8,737,440 ops/s*.
+
+
+* 84. Stage M23 (Phase C76): Reactive State Watch (=fiber-watch=) & Bounded Multi-Subscriber Broadcast Pub/Sub (=fiber-broadcast=) in Modular =pubsub.scm=
+
+** 84.1 Reactive Watch & Bounded Pub/Sub Deliverables
+1. *Reactive state watch channel (=fiber-watch= in =vendor/gambit/lib/gambit/fiber/{pubsub.scm,fiber.scm,fiber.sld,fiber#.scm,_internal#.scm,makefile}=)*:
+   - Exported =(make-fiber-watch initial-value)=, =(fiber-watch? obj)=, =(fiber-watch-version w)=, =(fiber-watch-ref w)=, =(fiber-watch-closed? w)=, =(fiber-watch-send! w new-val)=, =(fiber-watch-modify! w proc)=, =(fiber-watch-close! w)=, =(fiber-watch-subscribe w)=, =(fiber-watch-receiver? obj)=, =(fiber-watch-borrow rx)=, and =(fiber-watch-changed! rx [timeout-secs])=.
+   - Coalesces rapid updates to the latest value under a monotonic 128B-padded version counter (=0, 1, 2, ...=), never backpressures producers, supports relative timeouts via =fiber-condvar-wait!= (returning =#t= on unseen change, =#!eof= on closed with no unseen updates, =#f= on timeout), and guarantees every subscriber observes any final pre-close update *before* observing =#!eof=.
+2. *Bounded multi-subscriber broadcast pub/sub (=fiber-broadcast= in =vendor/gambit/lib/gambit/fiber/pubsub.scm=)*:
+   - Exported =(make-fiber-broadcast capacity)=, =(fiber-broadcast? obj)=, =(fiber-broadcast-closed? bc)=, =(fiber-broadcast-subscribe bc)=, =(fiber-broadcast-receiver? obj)=, =(fiber-broadcast-lagged-count sub)=, =(fiber-broadcast-send! bc val)=, =(fiber-broadcast-close! bc)=, =(fiber-broadcast-try-recv! sub [default])=, and =(fiber-broadcast-recv! sub [timeout-secs [timeout-val]])=.
+   - Fixed-capacity circular ring buffer (=cap >= 1=): producers never block on slow subscribers; slow subscribers automatically clamp their cursor to =[tail - cap]= with exact cumulative skipped-message accounting (=fiber-broadcast-lagged-count=), never read overwritten slots, and drain every retained pre-close message in exact FIFO order before returning =#!eof=.
+3. *Tests (=vendor/gambit/lib/gambit/fiber/test/sync.scm=)*:
+   - Added 49 new assertions (total *490 / 490* in =gambit/fiber=): =fiber-watch= validation, =modify!=, coalescing + pre-close delivery before =#!eof=, timeout handling, 6-subscriber monotonic observation across 50 versions, plus =fiber-broadcast= validation, lag clamping (=cap = 4=, 10 sends -> =lagged = 6=, drains =(6 7 8 9)= then =#!eof=), timeout, and 4 concurrent subscribers receiving 100 items each in exact FIFO order with =0= lag.
+
+** 84.2 3-Layer Formal Verification, Gates & Live 12-Core Telemetry
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/fiber_watch_and_broadcast_smp.qnt=): 5/5 unit tests passed (=182 ms=) + *=10,000= traces / 12 steps, 0 violations* (=426 ms=, =seed=0xc44d3f017e49b132=).
+  - *Lean 4* (=models/lean4/FiberWatchAndBroadcastRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=watch_send_preserves_wf=, =watch_changed_delivers_unseen_before_eof=, =bc_send_preserves_wf=, =bc_recv_preserves_wf_and_window=, =bc_recv_valid_slot_and_drains_before_eof=).
+  - *CBMC =--mm pso=* (=verification/cbmc/fiber-watch-and-broadcast-smp/harness.c=): =0 of 17 failed= + *4/4 negative mutants caught* (=MUTANT_WATCH_EOF_BEFORE_UNSEEN=, =MUTANT_WATCH_SEND_AFTER_CLOSE=, =MUTANT_BC_SKIP_LAG_CLAMP=, =MUTANT_BC_EOF_WITH_UNREAD=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701*, =fiber= *490 / 490* (+49), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures, =135.8s=) + *40 / 40* =p=12= stress runs (=20x gambit/fiber= + =20x srfi/226=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *12-Core Apple M2 Pro Unified 3-Way Frontier Report Highlights (=run_frontier_12c_report.py=)*:
+  - *Gambit-SMP*: =effect_generator_yield= *10,440,230 ops/s* (P50=*43us*, new all-time record), =ht_fiber_fanout_100k= *1,914,315 fibers/s* (P50=*473us*, RSS=*48.6 MiB* vs Rust Tokio =68.0 MiB=, 28.5% lower RSS), =ht_effect_pingpong= *11,314,350 ops/s* (P50=*46us*, RSS=*32.9 MiB*, 51.5% lower than Rust Tokio), =effect_tail_resumptive= *78,336,652 ops/s* (P99=*497us*), =effect_oneshot_suspend= *17,204,301 ops/s* (P50=*24us*).
+  - *Gerbil-SMP (=gxc -O=)*: =gerbil_cap_tail= *128,472,780 ops/s* (P50=*36us*), =gerbil_tail_resumptive= *58,598,042 ops/s*, =gerbil_oneshot_suspend= *11,012,711 ops/s* (P50=*91us*), =gerbil_spawn_control= *63,913 spawns/s*.
