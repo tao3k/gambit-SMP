@@ -465,7 +465,7 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
 | *Marc Nieper-Wißkirchen* — SRFI 226 | SRFI '22--'23 | Unified prompts, barriers, =call/1cc=, marks, =dynamic-wind=, exceptions | *Done* (C51 pre-CAS =call/1cc=, C57 two-phase winding guard, C58--C60 transactional unwind & native barriers, Gerbil C51 sync) | Quint + Lean 4 + CBMC PSO (C51--C60) |
 | *Hillerström, Lindley et al.* — WasmFX & *Iris-WasmFX* | OOPSLA '23 / PLDI '26 | First-class linear stack switching & modular separation-logic reasoning | *Done* (runtime 4-op linear ABI + fault-safe =resume= + Phase C61 =call-in-continuation= / =resume-with-exception= / =resume-with-thunk= across Gambit & Gerbil) | Quint + Lean 4 + CBMC PSO (C56--C61) |
 | *Affect* (POPL '25) & *Modal Effect Types / Rows & Capabilities* (OOPSLA '25 / POPL '26) | POPL '25 / OOPSLA '25 / POPL '26 | Affine one-shot safety with mutable state & capability-scoped modal regions | *Done* (Phase C62: O(1) =#(live? owner-tc outer-handlers)= modal region confinement, cross-thread/cross-fiber rejection, same-fiber migration & affine =restore= ownership transfer across Gambit & Gerbil) | Quint + Lean 4 + CBMC PSO (C51, C59, C62) |
-| *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *Next (Phase C63)* (C58--C59 fork-join & nursery guards done; next: read-only/=tail:= handler & mark scope propagation across =parallel-vector-map= / =parallel-for-each= / =parallel-reduce= workers, closing live probe =M3=) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59) |
+| *Parallel Algebraic Effect Handlers* (ICFP '24) & *Dynamic Threads via Algebraic Effects* (POPL '26) | ICFP '24 / POPL '26 | Fork-join parallelism + effect handlers + structured nursery concurrency | *Done* (Stage M10 / Phase C63: zero-alloc =%tc-capture-parallel-ctx= + transactional =%tc-with-parallel-ctx= propagating immutable =tail:= handlers & continuation marks across =parallel-vector-map= / =parallel-for-each= / =parallel-reduce= workers & =fiber-spawn= nursery children while keeping parent =st.mc= & barriers strictly isolated, plus Gerbil =:std/control= parity — *10/10 Frontier Tracks Closed*) | Quint + Lean 4 + CBMC PSO (C31--C32, C58--C59, C63) |
 
 
 * 68. Phase C61: SRFI-226 =call-in-continuation=, WasmFX/OCaml-5 =resume-with-exception= / =resume-with-thunk= & Gerbil =:std/control= Native Barrier Parity
@@ -524,3 +524,33 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
     =tail_cap_modal_perform= *1.779 Mops/s*,
     =tail_cap_modal_install_perform_prompt= *1.296 Mops/s*,
     =with_finally_bare_pure_fiber= *0.754 Mops/s*.
+
+
+* 70. Stage M10 (Phase C63): Parallel Algebraic Effect Handlers (ICFP '24) & Dynamic-Thread Context Propagation (POPL '26) — 10/10 Frontier Literature Closure
+
+** 70.1 Live Semantic Gaps Closed & Design
+1. *Parallel fork-join effect & continuation-mark context loss (=M3=, =parallel/combinators.scm=)*:
+   - Previously, work-stealing pool workers stealing right-branch futures inside =parallel-vector-map=, =parallel-for-each=, and =parallel-reduce= ran with empty =st.marks= and =st.handlers=. Any enclosing read-only /=tail:= effect handler or continuation mark disappeared non-deterministically whenever a task was stolen onto another OS worker thread, causing spurious ="perform: unhandled effect"= crashes or missing trace marks under SMP.
+2. *Dynamic-thread / nursery child fiber context isolation gap (=fiber/spawn.scm=)*:
+   - Previously, =fiber-spawn= initialized child fibers with blank marks and handlers, dropping enclosing =tail:= handlers and continuation marks across structured nursery boundaries.
+3. *Unified Fix — Immutable Snapshot & Transactional Worker Restoration (=srfi/226/{226#.scm,unwind.scm}=, =parallel/combinators.scm=, =fiber/spawn.scm=, =gerbil-smp/src/std/control/{state.ss,api.ss}=)*:
+   - Added =%tc-capture-parallel-ctx= in =srfi/226/unwind.scm= (exported via =srfi/226/226#.scm=): returns =#f= with *zero allocation* when no marks or handlers are active (preserving zero overhead for pure parallel loops and pure fibers), or an immutable =(marks . handlers)= snapshot when active. Never copies parent =st.mc= prompt stacks, parent continuation barriers, or parent =%tc-state= identity across OS-thread or fiber boundaries.
+   - Added =%tc-with-parallel-ctx= in =srfi/226/unwind.scm=: takes an O(1) no-op fast path when =prev-ms == new-ms= and =prev-hs == new-hs= (inline parent-thread execution); on a foreign worker or spawned child fiber, installs the inherited =(marks . handlers)= with an empty =st.mc= so parent suspending prompts cannot be crossed while worker/child-local suspending handlers run independently, and restores the worker's prior marks/handlers via =%mc-make-cleanup-eh= on both normal return and escaping exceptions so pooled workers never leak context to unrelated subsequent tasks.
+   - Wired =%tc-capture-parallel-ctx= + =%tc-with-parallel-ctx= into =parallel-vector-map=, =parallel-for-each=, =parallel-reduce= (=parallel/combinators.scm=), and =fiber-spawn= (=fiber/spawn.scm=).
+   - Added and exported matching Gerbil-SMP =:std/control= primitives =capture-parallel-control-context= and =call-with-parallel-control-context= in =.data/worktrees/gerbil-smp/src/std/control/{state.ss,api.ss}=.
+
+** 70.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/parallel_effects_and_dynamic_threads_smp.qnt=): 5/5 unit tests passed (=123 ms=) + *=10,000= traces / 12 steps, 0 violations* (=227 ms=, =seed=0x6b7704afab5dd195=).
+  - *Lean 4* (=models/lean4/ParallelEffectsAndDynamicThreadsRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=worker_inherits_tail_handlers_and_marks_from_parent=, =worker_cannot_cross_parent_suspending_prompt=, =worker_pool_clean_after_normal_and_exception_exit=, =pure_task_zero_context_overhead=, =worker_retains_distinct_tc_id_preserving_modal_cap_confinement=).
+  - *CBMC =--mm pso=* (=verification/cbmc/parallel-effects-dynamic-threads-smp/harness.c=): =0 of 9 failed= + *4/4 negative mutants caught* (=MUTANT_WORKER_MISSING_TAIL_HANDLERS=, =MUTANT_WORKER_COPIES_PARENT_PROMPTS=, =MUTANT_WORKER_LEAKS_CTX_TO_POOL=, =MUTANT_WORKER_FORGES_PARENT_TC_ID=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =module-common.mk= dual-target builds (=##build-module "<base>" '<target> '((module-ref <mod>)(warnings))=) for =srfi/226=, =gambit/fiber=, and =gambit/parallel= (=C= + =js=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *693 / 693*, =fiber= *174 / 174* (+3), =parallel= *236 / 236* (+7).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *60 / 60* =p=12= stress runs (=20x srfi/226= + =20x gambit/fiber= + =20x gambit/parallel=, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =parallel_vector_map_pure_4096= *1907.12 us/op* (*2.15 Melem/s*, zero context-propagation overhead),
+    =parallel_vector_map_tail_handler_mark_4096= *3201.03 us/op* (*1.28 Melem/s*, 4,096 inherited =tail:= effect performs + mark across 12 workers),
+    =fiber_spawn_pure_batch64= *78.4 us / 64 fibers* (*816 K fibers/s*),
+    =fiber_spawn_inherited_ctx_batch64= *137.1 us / 64 fibers* (*467 K context-inheriting effectful fibers/s*).
