@@ -3356,3 +3356,47 @@ A cross-extent delimited-continuation and algebraic-effect soundness audit of =(
 
 
 
+* 61. Phase C55: Future Single-Execution Re-Entry & Escape Isolation, Winding =before=-Thunk Exception Routing & Pool =seq_cst= Dekker Hardening (=(gambit parallel)=, =(srfi 226)= & =(gambit effect)=)
+
+** 61.1 Root Causes Audited & Fixed
+A combined isolation audit of =(gambit parallel)= futures/work-stealing pools and cross-extent continuation winding reproduced three concrete defects:
+1. *Raw =call/cc= wedged-future livelock & multi-shot future double execution (=parallel/future.scm=)*:
+   - =future-run-once!= previously relied solely on an optional ='unwind-guard= frame (installed only when =st.mc= was non-empty), leaving two holes:
+     - Live repro (=P8=): a raw =call/cc= escaping out of an inline =future-force= (with no SRFI-226 prompt on =st.mc=) left =f.state= permanently stuck at =self= (=(future-ready? f) == #f=), causing any other thread forcing =f= to livelock forever.
+     - Live repro (=P7= / =P9=): re-entering a completed future via a captured composable continuation, =resume-multishot=, or raw =call/cc= executed the future thunk a *second* time (=runs == 2=), breaking strict single-execution future semantics.
+   - *Fix* (=parallel/future.scm=): Wrap =future-run-once!= execution in =dynamic-wind=:
+     - =before=-thunk checks =(##car done-box)= and rejects any re-entry into a completed or aborted future (="future: cannot re-enter completed future"=), strictly enforcing =completions <= 1= across raw =call/cc=, composable continuations, and =resume-multishot=.
+     - =after=-thunk checks =(and (not (##car done-box)) (not (and cur-tc (##eq? (%tc-rewind-escape cur-tc) 'suspending))))= and publishes =(err . %future-aborted-error)= on any non-local escape (raw =call/cc=, =call/1cc=, or =abort-current-continuation=) while preserving single-shot outer suspending algebraic-effect =perform=/=resume= (when =%tc-rewind-escape == 'suspending=).
+2. *Winding =before=-thunk exception time-travel across =##continuation-graft= (=srfi/226/cont.scm=, =effect/resume.scm=)*:
+   - Discovered directly while testing multi-shot re-entry rejection: on the cold winding path (=cur-dw != sub-dw=), =%composable-replay-1!=, =%composable-oneshot-replay-1!=, =%invoke-composable-parts=, =%invoke-composable-cell=, =%resume-nontail-oneshot-cont!=, =%resume-checked-1!=, and =%resume-checked= deferred pushing =uframe=/=pframe= (carrying the resumer's =eh-scope=) until *after* =##continuation-graft= completed winding. If any target =dynamic-wind= =before=-thunk raised an exception during winding, =sub-k='s original trampoline saw no resumer =eh-scope= on =st.mc= and delivered the exception to the *original capture site's* exception catcher instead of the *resumer's* catcher.
+   - *Fix* (=srfi/226/cont.scm=, =effect/resume.scm=): On the cold winding path (zero fast-path cost), push a temporary ='unwind-guard= frame carrying =(or eh-scope 'replay)= onto =st.mc= before =##continuation-graft= and pop it at the start of the post-unwind landing thunk, ensuring every winding =before=-thunk exception routes cleanly to the resumer's active exception handler.
+3. *Work-stealing pool C23 =seq_cst= Dekker wakeup hardening (=parallel/atomics.scm=, =parallel/deque.scm=, =parallel/pool.scm=, =parallel/_internal#.scm=)*:
+   - Added =%fxatom-load-seq= and =%fxatom-add-seq!=; upgraded =sleepers= publication in =pool-worker-loop= to =%fxatom-add-seq!=, =shut=/=icnt=/=deque-size-approx= re-checks to =%fxatom-load-seq=, and =sleepers= wakeup checks in =pool-submit!=, =pool-try-steal=, and =pool-inject-pop!= to =%fxatom-load-seq= for strict C23 DRF-0 =seq_cst= Dekker ordering.
+
+** 61.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=future_barrier_escape_isolation_and_pool_dekker_smp.qnt=): 5/5 unit tests passed (=195 ms=) + *=10,000= traces, 0 violations* (=152 ms=, =seed=0x498a65507e2437a0=).
+  - *Lean 4* (=FutureBarrierEscapeIsolationAndPoolDekkerRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings (=future_nonlocal_escape_transitions_to_aborted=, =future_suspending_perform_preserves_resumability=, =future_before_guard_blocks_all_reentry_after_done=, =future_normal_exit_idempotent=, =pool_dekker_seq_cst_no_lost_wakeup=).
+  - *CBMC =--mm pso=* (=future-barrier-pool-dekker-smp/harness.c=): =0 of 15 failed= + *4/4 negative mutants caught* (=MUTANT_FUTURE_NO_AFTER_ABORT=, =MUTANT_FUTURE_ABORT_ON_SUSPEND=, =MUTANT_FUTURE_NO_REENTRY_GUARD=, =MUTANT_POOL_DEKKER_NO_FENCE=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "parallel"=, =##build-module "226"= & =##build-module "effect"= (=C= + =js=, =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/gambit/parallel/test/test.scm=: expanded to *221 / 221 assertions* (+23), all passing at =p=1=, =p=4=, and =p=12= (=resume-multishot= second replay rejection, composable continuation second replay rejection, raw =call/cc= escape abort & re-entry rejection, inner suspending effects inside futures, and adaptive-P bursty pool Dekker sleep/wake stress).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *60 / 60* =p=12= stress runs (=20x parallel= + =20x srfi/226= + =20x effect=).
+  - Microbenchmarks (Apple M2 Pro, =p=12=):
+    =parallel_vector_map_1M= *16.610 Mops/s*,
+    =parallel_vector_map_fine64= *22.530 Mops/s*,
+    =parallel_reduce_1M= *126.808 Mops/s*.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
