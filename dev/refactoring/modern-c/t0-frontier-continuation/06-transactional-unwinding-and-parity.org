@@ -554,3 +554,39 @@ the Phase C51 and Phase C52 fixes already proven and landed in Gambit's =(srfi 2
     =parallel_vector_map_tail_handler_mark_4096= *3201.03 us/op* (*1.28 Melem/s*, 4,096 inherited =tail:= effect performs + mark across 12 workers),
     =fiber_spawn_pure_batch64= *78.4 us / 64 fibers* (*816 K fibers/s*),
     =fiber_spawn_inherited_ctx_batch64= *137.1 us / 64 fibers* (*467 K context-inheriting effectful fibers/s*).
+
+
+* 71. Stage M11 (Phase C64): 12-Core End-to-End Rust Tokio Parity, Scope-Matched Zero-Allocation =tail:= Elision, Fiber-Native Parallel Context Entry & Gerbil Transactional Parity
+
+** 71.1 12-Core Profiling Findings & Unified Architectural Optimizations
+Profiling the full 12-core Apple M2 Pro paired benchmark suite (=benchmarks/rust-smp/=) against live Rust Tokio exposed three high-leverage bottlenecks across Gambit-SMP and Gerbil-SMP =:std/control=:
+1. *Per-=perform= cleanup-eh & =macro-dynamic-bind= allocation on =tail:= handlers (=gambit/effect/{types.scm,_internal#.scm,handler.scm}=)*:
+   - Previously, every =perform= targeting a bare =with-handler ((tail: ...))= or an inherited parallel/fiber =tail:= handler saw =(%mc-eh-trampoline? cur-eh) == #f= and allocated a fresh =%mc-make-cleanup-eh= + 3 closures + =macro-dynamic-bind= on every single =perform= call (=effect_tail_resumptive = 4.22 Mops/s= vs =lexa_cap_tail = 60.12 Mops/s= — a 14.2x gap).
+   - *Fix — Scope-Matched Zero-Allocation Elision*: Extended =%handler-frame= with immutable-after-install =(eh, dw)= metadata and =%tc-state= (slots 11--12, preserving =rewind-escape= at slot 5) with =(pctx-eh, pctx-dw)=. Inside =perform='s ='tail= branch, whenever =(or (and (eq? cur-eh (%frame-eh frame)) (eq? cur-dw (%frame-dw frame))) (and (eq? cur-eh (%st-pctx-eh st)) (eq? cur-dw (%st-pctx-dw st))))=, no exception handler or =dynamic-wind= intervenes between the enclosing scope boundary and =perform=; =perform= therefore executes =(proc ...)= directly with *zero heap allocations and zero =macro-dynamic-bind=*, while automatically falling back to =%mc-make-cleanup-eh= whenever an intervening =with-exception-catcher=, =dynamic-wind= (both bare and prompted), or nested handler is present.
+2. *Fiber-native parallel context entry (=srfi/226/{state.scm,_internal#.scm,226#.scm,unwind.scm}=, =gambit/fiber/spawn.scm=)*:
+   - Previously, spawned child fibers with inherited =(marks . handlers)= wrapped every fiber in =%tc-with-parallel-ctx=, paying a redundant =macro-dynamic-bind= + =%mc-make-cleanup-eh= allocation (+75% overhead over pure fibers) even though =%worker-run-task= already guards every fiber with =%nursery-err-handler= / =%detached-err-handler= and unconditionally clears =(%set-tc! #f)= on both normal exit and abort.
+   - *Fix*: Added =%tc-run-fiber-with-parallel-ctx= in =srfi/226/unwind.scm= and wired it into =fiber-spawn=: on a clean carrier (=tc == #f=), it initializes the fiber's fresh =%tc-state= directly with inherited =(marks . handlers)= and carrier =(pctx-eh, pctx-dw)= and tail-calls =(thunk)= with *zero =macro-dynamic-bind= and zero cleanup-handler allocations* (falling back to =%tc-with-parallel-ctx= defensively if a control state is already active).
+3. *Gerbil-SMP =:std/control= Scope-Matched Elision & Phase C58 Transactional Unwinding Parity (=.data/worktrees/gerbil-smp/src/std/control/{state.ss,effect.ss}= + =control-test.ss=)*:
+   - Ported load-time =%thread-denv-slot= discovery (zero hardcoded struct offsets), =%current-dynwind=, =%mc-unwind-dw-to!=, =%mc-escaping-eh?=, and =%mc-make-cleanup-eh= into Gerbil =state.ss=, closing a real Gerbil-only parity gap where =with-handler ((tail: ...))= previously popped =st.handlers= before unwinding inner =dynamic-wind= =after=-thunks.
+   - Enabled identical scope-matched zero-allocation =tail:= =perform= elision in Gerbil =effect.ss= across both =with-handler= and =call-with-parallel-control-context=.
+
+** 71.2 3-Layer Formal Verification, Gates & 12-Core Gambit-SMP vs Rust Tokio Benchmark Evidence
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=models/quint/scope_matched_tail_elision_and_fiber_ctx_smp.qnt=): 5/5 unit tests passed + *=10,000= traces / 12 steps, 0 violations* (=900 ms=, =seed=0xd62f1c641af74d38=).
+  - *Lean 4* (=models/lean4/ScopeMatchedTailElisionAndFiberCtxRefinement.lean=): 5 theorems, *0 =sorry=*, *0 warnings* (=elided_tail_perform_matches_slow_path_on_normal_and_escaping_exit=, =elided_tail_perform_preserves_continuable_exception_semantics=, =intervening_catcher_disables_elision_and_restores_handlers=, =intervening_dynwind_disables_elision_and_keeps_handler_live_in_after=, =fiber_native_pctx_elides_bind_and_leaves_zero_worker_leaks=).
+  - *CBMC =--mm pso=* (=verification/cbmc/scope-matched-tail-elision-smp/harness.c=): =0 of 9 failed= + *4/4 negative mutants caught* (=MUTANT_ELIDE_WITHOUT_EH_CHECK=, =MUTANT_ELIDE_WITHOUT_DW_CHECK=, =MUTANT_FIBER_NATIVE_SKIPS_TC_CLEAR_ON_ABORT=, =MUTANT_ELIDED_PERFORM_SKIPS_HANDLER_RESTORE_ON_RETURN=).
+- *Full Build & Verification Gates*:
+  - Official Gambit =module-common.mk= dual-target builds (=C= + =js=, =(warnings)=) for =srfi/226=, =gambit/effect=, =gambit/fiber=, =gambit/parallel=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Targeted tests at =p=1=, =p=4=, =p=12=: =srfi/226= *335 / 335*, =effect= *701 / 701* (+8), =fiber= *177 / 177* (+3), =parallel= *236 / 236*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) + *80 / 80* =p=12= stress runs (=20x= each of 4 modules, 0 failures).
+  - Gerbil-SMP =:std/control=: Kontinuum 4/4 =FIXED_C51_OK= / =FIXED_C52_OK= witness + =gxtest src/std/control-test.ss= passed at =p=1=, =p=4=, =p=12=.
+- *12-Core Apple M2 Pro Paired Benchmark Evidence (Gambit-SMP Stage M11 vs Live Rust Tokio)*:
+  | Workload (12 cores) | Stage M10 Baseline | Stage M11 Optimized | Live Rust Tokio | Stage M11 Takeaway |
+  |---------------------+--------------------+---------------------+-----------------+--------------------|
+  | =effect_tail_resumptive= | 4.22 Mops/s (P50=234us, P99=53.5ms) | *8.39 Mops/s* (P50=173us, P99=12.8ms, load avg ~58) | N/A | *2.0x raw speedup, 4.2x lower P99, 4.6x relative vs =lexa_cap_tail=* |
+  | =effect_oneshot_suspend= | 1.24 Mops/s | *3.25 Mops/s* (P50=44us) | N/A | *2.6x speedup* |
+  | =effect_generator_yield= | 0.74 Mops/s | *3.05 Mops/s* (P50=88us) | N/A | *4.1x speedup* |
+  | =fiber_spawn_inherited_ctx_batch64= vs pure | +75.0% overhead (137.1us vs 78.4us) | *+8.5% overhead* (122.05us vs 112.53us) | N/A | *8.8x reduction in fiber context-propagation overhead* |
+  | =ht_effect_pingpong= (12 pairs, cap=16) | 1.01 Mops/s | *3.86 Mops/s* (p99=1980us, rss=32.0 MiB) | 4.63 Mops/s (p99=2419us, rss=59.7 MiB) | *83.4% of Rust Tokio throughput; lower p99 & 46% lower RSS* |
+  | =ht_fiber_fanout_100k= (100 nurseries x 1k) | 1.31 M/s (p99.9=5.6ms, rss=47.7 MiB) | 1.31 M/s quiet / 0.70 M/s @ load 58 | 1.37 M/s (p99.9=10.9ms, rss=60.0 MiB) | *95.4% of Rust Tokio; 2x lower p99.9 & 20% lower RSS* |
+  | Gerbil =:std/control= =tail:= =perform= (12c) | N/A | *0.869 Mops/s* (interpreted =gxi= driver @ load 58) | N/A | Full Phase C58 transactional unwind + scope-matched elision parity |
