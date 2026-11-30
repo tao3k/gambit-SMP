@@ -2179,3 +2179,67 @@ and adds generation-safe timed reusable barrier synchronization plus wait-free c
   - *Native =fiber-notify= 2-arm =fiber-select= fast-poll*: *10.61 Mops/s* (=w=1=) -> *10.76 Mops/s* (=w=12=).
   - *Fast-path =fiber-barrier-wait-timeout!=*: *30.39 Mops/s* (=w=1=) / *29.96 Mops/s* (=w=12=).
   - *4-party concurrent timed barrier*: *0.26 Mgen/s* (=w=1=) / *0.13 Mgen/s* (=w=12=).
+
+
+
+* Section 108 (Stage M47 / Phase C100): Deterministic Priority =(biased:)= Select, Structured Timeout Combinators (=fiber-join-all-timeout= / =fiber-race-timeout=) & Batched Pool Submission (=fiber-pool-submit-batch!=)
+
+** Summary
+
+Stage M47 (Phase C100) marks the 100th architecture phase of the Gambit SMP T0 frontier runtime
+with three Tokio-parity ergonomics and throughput upgrades:
+
+1. *Deterministic Priority-Ordered =(biased:)= Select* (=select.scm=, =fiber#.scm=, =fiber.sld=):
+   - Extends =fiber-select= syntax with an optional =(biased:)= clause (matching Tokio
+     =tokio::select! { biased; ... }=) and extends procedural =fiber-select-ops= with an
+     optional 5th argument =biased?=.
+   - In biased mode, inline fast-poll starts strictly at arm =0= (bypassing the fair rotation
+     cursor completely, yielding *1.53x* faster 2-arm fast-poll), and every slow-path wakeup
+     re-poll strictly checks arms =0..n-1= in declaration order so shutdown/cancel arms always
+     take deterministic priority over saturated work queues.
+
+2. *Structured Timeout Combinators* (=sync.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-join-all-timeout=: runs a list of thunks concurrently backed by a single
+     shared =fiber-promise= + atomic countdown =rem=, returning ordered results (including =#f=)
+     on full completion, fast-failing immediately on the first branch error, or returning
+     =timeout-val= immediately upon deadline expiry.
+   - Adds =fiber-race-timeout=: hedged concurrent race returning the fastest succeeding value
+     immediately (partial branch errors never abort live siblings; re-raises only when all
+     branches fail) or returning =timeout-val= on deadline expiry.
+
+3. *Batched Worker Pool Submission* (=sync.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-pool-submit-batch!= accepting either a proper list or vector of thunks,
+     admitting the entire batch under a single =%fpool-lock= + =pending= guard and pushing
+     all jobs via =fiber-send-batch!=, returning matching list/vector =fiber-task= handles in
+     exact input order (*2.17x* faster at =w=12=).
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_biased_select_timeout_combinators_and_pool_batch_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=131ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=biasedSelectInv=, =combinatorsInv=, =poolBatchInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberBiasedSelectTimeoutCombinatorsAndPoolBatchRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: strict lowest-index priority for
+    =(biased:)= select, hedged no-premature-fail for =fiber-race-timeout=, exact countdown
+    completion for =fiber-join-all-timeout=, and pool batch admission vs close-drain safety.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-biased-select-timeout-combinators-and-pool-batch-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 8 --unwinding-assertions=): *0 of 50 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_BIASED_SELECT_ROTATES=, =MUTANT_RACE_FAIL_ON_FIRST_ERROR=,
+    =MUTANT_JOIN_ALL_EARLY_DELIVER=, =MUTANT_POOL_CLOSE_SKIP_PENDING_WAIT=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 44.87)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.9 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.8 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,385 / 2,385* passed at =p=1=, =p=4=, and =p=12= (+189 new assertions covering 3-arm biased priority drainage, cancel-priority over saturated channels, join-all/race timeout edge cases, and list/vector pool batch submissions).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 44.87)*:
+  - *=(biased:)= vs fair 2-arm =fiber-select= fast-poll*:
+    *15.90 vs 10.60 Mops/s* (*1.50x* at =w=1=), *17.73 vs 11.60 Mops/s* (*1.53x* at =w=12=).
+  - *=fiber-pool-submit-batch!= (batch=64) vs individual =fiber-pool-submit!= (32,768 jobs, 4 workers)*:
+    *3.67 vs 1.70 Mjobs/s* (*2.16x* at =w=1=), *1.50 vs 0.69 Mjobs/s* (*2.17x* at =w=12=).
