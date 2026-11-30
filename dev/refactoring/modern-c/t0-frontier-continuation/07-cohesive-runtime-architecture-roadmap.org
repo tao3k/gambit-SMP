@@ -439,3 +439,90 @@ Key benchmark observations:
   *Kontinuum 4/4* (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
 - *Strategic Program Status*: All four cohesive phases (*P1 / M49*, *P2 / M50*,
   *P3 / M51*, *P4 / M52*) are now *DONE*.
+
+* 114. Program P5 / Stage M53 (Phase C106): Empirical 12-Core Tokio Parity Breakthrough (Lock-Free Blocking-Offload Pool & =select.scm= Wait-Bit / Fast-Path Hardening)
+
+Driven directly by the empirical 12-core Gambit-vs-Rust =tokio 1.54.1= parity
+audit in Section 113, Program P5 eliminates the two highest-ROI 12-core
+bottlenecks identified by live measurement: (1) the =blocking.scm= double-mutex
+offload queue (=8,875 jobs/s=, =95.4 ms= P99), and (2) stale channel =rx_wait= /
+=tx_wait= bits plus 13 redundant endpoint predicate checks on every
+=fiber-select= registration/unregistration in =select.scm=.
+
+** Architecture & Implementation
+
+1. *Lock-Free MPMC OS Blocking-Offload Pool (=blocking.scm=, =_internal#.scm=)*:
+   - Replaced the mutex-guarded linked list in =%blocking-pool= with a lock-free
+     =(gambit concurrent)= =lf-queue= (=%bp-q=) and 128-byte-padded atomic
+     counters (=%bp-pending=, =%bp-busy=, =%bp-idle=) plus =%bp-closed= and
+     =%bp-workers= (capped at =max(4, min(16, 2*W))=).
+   - *Zero-Carrier-Mutex Fast Enqueue (=fiber-spawn-blocking=)*: Enqueues via
+     =lf-queue-enqueue!=, increments =%bp-pending=, executes a Dekker
+     =%seq-cst-fence!=, and only touches =%bp-mtx= when waking an idle worker
+     (=%bp-idle > 0=) or scaling worker count when pending demand exceeds active
+     workers (preserving =w=1= non-starvation even when blocking jobs hold OS
+     mutexes). Active burst submissions return without ever acquiring a mutex.
+   - *Zero-Mutex Drain Loop & Adaptive Spin (=%bp-worker-loop=)*: Workers drain
+     consecutive jobs directly via =lf-queue-try-dequeue-or!= with 0 mutex
+     acquisitions per job, perform a 16-step =%idle-pause-c!= spin to absorb
+     micro-bursts, and only acquire =%bp-mtx= on genuine quiescence with a
+     Dekker =%bp-idle++ -> %seq-cst-fence! -> re-check lf-queue= before parking
+     on =%bp-cv=. =%blocking-shutdown!= drains all queued jobs before worker
+     exit; =fiber-blocking-call= / =timeout= preserve outside-=run-fibers=
+     fallback.
+2. *=fiber-select= 12-Core Fast-Path & Wait-Bit Hardening (=select.scm=)*:
+   - *Dekker-Safe Stale Wait-Bit Clearing*: =%select-unregister-all!= (for both
+     =fiber-channel?= and =fiber-ticker?=) and =%ch-single-unregister!= now clear
+     =%ch-clear-rx-wait-bit!= / =%ch-clear-tx-wait-bit!= under =%ch-lock= when
+     =rwq=/=swq=, select lists, and lock-free fast slots (=rxf=/=txf=) are all
+     empty, followed by a Dekker re-check of =rxf=/=txf= (restoring the wait bit
+     if a racing lock-free fast-park landed concurrently). Eliminates permanent
+     slow-path fallback on =fiber-send!= / =fiber-recv!= after select unregister.
+   - *Branch Hoisting & Zero-Lock Micro-Re-Poll*: Hoisted =(fiber-channel? ch)=
+     to the #1 branch in =%select-reg-ready?=, =%select-register-all!=, and
+     =%select-unregister-all!= (eliminating 13 endpoint checks per channel arm),
+     added a 4-pass zero-lock =%idle-pause-c!= micro-re-poll in
+     =fiber-select-ops= before multi-lock Dekker registration, and switched
+     =%select-park-cont!= abort returns from =##continuation-return= to
+     =%return-oneshot!=.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_lockfree_blocking_and_select_waitbit_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=127ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=bpInv=, =chWaitBitInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberLockfreeBlockingAndSelectWaitbitRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*:
+    =bp_submit_preserves_inv=, =bp_take_preserves_inv=,
+    =bp_complete_preserves_inv=, =bp_park_preserves_inv=, and
+    =ch_select_unregister_preserves_inv=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-lockfree-blocking-and-select-waitbit-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 10 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_BP_SKIP_DEKKER_RECHECK=, =MUTANT_BP_SKIP_FENCE_ON_ENQUEUE=,
+    =MUTANT_BP_SHUTDOWN_DROPS_QUEUED=, =MUTANT_SEL_CLEAR_WAITBIT_WHILE_NONEMPTY=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Breakthrough (Host Load 33.15)
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=fiber@gambit409008@C/fiber.o1=, 2.2 MB)
+  and JS (=fiber@gambit409008@js/fiber.o1=, 3.2 MB) built cleanly with 0 warnings.
+- *Targeted =(gambit fiber)= suite*: *2,955 / 2,955 PASS* at =p=1= (=11.65s=),
+  =p=4= (=6.61s=), and =p=12= (=6.84s=).
+- *6-suite SMP matrix* (=96/96=): *96/96 PASS* (=182.6s=, =gambit/fiber= 16/16 in =76.9s=).
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*
+  (=107.0s=, =4.03s--5.69s= per fiber run).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4*
+  (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *12-Core Head-to-Head Parity Breakthrough vs Rust =tokio 1.54.1= (Host Load 33.15)*:
+  - *=ht_spawn_blocking_4k=*: *8,875 jobs/s* (P99 *95.45 ms*, *0.12x* Rust) ->
+    *170,795 jobs/s* (P50 *143 us*, P99 *5.53 ms*, *1.56x FASTER than Rust Tokio*
+    at =109,536 jobs/s=!) — *19.24x throughput speedup* & *17.25x P99 reduction*.
+  - *=ht_select_4ch_fanin=*: relative parity vs Rust =tokio::select!= jumped
+    from *0.44x* -> *0.61x* (*+38.6%* parity gain).
+  - *=ht_abort_cancel_sleep=*: *50,211 ops/s* (P99 *42 us*) vs Rust *24,520 ops/s*
+    (P99 *117.2 us*) = *2.05x FASTER than Rust Tokio*.
+  - *=ht_fiber_fanout_100k=*: *1.30 Mtasks/s* (44.8 MiB RSS) vs Rust *677k tasks/s*
+    (65.4 MiB RSS) = *1.92x FASTER than Rust Tokio*.
