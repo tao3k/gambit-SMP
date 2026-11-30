@@ -29,6 +29,7 @@ LEAN_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave24FreshNurse
 LEAN_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave25CachedTailLfqBatchStealPrimlockGcAndLazyMaskRefinement.lean"
 LEAN_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave26HysteresisLfqFrameDietProgressBackoffAndStealRefinement.lean"
 LEAN_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRestRefinement.lean"
+LEAN_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave28GcChunkBitmaskMatureCacheLeanLfqAndAdaptiveStealRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -53,6 +54,7 @@ CBMC_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave24_fresh_nur
 CBMC_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave25_cached_tail_lfq_batch_steal_primlock_gc_and_lazy_mask_pso.c"
 CBMC_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave26_hysteresis_lfq_frame_diet_progress_backoff_and_steal_pso.c"
 CBMC_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave27_work_aware_yield_leaf_atomics_prim_clean_glo_and_key_rest_pso.c"
+CBMC_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave28_gc_chunk_bitmask_mature_cache_lean_lfq_and_adaptive_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -583,10 +585,14 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, conc_src)
         prims_scm = (ROOT / "vendor/gambit/gsc/_prims.scm").read_text()
         self.assertIn("make-call-with-values-expander", prims_scm)
-        for sym in ("mature_skip_section_", "mature_skip_base_", "mature_skip_epoch_"):
-            self.assertIn(sym, coll_h)
-            self.assertIn(sym, hs_src)
-            self.assertIn(sym, cr_src)
+        for sym_pair in (
+            ("mature_skip_section_", "mature_skip_secs_"),
+            ("mature_skip_base_", "mature_skip_bases_"),
+            ("mature_skip_epoch_", "mature_skip_epoch_"),
+        ):
+            self.assertTrue(any(s in coll_h for s in sym_pair))
+            self.assertTrue(any(s in hs_src for s in sym_pair))
+            self.assertTrue(any(s in cr_src for s in sym_pair))
         self.assertIn("___last_cur", gvm_ops)
         self.assertIn("___WORD_FETCH_ADD_RELAXED(&___rest_resume_reloads, 1)", rc_alloc)
         self.assertIn("___WORD_FETCH_ADD_RELAXED(&___rest_ready_claims, 1)", rc_alloc)
@@ -1134,8 +1140,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, conc_src)
             self.assertIn(sym, conc_sld)
             self.assertIn(sym, conc_hdr)
-        for sym in ("mskip_base2", "mskip_sec2", "__builtin_prefetch"):
-            self.assertIn(sym, copy_res_src)
+        self.assertTrue("mskip_base2" in copy_res_src or "mature_skip_bases_" in copy_res_src)
+        self.assertTrue("mskip_sec2" in copy_res_src or "mature_skip_secs_" in copy_res_src)
+        self.assertIn("__builtin_prefetch", copy_res_src)
 
         w23 = receipt["verificationResults"]["wave23P2cSchedStealYieldSingleVecMpmcAndMarkPrefetch"]
         self.assertEqual(w23["lean4UnboundedNProof"]["status"], "PASS")
@@ -1449,7 +1456,79 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w27["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w27["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w27["unifiedMulticoreMatrixAndStress"]["passed"], 192)
-        self.assertEqual(len(receipt["artifactSha256"]), 64)
+
+        # Wave 28 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + wait-free zero-hardcode GC chunk-stealing bitmask (scan_chunk_nonempty_mask_/hi_),
+        # persistent 4-way mature-skip ring cache + hoisted single_worker + 3-slot prefetch,
+        # lean loop-free outlined-slow-path lf-queue + relaxed-spin single-acquire,
+        # and zero-poll ws-deque-try-pop! + adaptive depth-aware Chase-Lev steal
+        lean_w28 = LEAN_WAVE28_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w28))
+        for thm in (
+            "gc_chunk_mask_init_inv",
+            "gc_chunk_mask_empty_implies_all_zero",
+            "gc_chunk_mask_lo_set_preserves_bit",
+            "gc_chunk_mask_lo_clear_only_on_zero",
+            "gc_chunk_mask_hi_preserved_on_lo_update",
+            "gc_idle_spin_cap_bounds",
+            "mature_skip_stale_epoch_never_hits",
+            "mature_skip_insert_preserves_soundness",
+            "mature_skip_hit_implies_valid_mature_base",
+            "mature_skip_cursor_always_in_bounds",
+            "mark_array_prefetch_3_in_bounds",
+            "mark_array_prefetch_1_in_bounds",
+            "single_worker_hoist_equiv",
+            "lfq_phys_slot_in_bounds",
+            "lfq_phys_slot_injective",
+            "lfq_enq_t447_uses_fast_path_zero_loss",
+            "lfq_enq_t448_triggers_slow_advance",
+            "lfq_relaxed_spin_preserves_payload_on_acquire",
+            "lfq_deq_deferred_h447_next_consumer_advances",
+            "ws_steal_adaptive_attempts_bounded",
+            "ws_steal_thin_victim_exits_fast",
+            "ws_steal_disjoint_from_owner_pop",
+        ):
+            self.assertRegex(lean_w28, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w28 = CBMC_WAVE28_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w28)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w28)
+            self.assertIn(macro, blueprint)
+
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        for sym in ("scan_chunk_nonempty_mask_", "scan_chunk_nonempty_hi_"):
+            self.assertIn(sym, coll_h)
+            self.assertIn(sym, hs_src)
+            self.assertIn(sym, coll_round_inc)
+        self.assertIn("___gc_ctz_uword", coll_round_inc)
+        for sym in ("mature_skip_secs_", "mature_skip_bases_", "mature_skip_cursor_"):
+            self.assertIn(sym, coll_h)
+            self.assertIn(sym, hs_src)
+            self.assertIn(sym, cr_src)
+        for sym in ("load_copy_source_header_fast", "change_object_scan_state_at_ex", "publish_object_scan_ex"):
+            self.assertIn(sym, cr_src)
+        self.assertIn("change_object_scan_state_at_ex", obj_scan_src)
+        for sym in ("%lfq-deq-slow!", "(b - pt) <= 1"):
+            self.assertIn(sym, conc_src)
+
+        w28 = receipt["verificationResults"]["wave28GcChunkBitmaskMatureCacheLeanLfqAndAdaptiveSteal"]
+        self.assertEqual(w28["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w28["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w28["lean4UnboundedNProof"]["theoremsProved"], 22)
+        self.assertEqual(w28["cbmcWave28ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w28["cbmcWave28ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w28["cbmcWave28ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w28["cbmcWave28PsoMutants"]["killed"], 5)
+        self.assertEqual(w28["runtimeTsanQualification"]["passed"], 46)
+        self.assertEqual(w28["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w28["runtimeAsanUbsanQualification"]["passed"], 46)
+        self.assertEqual(w28["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w28["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w28["unifiedMulticoreMatrixAndStress"]["passed"], 196)
+        self.assertEqual(len(receipt["artifactSha256"]), 66)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

@@ -3687,3 +3687,91 @@ by Wave 24's 3s =sample= flamegraphs and =wave15[p12]= pure-yield RSS root-cause
   modified =vendor/gambit= files (on top of =origin/modern-c= =e4d84ada=); both
   =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream
   macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+
+* 32. Wave 28: Wait-Free Zero-Hardcode GC Chunk-Stealing Bitmask, Persistent 4-Way Mature-Skip Cache + Hoisted =single_worker=, Lean Loop-Free Outlined-Slow-Path =lf-queue=, & Adaptive Depth-Aware Chase-Lev Steal
+
+** Motivation & Root Causes (Wave 27 Post-Optimization Profiling & ARM64 Disassembly)
+1. *=sdiv= Victim-Scan Loop & Empty-Queue Probes in =mark_reachable_from_marked=*:
+   - Wave 27 =sample= flamegraphs of =ht_mpmc_pipeline [p12]= showed =mark_reachable_from_marked= burning =628= samples (+ =179= in =take_heap_chunk=) executing =128 × (np - 1) = 1,408= hardware =sdiv= instructions, remote =take_heap_chunk= probes, and =128 isb= barriers even when zero workers had queued heap chunks.
+2. *Per-Object Pointer Chases in =mark_array= / =scan= & Transient 2nd-Way Mature-Skip Cache*:
+   - =par_oldgen_churn_live [p12]= spent =2,563= samples in =mark_array.part.0= and =965= in =scan=. ARM64 disassembly showed =load_copy_source_header(work, body)= and =change_object_scan_state_at(work, ...)= re-chasing =work->vm -> ... -> worker_count= (6 dependent pointer chases/object in =mark_array=, 12/object in =scan=), while =mskip_base2= was a local reset to =0= on every =mark_array= call (leaving only 1 persisted entry across 30+ mature sections) and array prefetch looked only 1 slot ahead (=start[1]=).
+3. *Bloated Multi-Copy =lf-queue-try-dequeue!= & =lf-queue-enqueue!= Hot Paths*:
+   - =ht_mpmc_pipeline [p12]= spent =2,934= samples in =lf-queue-try-dequeue!= (=563= insts, =8 ldapr=, missing =(declare (not interrupts-enabled))= with 3 inlined copies of =___gc_atomic_slot_cas= and =ldapr= inside the 32-spin =___UNB2= loop) and =2,364= samples in =lf-queue-enqueue!= (=300= insts, =4 ldapr=, 2 inlined =___gc_atomic_slot_cas= copies).
+4. *Thin-Victim Steal Spinning & Entry Poll in =ws-deque-try-pop!=*:
+   - =ht_workstealing_dag [p12]= spent =4,231= samples in =ws-deque-try-steal!= + =1,857= in =___gc_cas_contention_backoff= because 11 losing thieves retried up to 3 backoff rounds against a 1-item =q0= instead of immediately rotating to =q1..q11=, while bounded loop-free =ws-deque-try-pop!= still emitted =___POLL= (=256= insts).
+
+** Implemented Runtime Architecture (=vendor/gambit=, Zero Plan Labels)
+1. *Protocol A — Wait-Free Zero-Hardcode GC Chunk-Stealing Bitmask & Hardware-Adaptive Idle Spin* (=lib/collector.h=, =lib/_mem/heap-sections.inc=, =lib/_mem/collection-round.inc=):
+   - Adds =___VOLATILE ___UWORD scan_chunk_nonempty_mask_[2]= (bits =0..WORD_WIDTH-1=) and =___VOLATILE ___WORD scan_chunk_nonempty_hi_[2]= (unbounded counter for =id >= WORD_WIDTH=) to =___gc_round=, zero-initialized at round start and updated strictly under =owner->chunk_gate_= on =chunks_queued_= =0 -> 1= (=FETCH_OR_RELEASE= / =FETCH_ADD_RELEASE=) in =end_heap_chunk= and =1 -> 0= (=FETCH_AND_RELEASE= / =FETCH_SUB_RELEASE=) in =take_heap_chunk=.
+   - Rewrites =mark_reachable_from_marked= to scan only set bits of =scan_chunk_nonempty_mask_[tw] & valid_mask= via rotated =___gc_ctz_uword= (zero =sdiv=, =1 -> 0= in ARM64 disassembly), handle =np > WORD_WIDTH= dynamically via =scan_chunk_nonempty_hi_[tw]=, and exit fast after =___GC_SCAN_STEAL_EMPTY_POLLS = 4= when empty.
+   - *Empirical Apple-Silicon Wave 28 v2 discovery*: 3s =sample= flamegraphs of Wave 28 v1 revealed that dropping =wspin_cap= to =256= (~2us) caused premature =__ulock_wait2=/=__ulock_wake= traps during short parallel Minor GCs (=+134%..+306%= =__ulock_wake=), while waking idle workers on =scan_chunk_nonempty_mask_= alongside =work_gen= amplified =chunk_gate_= CAS ping-pong (=mark_reachable_from_marked= =112 -> 888= on =ht_concurrent_kv_ycsb [p12]=). Wave 28 v2 restores hardware-adaptive =wspin_cap = (host_cpus > 0 && np <= host_cpus) ? 2048 : 256=, caps =___GC_SCAN_STEAL_WORK_CYCLES = 16=, and wakes idle workers strictly on =(cur >> 12) != seen_gen=, cutting =mark_reachable_from_marked= to =41= (=-63.4%=) on =ht_concurrent_kv_ycsb [p12]= and =292= (=-53.5%=) on =ht_mpmc_pipeline [p12]= while wiping out =take_heap_chunk= (=179 -> 0=).
+2. *Protocol B — Persistent 4-Way Mature-Skip Ring Cache, Hoisted =single_worker=, & In-Bounds 3-Slot Prefetch* (=lib/collector.h=, =lib/_mem/heap-sections.inc=, =lib/_mem/copy-reservations.inc=, =lib/_mem/object-scanning.inc=):
+   - Replaces single =mature_skip_section_= / =mature_skip_base_= on =___collector_worker= with epoch-keyed 4-way =mature_skip_secs_[4]=, =mature_skip_bases_[4]=, =mature_skip_cursor_= hoisted into 4 registers at =mark_array= entry (zero-dereference skip when =!major_marking=, exact =major_shade_mature_movable_ps= shading when =major_marking=).
+   - Adds =change_object_scan_state_at_ex=, =publish_object_scan_ex=, and =load_copy_source_header_fast= taking hoisted =single_worker= once per =scan()= / =mark_array()= invocation (eliminating 6–12 pointer chases/object), and upgrades array prefetch to in-bounds =start[3]= (=n >= 4=) / =start[1]= (=n >= 2=).
+3. *Protocol C — Lean Loop-Free Outlined-Slow-Path =lf-queue= & Relaxed-Spin Single-Acquire* (=lib/gambit/concurrent/concurrent.scm=):
+   - Shrinks =%lfq-enq-fast!= and =%lfq-deq-fast!= into single-shot loop-free fast paths with zero inline =___gc_atomic_slot_cas= copies; outlines segment closure & 32-relax lagging-producer poll into =%lfq-enq-slow!= and segment advancement / CAS backoff / cancelled-slot retry into shared =(declare (not inline)) %lfq-deq-slow!=; adds =(declare (not interrupts-enabled))= to =lf-queue-try-dequeue!=; and polls =___UNB2= slots with relaxed loads (=<= 16= spins) followed by ONE single =___gc_atomic_slot_load(slot_ptr, 1)= acquire load once published.
+   - Verified ARM64 disassembly (=unified-1d72c8cb-build=):
+     - =lf-queue-enqueue!=: *300 -> 166 insts (-44.7%)*, =ldapr 4 -> 1 (-75.0%)=, =cas 3 -> 1 (-66.7%)=, =isb 1 -> 0=.
+     - =lf-queue-try-dequeue!=: *563 -> 346 insts (-38.5%)*, =ldapr 8 -> 2 (-75.0%)=, =cas 5 -> 2 (-60.0%)=, =bl 1 -> 0=.
+     - =lf-queue-try-dequeue-or!=: *442 -> 252 insts (-43.0%)*, =ldapr 8 -> 2 (-75.0%)=, =cas 5 -> 2=, =bl 1 -> 0=.
+     - =lf-queue-enqueue-batch!=: *625 -> 468 insts (-25.1%)*, =ldapr 4 -> 1=, =isb 1 -> 0=.
+4. *Protocol D — Zero-Poll =ws-deque-try-pop!= & Adaptive Depth-Aware Chase-Lev Steal* (=lib/gambit/concurrent/concurrent.scm=):
+   - Adds =(declare (not interrupts-enabled))= to strictly bounded loop-free =ws-deque-try-pop!= (=256 -> 249= insts) and breaks immediately out of =%ws-steal-raw!= on peer-thief CAS loss whenever =pt >= b || (b - pt) <= 1= (immediate rotation on thin/empty victims; up to 4 attempts retained on deep victims =b - pt >= 2=).
+
+** Zero-Hardcode Formal Verification (Lean 4 Unbounded-=N= + Dynamic-Thread CBMC =--mm pso=)
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Wave28GcChunkBitmaskMatureCacheLeanLfqAndAdaptiveStealRefinement.lean=, =0 errors, 0 warnings, 0 sorry=, 22 theorems proved for unbounded =N, W, np, hw, rem, wc, t, b, avail : Nat=):
+  - Protocol A: =gc_chunk_mask_init_inv=, =gc_chunk_mask_empty_implies_all_zero=, =gc_chunk_mask_lo_set_preserves_bit=, =gc_chunk_mask_lo_clear_only_on_zero=, =gc_chunk_mask_hi_preserved_on_lo_update=, =gc_idle_spin_cap_bounds=.
+  - Protocol B: =mature_skip_stale_epoch_never_hits=, =mature_skip_insert_preserves_soundness=, =mature_skip_hit_implies_valid_mature_base=, =mature_skip_cursor_always_in_bounds=, =mark_array_prefetch_3_in_bounds=, =mark_array_prefetch_1_in_bounds=, =single_worker_hoist_equiv=.
+  - Protocol C: =lfq_phys_slot_in_bounds=, =lfq_phys_slot_injective=, =lfq_enq_t447_uses_fast_path_zero_loss=, =lfq_enq_t448_triggers_slow_advance=, =lfq_relaxed_spin_preserves_payload_on_acquire=, =lfq_deq_deferred_h447_next_consumer_advances=.
+  - Protocol D: =ws_steal_adaptive_attempts_bounded=, =ws_steal_thin_victim_exits_fast=, =ws_steal_disjoint_from_owner_pop=.
+- *Dynamic-Thread CBMC =--mm pso= Model* (=dev/refactoring/modern-c/models/cbmc/wave28_gc_chunk_bitmask_mature_cache_lean_lfq_and_adaptive_steal_pso.c=):
+  - Zero hardcoded thread counts: parameterized via =-DMODEL_MAX_WORKERS=N= and =__CPROVER_ASYNC_W= across =N ∈ {4, HOST_CPUS=12, 16}= × =MODEL_PROTOCOL ∈ {0,1,2,3}= -> *12/12 SAFE PASS* (=0= failed checks).
+  - *5/5 Mutants Killed* (=rc=10= at live =HOST_CPUS=12=):
+    - =MUTANT_1= (P0): clear chunk bitmask bit while owner still has =chunks_queued > 0= -> KILLED (=rc=10=).
+    - =MUTANT_2= (P1): skip =mature_skip_epoch_= invalidation across GC rounds -> KILLED (=rc=10=).
+    - =MUTANT_3= (P2): omit release publication fence before scalar slot publish under PSO -> KILLED (=rc=10=).
+    - =MUTANT_4= (P2): accept closed-segment ticket =t >= SEG_CAP= in fast path -> KILLED (=rc=10=).
+    - =MUTANT_5= (P3): omit Dekker =SEQ_CST= fence in 2-item Chase-Lev pop/steal under PSO -> KILLED (=rc=10=).
+
+** Native 4-Track Qualification, Interleaved LBO, Flamegraphs, & Rust Comparison
+- *Track A (Release Unified Matrix + Stress + Official Stdlib)*:
+  - *196/196 PASS*: =100/100= official multicore (=p1/p4/p8/p12=, =t5/t6= 8/8 PASS) +
+    =96/96= adversarial (=amp4..wave28=, 24 suites × 4 topologies; =wave28[p4/p8/p12]= 0.04s–0.05s).
+  - *50/50 PASS* stress repeats (=amp4[p8]= 10/10, =wave28[p8]= 5/5, =wave28[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5) + *8/8 PASS* official stdlib
+    (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4); full Track A re-certified on final Wave 28 v2 binary.
+- *Track B (Full-RTS + =.o1= Instrumented Native ASan + UBSan)*:
+  - *46/46 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=), plus Wave 28 v2 re-certified on =wave28[p4/p8]= & =t5/t6/c14/c12/c13[p4]= (=0/0=).
+- *Track C (Native TSan)*:
+  - *46/46 PASS* (=0= TSan warnings) + *4/4* official stdlib (=0= warnings) + =c8[p4]= (=0= warnings), plus Wave 28 v2 re-certified on =wave28[p4/p8]= & =t5/t6/c14/c12/c13[p4]= (=0= warnings).
+- *Track D (Gerbil v0.19 =1cfb032c= Clean Bootstrap & SMP Spot-Check)*:
+  - Non-destructive clean from-scratch =prepare / boot-gxi / stage0= (=[*] Done=) + =boot-gxi -:p4= & =-:p12= SMP threads (=GERBIL_W28_SUM=34048=) with =GERBIL_AUDIT_DIRTY=0=.
+- *Clean-Host 5-Pair Interleaved A/B LBO (=wave27-pre28-build= vs Wave 28 v2, =.cache/tasks/wave28-profile/lbo_wave28_results.json=)*:
+  - =par_sync_mailbox_cas=: *1.39x* at =p12= (=19.68 -> 14.17ms=, GC =1.38 -> 0.99ms=, =sys 10 -> 0ms=, =cpuRatio=0.625=), *1.14x* at =p8= (=cpuRatio=0.800=), *1.14x* at =p1=.
+  - =par_rest_alloc_m65536=: *1.14x* at =p12= (=31.92 -> 28.02ms=, =cpuRatio=0.950=).
+  - =par_alloc_gc_m65536=: *1.14x* at =p1=.
+  - =ht_mpmc_pipeline=: *1.10x* at =p4= (=29.16 -> 26.57ms=, =p50 -14.3%=, =p95 -12.2%=), *1.01x* at =p8= (GC =5.33 -> 4.58ms [-14.1%]=, =p50 -28.6%=, =p999 -9.8%=), *1.00x* at =p12= (=21.45 -> 21.41ms=, =p999 11311 -> 8989us [-20.5%]=).
+  - =ht_graph_bfs_churn=: *1.05x* at =p4= (=p999 2501 -> 1298us [-48.1%]=) and *1.05x* at =p12= (=15.60 -> 14.91ms=, GC =0.96 -> 0.89ms=).
+  - =ht_concurrent_kv_ycsb=: *1.01x* at =p4= (=p95 68 -> 57us [-16.2%]=, =sys 10 -> 0ms=) and *1.01x* at =p12= (=17.14 -> 16.91ms=, =p999 3387 -> 1643us [-51.5%]=).
+  - =ht_workstealing_dag=: *1.02x* at =p4=, *1.00x* at =p8= (GC =0.90 -> 0.80ms=), =p12= GC =0.89 -> 0.64ms (-28.1%)=, =cpuRatio=0.864= (=-13.6%= CPU), =p50 124 -> 119us=.
+- *Post-Wave-28 v2 3s =sample= Flamegraphs (=.cache/tasks/wave28-profile/sample_w28_summary.json=)*:
+  - =ht_mpmc_pipeline [p12]=: =lf-queue-enqueue!= fell =2364 -> 950 (-59.8%)=, =lf-queue-try-dequeue!= fell =2934 -> 1371 (-53.3%)=, =mark_reachable_from_marked= fell =628 -> 292 (-53.5%)=, =take_heap_chunk= vanished =179 -> 0 (-100.0%)=, =scan= fell =234 -> 194 (-17.1%)=.
+  - =ht_workstealing_dag [p12]=: =ws-deque-try-steal!= fell =4231 -> 1813 (-57.1%)=, =___gc_cas_contention_backoff= fell =1857 -> 225 (-87.9%)=.
+  - =ht_concurrent_kv_ycsb [p12]=: =mark_reachable_from_marked= fell =112 -> 41 (-63.4%)=, =mark_array.part.0= fell =962 -> 632 (-34.3%)=, =scan= fell =184 -> 101 (-45.1%)=.
+  - =par_oldgen_churn_live [p12]=: =mark_array.part.0= fell =2563 -> 1480 (-42.3%)=, =scan= fell =965 -> 372 (-61.5%)=, =__ulock_wait2= fell =11329 -> 11124 (-1.8%)=.
+- *Clean-Host Paired 10-Workload Rust vs Wave 28 v2 Gambit (=.cache/tasks/wave28-profile/rust-vs-gambit-wave28/comparison_w12.json=, =w12=, =r5=)*:
+  - *5/10 strict beats at =p12=*:
+    - =par_gc_pause_live_heap=: *0.36x* (=11.8 vs 33.0ms=, *2.80x faster than Rust*; sweeps =p1..p12=, 1.59x faster than Wave 27's =18.8ms=).
+    - =ht_graph_bfs_churn=: *0.40x* (=13.8 vs 34.7ms=, *2.51x faster than Rust*, =228.1M ops/s=, sweeps =p1..p12=).
+    - =ht_concurrent_kv_ycsb=: *0.46x* (=12.2 vs 26.5ms=, *2.17x faster than Rust*, =40.3M ops/s=, =p50 29 vs 89us= [3.07x lower], sweeps =p4..p12=).
+    - =par_sync_mailbox_cas=: *0.71x* (=19.9 vs 28.2ms=, *1.42x faster than Rust*; sweeps =p4..p12=).
+    - =par_rest_alloc_m65536=: *0.84x* (=21.8 vs 25.8ms=, *1.18x faster than Rust* — new =p12= win!).
+  - *Major narrowing & tail-latency wins*:
+    - =ht_mpmc_pipeline [p12]=: narrowed =3.22x -> 2.00x= (=17.4 vs 8.7ms=, =5.52M ops/s=, =p50 1782 vs 3764us= [*2.11x lower than Rust*], =p99.9 4892 vs 7760us= [*1.59x lower than Rust*], =GC 14.2%=, =RSS 31.4 vs 79.7MiB=).
+    - =ht_workstealing_dag [p12]=: narrowed =3.12x -> 1.49x= (=19.7 vs 13.2ms=, 1.36x faster than Wave 27's =26.8ms=, =p99 1090us=).
+    - =par_oldgen_churn_live=: sweeps =p1/p4/p8= (*0.65x / 0.62x / 0.69x* faster than Rust; =p12 16.8 vs 13.4ms = 1.25x=).
+- *Cleanliness & Honest Admission Boundary*: =WAVE28_PLAN_LABEL_HITS=0= across all 6
+  modified =vendor/gambit= files (on top of =origin/modern-c= =2dcd643c=); both
+  =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream
+  macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.
