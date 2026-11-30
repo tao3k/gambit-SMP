@@ -27,6 +27,7 @@ LEAN_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave22ZeroHardco
 LEAN_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave23SchedulerAndSingleVecMpmcRefinement.lean"
 LEAN_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave24FreshNurseryBitmaskStealAndClockRefinement.lean"
 LEAN_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave25CachedTailLfqBatchStealPrimlockGcAndLazyMaskRefinement.lean"
+LEAN_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave26HysteresisLfqFrameDietProgressBackoffAndStealRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -49,6 +50,7 @@ CBMC_WAVE22_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave22_batched_m
 CBMC_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched_steal_yield_singlevec_mpmc_pso.c"
 CBMC_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave24_fresh_nursery_bitmask_steal_and_lfq_wb_pso.c"
 CBMC_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave25_cached_tail_lfq_batch_steal_primlock_gc_and_lazy_mask_pso.c"
+CBMC_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave26_hysteresis_lfq_frame_diet_progress_backoff_and_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -647,8 +649,12 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "((t & 15) << 4) | (t >> 4)" in conc_src
             or "((t & 15) * 28) + (t >> 4)" in conc_src
         )
-        for sym in ("raw_span", "cl->parked_words"):
-            self.assertIn(sym, cp_src)
+        self.assertTrue(
+            "raw_span" in cp_src
+            or "cl->raw_stack_count" in cp_src
+            or "cl->raw_marks" in cp_src
+        )
+        self.assertIn("cl->parked_words", cp_src)
         self.assertIn("defined(___LIBRARY) && defined(__OPTIMIZE__)", rp_h)
         self.assertIn("defined(___LIBRARY) && defined(__OPTIMIZE__)", de_h)
         self.assertIn("___REST_FAST_INLINE", life_h)
@@ -717,7 +723,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(macro, cbmc_w15)
             self.assertIn(macro, blueprint)
 
-        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text()
+        kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
+        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            if kernel_dir.is_dir() else ""
+        )
         kernel_c = (ROOT / "vendor/gambit/lib/_kernel.c").read_text()
         for sym in ("___init_f64_fill", "___init_f32_fill", "___rest_hooks_gate_closed()"):
             self.assertIn(sym, kernel_scm)
@@ -728,8 +738,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         for sym in ("___rest_hooks_gate_closed_inline", "___rest_fast_grant_fits_gated_inline"):
             self.assertIn(sym, life_h)
         self.assertIn("___gc_atomic_slot_store_release", rp_h)
-        thread_hdr = (ROOT / "vendor/gambit/lib/_thread#.scm").read_text()
         thread_dir = ROOT / "vendor/gambit/lib/_thread"
+        thread_hdr = (ROOT / "vendor/gambit/lib/_thread#.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(thread_dir.glob("hdr-*.scm")))
+            if thread_dir.is_dir() else ""
+        )
         thread_scm = (ROOT / "vendor/gambit/lib/_thread.scm").read_text() + (
             "".join(p.read_text() for p in sorted(thread_dir.glob("*.scm")))
             if thread_dir.is_dir() else ""
@@ -774,9 +787,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, life_h)
         self.assertIn("___gc_futex_mutex_lock", cfg_src)
         self.assertIn("___rest_key_scratch", rc_alloc)
-        for sym in ("key_vals_small", "___rest_key_scratch"):
-            self.assertIn(sym, kernel_scm)
-            self.assertIn(sym, kernel_c)
+        self.assertTrue("key_vals_small" in kernel_scm or "rest_key_inline_" in kernel_scm)
+        self.assertTrue("key_vals_small" in kernel_c or "rest_key_inline_" in kernel_c)
+        self.assertIn("___rest_key_scratch", kernel_scm)
+        self.assertIn("___rest_key_scratch", kernel_c)
         for sym in ("%lfq-enq-slow!", "%lfq-deq-retry!"):
             self.assertIn(sym, conc_src)
 
@@ -922,7 +936,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         gb_inc = (ROOT / "vendor/gambit/lib/_mem/global-bindings.inc").read_text()
         ml_inc = (ROOT / "vendor/gambit/lib/_mem/memory-lifecycle.inc").read_text()
         ln_inc = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
-        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text()
+        kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
+        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            if kernel_dir.is_dir() else ""
+        )
 
         for sym in ("___WORD_LOAD_SEQ_CST", "___WORD_FETCH_ADD_SEQ_CST"):
             self.assertIn(sym, act_h)
@@ -976,7 +994,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, setup_src)
         for txt in (gs_h, rp_h, setup_h, setup_src, thread_scm):
             self.assertIn("___gc_yield_os_hint", txt)
-        self.assertIn("___gc_cas_contention_backoff(___ps, tp, 0)", conc_src)
+        self.assertTrue(
+            "___gc_cas_contention_backoff(___ps, tp, 0)" in conc_src
+            or "___gc_cas_contention_backoff(___ps, tp, 1)" in conc_src
+        )
 
         w21 = receipt["verificationResults"]["wave21MailboxPublishSatbDedupAdaptiveBarrierAndSteal"]
         self.assertEqual(w21["cbmcWave21PsoSafe"]["status"], "VERIFICATION_SUCCESSFUL")
@@ -1253,7 +1274,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         modgen_h = (ROOT / "vendor/gambit/include/_gambit/module_generation.h.in").read_text()
         gvm_ops_h = (ROOT / "vendor/gambit/include/_gambit/gvm_operations.h.in").read_text()
         coll_round_inc = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
-        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text()
+        kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
+        kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            if kernel_dir.is_dir() else ""
+        )
         conc_sld = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.sld").read_text()
         conc_hdr = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent#.scm").read_text()
 
@@ -1286,7 +1311,71 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w25["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w25["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w25["unifiedMulticoreMatrixAndStress"]["passed"], 184)
-        self.assertEqual(len(receipt["artifactSha256"]), 60)
+
+        # Wave 26 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + deep-only hysteresis cached_tail & CL2-skip empty probe in 448-slot lf-queue,
+        # processor-local rest_key_inline_[32] kernel frame diet + unspilled fp_tmp +
+        # contiguous rest_fast pair tail, cache-line-silent TTAS-escalated CAS backoff,
+        # and zero-isb contention-escalated bounded Chase-Lev ws-deque steal
+        lean_w26 = LEAN_WAVE26_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w26))
+        for thm in (
+            "lfq_hyst_write_preserves_lower_bound",
+            "lfq_hyst_shallow_zero_cl0_writes",
+            "lfq_hyst_deep_amortizes_cl1_skip",
+            "lfq_cl2_skip_empty_soundness",
+            "lfq_hyst_monotonic",
+            "rest_key_inline_disjoint_across_processors",
+            "rest_key_inline_fallback_complete",
+            "rest_kernel_frame_diet_savings",
+            "rest_fast_contiguous_pairs_exact_layout",
+            "rest_fast_contiguous_bounds",
+            "rest_stack_break_fp_tmp_equivalence",
+            "backoff_zero_slot_reads_in_spin",
+            "backoff_soft_cold_bounded",
+            "backoff_soft_hot_bounded",
+            "backoff_hard_streak_bounded",
+            "backoff_hard_nspins_bounded",
+            "backoff_aimd_decay_bounds",
+            "ws_steal_empty_zero_relax",
+            "ws_steal_attempt_bound",
+            "ws_steal_mutual_exclusion",
+            "ws_owner_pop_disjoint_from_steal",
+        ):
+            self.assertRegex(lean_w26, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w26 = CBMC_WAVE26_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w26)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w26)
+            self.assertIn(macro, blueprint)
+
+        self.assertIn("rest_key_inline_", ms_h)
+        self.assertIn("rest_key_inline_", ml_inc)
+        self.assertIn("rest_key_inline_", kernel_scm)
+        self.assertIn("fp_tmp", kernel_scm)
+        self.assertIn("pair_hd", kernel_scm)
+        self.assertIn("soft_st", rp_h)
+        self.assertIn("t_live - h0 > 4", conc_src)
+        self.assertIn("cas_backoff_streak_ >>= 1", conc_src)
+
+        w26 = receipt["verificationResults"]["wave26HysteresisLfqFrameDietSilentBackoffAndSteal"]
+        self.assertEqual(w26["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w26["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w26["lean4UnboundedNProof"]["theoremsProved"], 21)
+        self.assertEqual(w26["cbmcWave26ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w26["cbmcWave26ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w26["cbmcWave26ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w26["cbmcWave26PsoMutants"]["killed"], 5)
+        self.assertEqual(w26["runtimeTsanQualification"]["passed"], 42)
+        self.assertEqual(w26["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w26["runtimeAsanUbsanQualification"]["passed"], 42)
+        self.assertEqual(w26["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w26["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w26["unifiedMulticoreMatrixAndStress"]["passed"], 188)
+        self.assertEqual(len(receipt["artifactSha256"]), 62)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

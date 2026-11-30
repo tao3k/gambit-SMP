@@ -244,14 +244,76 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
      =par_gc_pause_live_heap= *0.89x* [1.13x faster], =par_alloc_gc_m65536= *1.01x* tie [*0.91x* at p4]),
      and narrows =ht_workstealing_dag [p12]= to *2.9x* (=23.0ms vs 7.8ms=) and =ht_mpmc_pipeline [p12]=
      to =17.4ms= (=GC 18.3%=).
-4. *Root Cause 4 (Wave 26 — Planned): =#!rest/#!key= Kernel Fast Path, Recycled Lock-Free Segment Pool, & Inline Work-Stealing / SRFI-230*
-   - Post-Wave-25 3s =sample= flamegraphs pinpoint the next architectural speedups:
-     (a) =par_rest_alloc_m65536 [p12]= (=19.9ms vs 9.9ms=, =2.0x=): =___H___kernel= (=5956= samples)
-     dominates; optimize =___GET_REST= / =___KEY_ARGS= C fast paths and local nursery rest-list
-     construction;
-     (b) =ht_workstealing_dag [p12]= (=23.0ms vs 7.8ms=, =2.9x=): =ws-deque-try-steal!= (=7431=)
-     + =___gc_cas_contention_backoff= (=769=) + =swtch_pri= (=1730=) -> adopt =ws-deque-try-steal-batch!=
-     & inline C macros in =(gambit concurrent)= / =(srfi 230)= + adaptive steal backoff;
-     (c) =ht_mpmc_pipeline [p12]= (=17.4ms vs 3.1ms=): =lf-queue= segment free-list recycling
-     to eliminate =mark_reachable_from_marked= (=865=) + =mark_array= (=751=) GC overhead (~18.3% GC)
-     and evaluate sharded vs global MPMC topology parity.
+4. *Root Cause 4 (Wave 26 — DONE): Deep-Hysteresis =lf-queue=, Kernel Frame Diet & Unspilled =___fp=, Cache-Line-Silent TTAS-Escalated CAS Backoff, & Zero-=isb= Work-Stealing*
+   - *Architectural fix*:
+     - (a) *Deep-Only Hysteresis =cached_tail= & CL2-Skip Empty Probe in 448-Slot =lf-queue=*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Guards =svec[1]= (=ct_p=, co-located on CL0 with =head=) stores behind deep-regime hysteresis
+       (=t_live - h0 > 4=), eliminating shallow CL0 store-invalidation storms while amortizing
+       =>= 3= CL1/CL2-free wait-free =FAA= dequeues per deep write; skips loading CL2 (=svec[32]=)
+       on empty probes when =h0 < 448 && t_live <= h0= (proven linearizable since segment linking
+       strictly happens-after =FAA(tail, 1) >= 448=); defers =wspins= =___CPU_RELAX()= to `>= 16`.
+     - (b) *Processor-Local =rest_key_inline_[32]= Kernel Frame Diet, Unspilled =___fp=, & Contiguous
+       Zero-Branch =rest_fast= Pair Tail* (=include/_gambit/memory_state.h.in=, =lib/lifecycle.h=,
+       =lib/_mem/memory-lifecycle.inc=, =lib/_kernel/handlers.scm=):
+       Relocates both 256B =key_vals_small[32]= stack arrays into processor-local
+       =___ps->mem.rest_key_inline_[___REST_KEY_SMALL_CAP]= (shrinking =____H___kernel= ARM64 C stack
+       frame from =896B [0x380]= to =400B [0x190]=, *-55.4%*), wraps the sole =&___fp= site in
+       =handler_break= (=___restore_stack_break_frame=) via local =fp_tmp= so GCC keeps =___fp= in
+       hardware register =x21= across all kernel handlers, and adds dedicated zero-branch contiguous
+       =hp_cur/fp_cur= pair-building tails in =handler_get_rest= and =handler_get_key_rest=.
+     - (c) *Cache-Line-Silent TTAS-Escalated Two-Tier CAS Contention Backoff*
+       (=include/_gambit/runtime_protocols.h.in=):
+       Empirical A/B LBO proved that polling =___WORD_LOAD_RELAXED(slot) != seen= inside backoff
+       causes a =0.26x-0.44x= thundering-herd regression on =par_sync_mailbox_cas= by stealing
+       Exclusive cache-line ownership from the winner. Upgrading =___gc_cas_contention_backoff= to
+       *0* =*slot= reads inside the spin loop while giving hot-slot soft TTAS misses
+       (=slot == cas_backoff_slot_ && streak >= 3=) bounded sub-exponential jitter
+       (=min(6, streak - 1)= -> =4..67= spins; cold soft =4..11=; hard =streak 2..7= -> =4..131=)
+       reverses the regression into a clean multi-topology win.
+     - (d) *Zero-=isb= Empty Probe & Contention-Escalated Bounded Chase-Lev =ws-deque= Steal*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Removes pipeline-flushing =isb= on empty victim probes (=t_peek >= b_peek=) in both
+       =%ws-steal-raw!= and =ws-deque-try-steal-batch!=, escalates peer-thief CAS collisions via
+       =hard_collision = 1= across up to 4 bounded =SEQ_CST= Dekker attempts, and applies smooth
+       AIMD streak decay (=streak >>= 1=) on steal win.
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave26HysteresisLfqFrameDietProgressBackoffAndStealRefinement.lean=, 21 theorems,
+     =0 errors, 0 warnings, 0 sorry=) + dynamic-thread CBMC =--mm pso=
+     (=wave26_hysteresis_lfq_frame_diet_progress_backoff_and_steal_pso.c=,
+     =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green: 12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 26 impact*: 4/4 native qualification tracks 100% green (Track A
+     *188/188* + *50/50* stress + *8/8* stdlib; Track B ASan+UBSan *42/42* =0/0= + *4/4* stdlib;
+     Track C TSan *42/42* =0= warnings + *4/4* stdlib + =c8[p4]=; Track D Gerbil v0.19
+     =1cfb032c= =stage0= + =boot-gxi -:p4/p12= =sum=1240= PASS, =0 dirty=; Protocol C v2 re-verified
+     on Release/ASan/TSan with =0= errors/warnings). 5-pair interleaved A/B LBO:
+     =par_sync_mailbox_cas [p12]= *2.28x* (=30.59 -> 13.39ms=, =cpuRatio=0.321=, clean-host =p4=
+     *1.25x* =cpuRatio=0.500=), =ht_workstealing_dag [p12]= *1.50x* (=37.23 -> 24.77ms=,
+     =cpuRatio=0.652=, =p999 -58.6%=; clean-host *1.18x* =22.27 -> 18.93ms=),
+     =ht_concurrent_kv_ycsb [p8]= *1.43x* (=p999 -68.2%=), =par_rest_alloc_m65536 [p1/p4/p8]=
+     *1.09x / 1.10x / 1.13x* (=cpuRatio=0.923-0.938=; clean-host =p12= *1.10x*),
+     =ht_mpmc_pipeline [p1/p12]= *1.17x / 1.09x* (=p999 -41.9%=; clean-host *1.11x* =17.34 -> 15.58ms=,
+     =p50 -39.1%=, =GC -18.8%=). 3s =sample= flamegraphs (=p12=): =par_sync_mailbox_cas=
+     =___gc_cas_contention_backoff= fell =7449 -> 2527 (-66.1%)= and =cas-inc!= =6924 -> 2758 (-60.2%)=;
+     =ht_workstealing_dag= =ws-deque-try-steal!= fell =7431 -> 2904 (-60.9%)=; =ht_mpmc_pipeline=
+     =lf-queue-try-dequeue!= fell =3620 -> 2654 (-26.7%)= and =mark_reachable_from_marked=
+     =865 -> 497 (-42.5%)=; =par_rest_alloc_m65536= =____H___kernel= fell =5956 -> 5361 (-10.0%)=.
+     In 10-workload Rust vs Wave 26 Gambit (=w12=, =p12=, 5 repeats), Gambit strictly beats Rust on
+     *5/10* workloads (=ht_graph_bfs_churn= *0.57x* [1.76x faster, =234.4M ops/s=],
+     =ht_concurrent_kv_ycsb= *0.59x* [1.68x faster, =44.2M ops/s=], =par_sync_mailbox_cas= *0.69x*
+     [1.45x faster; *0.22x* at p4], =par_alloc_gc_m65536= *0.84x* [1.19x faster],
+     =par_gc_pause_live_heap= *0.94x* [1.07x faster]), closes =par_compute_fib= to *1.12x*
+     (=S=8.92x= vs Rust =6.70x=), and narrows =par_rest_alloc_m65536= from =2.01x= to *1.44x*.
+5. *Root Cause 5 (Wave 27 — Planned): Recycled Lock-Free Segment Pool, Zero-Closure Batch Work-Stealing, & Parallel Old-Gen Mark-Array Unrolling*
+   - Post-Wave-26 3s =sample= flamegraphs pinpoint the next architectural speedups:
+     (a) =ht_mpmc_pipeline [p12]= (=16.4ms vs 3.2ms=, =GC 19.7%=): lock-free recycled segment pool
+     to eliminate remaining =mark_array.part.0= (=807=) + =mark_reachable_from_marked= (=497=) GC
+     churn and evaluate sharded MPMC lanes for parity with Tokio's sharded per-lane channels;
+     (b) =ht_workstealing_dag [p12]= (=22.2ms vs 6.2ms=): =swtch_pri= (=3710=) +
+     =___H_run_2d_ht_2d_workstealing_2d_dag= (=7928=) + =ws-deque-try-steal!= (=2904=) -> adaptive
+     spin-before-yield + batch stealing (=ws-deque-try-steal-batch!=) and zero-allocation
+     =ws-deque-try-steal-or!= fast paths;
+     (c) =par_oldgen_churn_live [p12]= (=9.3ms vs 5.7ms=, =GC 56.6%=): =mark_array.part.0= (=2556=)
+     + =scan= (=958=) + =__ulock_wait2= (=11362=) -> vectorized / 4-way unrolled card-marking &
+     destination-slab prefetching plus finer parallel work-chunk granularity to cut STW straggler
+     imbalance.
