@@ -578,16 +578,91 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
        =ht_graph_bfs_churn= (*0.55x [p8] / 0.59x [p12]*, =208.3M ops/s=), =par_sync_mailbox_cas= (*0.57x [p8] / 0.66x [p12]*),
        =ht_concurrent_kv_ycsb= (*0.72x [p12]*, =41.5M ops/s= new record) — matches Rust on =par_gc_pause_live_heap=
        (*1.02x [p8] / 1.05x [p12]*), and beats Rust on =par_oldgen_churn_live [p1]= (*0.98x*).
-9. *Root Cause 9 (Wave 31 — Planned): Validated Raw-Continuation Fast Parallel GC Admission / Parallel Census, Zero-Values =ws-deque-try-steal-or!=, & Lock-Free Recycled MPMC Segment Pool*
-   - Post-Wave-30 3s =sample= flamegraphs and our =b61d8522= root-cause analysis pinpoint the exact top-3 bottlenecks:
-     (a) Upstream safety commit =b61d8522= sets =fast_ok = 0= whenever any section has =cl->raw_marks != 0= (true on every multicore
-     benchmark once any green thread yields/switches), forcing single-threaded =census_array= while 11 workers sleep in
-     =__ulock_wait2= (=13,112= samples on =par_oldgen_churn_live [p12]=, =gc=70.4%=; =4,121= on =ht_mpmc_pipeline [p12]=;
-     =3,425= on =ht_concurrent_kv_ycsb [p12]=). Formally verifying either *bounded raw-continuation fast admission* or
-     *parallel multi-worker census* unlocks an estimated *~1.8x–2.0x* wall speedup on =par_oldgen_churn_live [p12]= (=16.5 -> ~9ms=)
-     and significant GC reductions on =ht_mpmc_pipeline= / =ht_concurrent_kv_ycsb= / =ht_graph_bfs_churn=;
-     (b) =ht_workstealing_dag [p12]= burns =5,316= =ws-deque-try-steal!= + =2,479= =___gc_cas_contention_backoff= + =1,477=
-     =swtch_pri= + =297= =%values-ok= samples: adding a zero-values-allocation =ws-deque-try-steal-or!= + futex-parked adaptive
-     thief wakeup eliminates empty-steal spin and multi-value allocation overhead;
-     (c) =ht_mpmc_pipeline [p12]= still allocates 496-word segments at high churn (=lf-queue-try-dequeue!= =2,124=,
-     =lf-queue-enqueue!= =2,009=, =mark_array.part.0= =665=): lock-free epoch-recycled segment pooling eliminates segment GC churn.
+9. *Root Cause 9 (Wave 31 — Completed): O(=raw_spans=) Frame-Validated =raw_marks= Fast Parallel GC Admission, Deferred-Load Storm-Aware Chase-Lev Steal, Zero-Spill Store-Before-SATB =lf-queue=/=ws-pop=, Lean =___gc_write_barrier_slow_val=, & Unsigned =%next-pow2= UBSan Fix*
+   - *Architectural root causes solved (3 clean =vendor/gambit= source files, zero =memory_state.h.in= ABI changes)*:
+     - *Protocol P0 — O(=raw_spans=) Frame-Validated =raw_marks= Fast Parallel GC Admission*
+       (=lib/_mem/copy-planning.inc=):
+       Replaces upstream commit =b61d8522='s blanket =if (cl->raw_marks != 0) { fast_ok = 0; break; }= across all three
+       fast-admission section loops (=evac_selective=, =young_head=, and multi-worker Major GC) with
+       =validate_section_raw_marks_fast= + =validate_raw_break_chain= (using 64-bit word skipping and pre-loop
+       =work->sec_cache_epoch_= reset). Enforces =src_off == source_offset=, =source_claim_is_live(cl)=,
+       =0 < cl->raw_live_spans <= 64=, exact =expected_marks= pointer identity, aligned in-half bounds
+       =half_base <= raw_low < raw_high < half_past=, strict alternating =RAW_STACK_START -> RAW_STACK_END= pairing
+       (=open_span == 0=, =seen_spans == cl->raw_live_spans=, zero illegal mark =3=), full per-frame
+       =decode_source_stack_frame= + =!___FIXNUMP(next)= + =source_break_agrees=, break-chain verification (=cap_steps <= 64=),
+       exact unclamped destination word accumulation =req = d.fs + ___FRAME_EXTRA_SLOTS + 1= (via =census_checked_add=),
+       exact =max_stack_words=, and =c->frames = fast_frames= at =fast_minor_admitted= (preserving =root-task.scm= and
+       =mutex-suspension.scm= =census.frames > 0= invariants). Any violation fails closed (=fast_ok = 0= -> full census).
+     - *Protocol P1 — Deferred-Load Storm-Aware Chase-Lev Steal & Outlined =ws_steal_retry_slow=*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Defers loading =dqb[1]= (=mask=) and =dqb[3]= (=slots=) inside =%ws-steal-raw!= and =ws-deque-try-steal-batch!= until
+       after =t_peek < b_peek= succeeds (cutting empty-victim pointer loads =4 -> 2= via a single ARM64 =ldp=), executes the
+       first =seq_cst= Dekker steal inline with zero calls on the hot path, exits immediately without backoff on empty
+       (=pt >= b=), thin (=b - pt <= 1=), or multi-thief storm (=pt - t > 1=) CAS losses, and delegates single-peer retries
+       (=pt == t + 1 && b - pt >= 2=, =<= 2= retries -> =<= 3= total attempts) to =static ___CONC_NOINLINE ws_steal_retry_slow=
+       (51 ARM64 insts, =dmb = 0=). Accelerates both =ws-deque-try-steal!= (=176 -> 172= insts) and =ws-deque-try-steal-or!=
+       (=172 -> 164= insts).
+     - *Protocol P2 — Zero-Spill Store-Before-SATB Reordering & Unsigned =%next-pow2= UBSan Fix*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Reorders relaxed slot clear (=___atomic_word_store(slot_ptr, ___DELETED/___FAL, 0)=) ahead of the cold
+       =___gc_satb_barrier_val= check in =%lfq-deq-fast!=, =%lfq-deq-slow!=, =lfq_deq_await_slot_slow=, and =%ws-pop-raw!=
+       (100% SATB-sound under =(declare (not interrupts-enabled))= with =val= register-held and zero intervening safepoints).
+       ARM64 =objdump= confirms stack reloads dropped across every dequeue/pop symbol (=lf-queue-try-dequeue! sp_ldr 13->11=,
+       =try-dequeue-or! 5->3=, =try-dequeue-batch! 19->17=, =ws-deque-try-pop! 12->11=, =try-pop-or! 4->3=). Track B
+       ASan+UBSan additionally caught a real signed-shift UB in =%next-pow2= near =___MAX_FIX= (=ubsan=2= on
+       =gambit/concurrent= 79 tests); pre-checking =n > max_pow2= via unsigned =(___CAST(___UWORD, ___MAX_FIX) >> 1) + 1=
+       eliminated both UBSan errors (=2 -> 0=).
+     - *Protocol P3 — Lean =___gc_write_barrier_slow_val=*
+       (=lib/_mem/generational.inc=):
+       Checks =htyp == ___PERM= for immediate return before computing =val_in_local_nursery= (eliding =vm=, nursery bounds,
+       and =val= body loads on permanent targets), guards cross-nursery young =___MOVABLE0= (=sec == 0=) and young =___STILL=
+       escape checks behind =if (___ps->mem.local_young_escaped_ == 0 || ___ps->mem.local_still_escaped_ == 0)= (eliminating
+       dead cold =vhead= loads and redundant =wb_find_mature_section(val)= radix lookups once latched), and guards
+       =static_mark_dirty_section(sec)= on mature->young card marks behind =if (___EXPECT_FALSE(vm->mem.nb_msections_static_ > 0))=.
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave31ValidatedRawMarksStormStealZeroSpillLfqAndLeanWbRefinement.lean=, 23 theorems, =0 errors, 0 warnings, 0 sorry=)
+     + dynamic-thread CBMC =--mm pso=
+     (=wave31_validated_raw_marks_storm_steal_zero_spill_lfq_and_lean_wb_pso.c=, =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green:
+     12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 31 impact (4/4 native qualification tracks 100% green on final 3-file build)*:
+     - Track A (Release): *208/208 PASS* (=100/100= official multicore + =108/108= adversarial =amp4..wave31=) +
+       *50/50 PASS* stress (+ =10/10= =wave31[p8/p12]= stress) + *8/8 PASS* official stdlib (=srfi/230= 121/121 × 4,
+       =gambit/concurrent= 79/79 × 4) + =mutex-suspension.scm= (=MUTEX-SUSPENSION-PASS=).
+     - Track B (Full-RTS + =.o1= ASan+UBSan, =ASAN_MEM_O_SYMS=789=, =ASAN_CONC_O1_SYMS=256=): *52/52 PASS* (=0= ASan,
+       =0= UBSan) + *4/4* official stdlib (=0/0= after =%next-pow2= UBSan fix).
+     - Track C (TSan, =TSAN_MEM_O_SYMS=30=, =TSAN_CONC_O1_SYMS=13=): *52/52 PASS* (=0= TSan warnings) + *4/4* official
+       stdlib (=0=) + =c8[p4]= (=0=).
+     - Track D (Gerbil v0.19 =1cfb032c=): clean =prepare/boot-gxi/stage0= (=[*] Done=) + =boot-gxi -:p4/p12=
+       =GERBIL_W31_SMP_PASS=, =GERBIL_AUDIT_DIRTY=0=.
+     - Strictly sequential 5-pair interleaved A/B LBO (=wave30-pre31-build= vs Wave 31): *8/8 wins at =p12=* (zero =p12=
+       regressions) — =par_sync_mailbox_cas= *1.50x [p4] / 1.16x [p8] / 1.67x [p12]* (=20.80 -> 12.46ms=, GC =-42.4%=),
+       =par_oldgen_churn_live= *1.26x [p4] / 1.35x [p8] / 1.54x [p12]* (=34.79 -> 22.62ms=, GC =21.63 -> 13.15ms [-39.2%]=),
+       =ht_workstealing_dag= *1.77x [p4] / 1.52x [p8] / 1.31x [p12]* (=p12 p95 1,813 -> 784us [-56.8%]=, =cpuRatio=0.708–0.833=),
+       =ht_graph_bfs_churn= *1.50x [p1] / 1.15x [p12]* (GC =2.39 -> 1.11ms [-53.6%]=, =p999 9,530 -> 4,596us [-51.8%]=),
+       =ht_mpmc_pipeline= *1.16x [p4] / 1.13x [p12]* (GC =9.79 -> 7.07ms [-27.8%]=, =p50 5,664 -> 4,753us=),
+       =ht_concurrent_kv_ycsb= *1.15x [p4] / 1.10x [p12]* (=p4= GC =-48.3%=, =p999 12,311 -> 2,629us [-78.6%]=),
+       =par_rest_alloc_m65536= *1.23x [p1] / 1.07x [p12]* (=RSS 66.4 -> 44.4 MiB=), =par_alloc_gc_m65536= *1.12x [p4] / 1.05x [p12]*.
+     - Paired 10-workload Rust vs Wave 31 Gambit (=w12=, =r5=): jumps from =3/10= to *5/10 Gambit wins at =p12=* —
+       =par_sync_mailbox_cas= *1.98x faster* (=10.6 vs 21.0ms=; *2.36x* at =p4=), =ht_graph_bfs_churn= *1.51x faster*
+       (=21.1 vs 31.8ms=; *1.67x* at =p8=), =ht_concurrent_kv_ycsb= *1.26x faster* (=19.7 vs 24.8ms=; *1.40x* at =p8=),
+       =par_compute_fib= *1.23x faster* (=149.6 vs 184.0ms=), =par_gc_pause_live_heap= *1.13x faster* (=21.4 vs 24.2ms=;
+       *1.42x* at =p8=) — while closing =ht_workstealing_dag= (=0.37x -> 0.71x=), =par_rest_alloc_m65536= (=0.53x -> 0.80x=;
+       =0.96x= at =p8=), =par_oldgen_churn_live= (=0.35x -> 0.48x=; =0.93x= at =p8=), and =ht_mpmc_pipeline= (=0.16x -> 0.23x=).
+     - 3s =sample= flamegraphs (=p12=, Wave 30 -> Wave 31): =ht_workstealing_dag= =ws-deque-try-steal!= dropped
+       =5,316 -> 2,112 (-60.3%)= and =___gc_cas_contention_backoff= collapsed =2,479 -> 295 (-88.1%)=; =ht_mpmc_pipeline=
+       =lf-queue-try-dequeue!= dropped =2,124 -> 1,517 (-28.6%)= and =lf-queue-enqueue!= dropped =2,009 -> 974 (-51.5%)=;
+       =par_oldgen_churn_live= =census_array= fell =595 -> 309 (-48.1%)= at =p8= and dropped out of top-10 at =p12=.
+10. *Root Cause 10 (Wave 32 — Planned): Relaxed Major-GC Fast Parallel Admission, Lock-Free Recycled MPMC Segment Pool, & Zero-Values Benchmark/Consumer Paths*
+    - Post-Wave-31 3s =sample= flamegraphs pinpoint the exact remaining bottlenecks on the 5 workloads still behind Rust at =p12=:
+      (a) =par_oldgen_churn_live [p12]= (=0.48x= vs Rust, =0.93x= at =p8=) still spends =13,530= samples in =__ulock_wait2=
+      and =1,566= in =##thread-yield!= because Major GC fast admission rejects whenever =n + want_yh + k_upper > nb_sections=
+      (falling back to single-threaded =census_array= while 11 workers sleep): relaxing Major GC headroom admission (matching
+      Minor GC's =nb_sections + w= headroom or incremental spare pre-sizing) + faster STW barrier exit directly targets
+      =par_oldgen_churn_live [p12]= and =par_alloc_gc_m65536 [p12]= (=__ulock_wait2 = 10,430=);
+      (b) =ht_mpmc_pipeline [p12]= (=0.23x= vs Rust) still shows =8,439= =__ulock_wait2=, =6,741= =kevent=, =1,517=
+      =lf-queue-try-dequeue!=, =974= =lf-queue-enqueue!=, and =727= =mark_array.part.0=: epoch-recycled 496-word MPMC
+      segment pooling + single-value =lf-queue-try-dequeue-or!= adoption eliminates per-segment allocation GC churn and
+      per-item =(##values #t r)= box allocation;
+      (c) =ht_workstealing_dag [p12]= (=0.71x= vs Rust) still shows =3,983= =__ulock_wait2=, =3,076= =swtch_pri=, and
+      =2,112= =ws-deque-try-steal!=: zero-allocation =ws-deque-try-steal-or!= + adaptive thief parking eliminates idle
+      =swtch_pri= churn and remaining =%values-ok= allocations.

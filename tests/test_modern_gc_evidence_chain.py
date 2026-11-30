@@ -32,6 +32,7 @@ LEAN_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave27WorkAwareY
 LEAN_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave28GcChunkBitmaskMatureCacheLeanLfqAndAdaptiveStealRefinement.lean"
 LEAN_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave29RadixMarkDirectScanAdaptiveYieldFusedCtAndUnrolledRestRefinement.lean"
 LEAN_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave30InlineRadixLeanYieldZeroDmbAndFastAllocRefinement.lean"
+LEAN_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave31ValidatedRawMarksStormStealZeroSpillLfqAndLeanWbRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -59,6 +60,7 @@ CBMC_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave27_work_awar
 CBMC_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave28_gc_chunk_bitmask_mature_cache_lean_lfq_and_adaptive_steal_pso.c"
 CBMC_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave29_radix_mark_direct_scan_adaptive_yield_fused_ct_and_unrolled_rest_pso.c"
 CBMC_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave30_inline_radix_lean_yield_zero_dmb_and_fast_alloc_pso.c"
+CBMC_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave31_validated_raw_marks_storm_steal_zero_spill_lfq_and_lean_wb_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1699,7 +1701,84 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w30["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w30["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w30["unifiedMulticoreMatrixAndStress"]["passed"], 204)
-        self.assertEqual(len(receipt["artifactSha256"]), 70)
+
+        # Wave 31 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + O(raw_spans) frame-validated raw_marks fast parallel GC admission,
+        # deferred-load storm-aware Chase-Lev steal & outlined ws_steal_retry_slow,
+        # zero-spill store-before-SATB lf-queue/ws-pop & unsigned %next-pow2 UBSan fix,
+        # and lean ___gc_write_barrier_slow_val
+        lean_w31 = LEAN_WAVE31_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w31))
+        for thm in (
+            "raw_marks_fast_admit_implies_decoded_and_live",
+            "raw_marks_corrupt_frame_forces_census_fallback",
+            "raw_marks_unlive_or_overflow_forces_census",
+            "raw_mark_invalid_sticky",
+            "raw_dest_words_exact_sum_bound",
+            "fast_admit_frames_count_positive",
+            "ws_steal_empty_peek_skips_slots",
+            "ws_steal_storm_exits_immediately",
+            "ws_steal_thin_or_empty_exits_immediately",
+            "ws_steal_retry_implies_single_peer_and_deep",
+            "ws_steal_total_attempts_bounded",
+            "ws_steal_or_exact_semantics",
+            "ws_steal_aimd_decay_decreasing",
+            "lfq_store_before_satb_exact_equiv",
+            "lfq_store_before_satb_shades_live_ref",
+            "lfq_store_before_satb_skips_immediate",
+            "lfq_slot_ptr_dead_before_satb_call",
+            "wb_dead_escape_guard_exact_equiv",
+            "wb_already_escaped_is_noop",
+            "wb_perm_target_immediate_return",
+            "wb_static_dirty_guard_exact",
+            "wb_young_still_escape_monotone",
+            "wb_mature_card_mark_sets_both_escape_flags",
+        ):
+            self.assertRegex(lean_w31, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w31 = CBMC_WAVE31_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w31)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w31)
+            self.assertIn(macro, blueprint)
+
+        for sym in (
+            "validate_raw_break_chain",
+            "validate_section_raw_marks_fast",
+            "c->frames = fast_frames;",
+        ):
+            self.assertIn(sym, cp_src)
+        for sym in (
+            "ws_steal_retry_slow",
+            "(pt - t) == 1",
+            "(pt - t) > 1",
+            "___CAST(___UWORD, ___MAX_FIX) >> 1",
+        ):
+            self.assertIn(sym, conc_src)
+        for sym in (
+            "if (htyp == ___PERM)\n    return;",
+            "___ps->mem.local_young_escaped_ == 0 ||",
+            "___EXPECT_FALSE(vm->mem.nb_msections_static_ > 0)",
+        ):
+            self.assertIn(sym, gen_src)
+
+        w31 = receipt["verificationResults"]["wave31ValidatedRawMarksStormStealZeroSpillLfqAndLeanWb"]
+        self.assertEqual(w31["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w31["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w31["lean4UnboundedNProof"]["theoremsProved"], 23)
+        self.assertEqual(w31["cbmcWave31ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w31["cbmcWave31ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w31["cbmcWave31ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w31["cbmcWave31PsoMutants"]["killed"], 5)
+        self.assertEqual(w31["runtimeTsanQualification"]["passed"], 52)
+        self.assertEqual(w31["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w31["runtimeAsanUbsanQualification"]["passed"], 52)
+        self.assertEqual(w31["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w31["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w31["unifiedMulticoreMatrixAndStress"]["passed"], 208)
+        self.assertEqual(len(receipt["artifactSha256"]), 72)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
