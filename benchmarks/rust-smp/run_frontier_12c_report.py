@@ -266,19 +266,20 @@ def main() -> int:
     lines = [
         f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Report",
         "",
-        "## 1. Paired Fiber, Channel, Select, Async TCP, Blocking Offload & Cancellation Workloads",
-        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P99 | Rust RSS | Gambit/Rust |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "## 1. Paired Fiber, Channel, Select, Async I/O (TCP/Pipe/Select), Blocking Offload & Cancellation Workloads",
+        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for k, gv in report["gambit_fiber"].items():
         rust_key = "ht_generator_stream" if k == "ht_generator_stream_batch16" else k
         rv = report["rust"].get(rust_key)
         r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
+        r_p50 = f"{rv['p50_us']:.1f}us" if rv else "N/A"
         r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
         r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
         ratio = f"{gv['ops_per_sec'] / rv['ops_per_sec']:.2f}x" if (rv and rv["ops_per_sec"] > 0) else "N/A"
         lines.append(
-            f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p99} | {r_rss} | {ratio} |"
+            f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p50} | {r_p99} | {r_rss} | {ratio} |"
         )
 
     lines += [

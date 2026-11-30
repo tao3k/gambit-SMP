@@ -511,6 +511,255 @@
       (report-result "ht_async_tcp_stream" w (* streams bytes-per-stream) elapsed samples s0 s1))))
 
 ;;;----------------------------------------------------------------------------
+;;; 7b. ht_async_pipe_pingpong (1:1 match with Rust tokio::net::unix::pipe W x 1000 x 64B)
+
+(define (fd-read-exact! fd buf len)
+  (let lp ((off 0))
+    (if (fx< off len)
+        (let ((n (fiber-fd-read! fd buf off len)))
+          (if (fx<= n 0)
+              #f
+              (lp (fx+ off n))))
+        #t)))
+
+(define (fd-write-all! fd buf len)
+  (let lp ((off 0))
+    (if (fx< off len)
+        (let ((n (fiber-fd-write! fd buf off len)))
+          (if (fx<= n 0)
+              #f
+              (lp (fx+ off n))))
+        #t)))
+
+(define (bench-ht-async-pipe-pingpong w)
+  (let* ((lanes (max 1 w))
+         (rounds 1000)
+         (msg-len 64)
+         (samples (make-vector (fx* lanes rounds) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (let* ((p1 (fiber-pipe))
+                            (p2 (fiber-pipe))
+                            (r1 (car p1)) (w1 (cdr p1))
+                            (r2 (car p2)) (w2 (cdr p2))
+                            (base (fx* lane rounds)))
+                       (with-finally
+                        (lambda ()
+                          (with-nursery
+                           (lambda (pn)
+                             (fiber-spawn
+                              (lambda ()
+                                (let ((buf (make-u8vector msg-len 0)))
+                                  (let rlp ((i 0))
+                                    (if (fx< i rounds)
+                                        (begin
+                                          (fd-read-exact! r1 buf msg-len)
+                                          (u8vector-set! buf 0 (fxand (fx+ (u8vector-ref buf 0) 1) 255))
+                                          (fd-write-all! w2 buf msg-len)
+                                          (rlp (fx+ i 1)))))))
+                              pn)
+                             (fiber-spawn
+                              (lambda ()
+                                (let ((tx (make-u8vector msg-len 0))
+                                      (rx (make-u8vector msg-len 0)))
+                                  (let fill ((i 0))
+                                    (if (fx< i msg-len)
+                                        (begin
+                                          (u8vector-set! tx i (fxand (fx+ lane i) 255))
+                                          (fill (fx+ i 1)))))
+                                  (let ilp ((r 0))
+                                    (if (fx< r rounds)
+                                        (begin
+                                          (u8vector-set! tx 0 (fxand r 255))
+                                          (let ((rt0 (now-us)))
+                                            (fd-write-all! w1 tx msg-len)
+                                            (fd-read-exact! r2 rx msg-len)
+                                            (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                                          (ilp (fx+ r 1)))))))
+                              pn))))
+                        (lambda ()
+                          (fiber-fd-close! r1)
+                          (fiber-fd-close! w1)
+                          (fiber-fd-close! r2)
+                          (fiber-fd-close! w2)))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_pipe_pingpong" w (* lanes rounds) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7c. ht_async_tcp_fanout_128 (1:1 match with Rust tokio::net 128 conns x 100 256B RPCs)
+
+(define (bench-ht-async-tcp-fanout-128 w)
+  (let* ((conns 128)
+         (rpcs 100)
+         (msg-len 256)
+         (samples (make-vector (fx* conns rpcs) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "127.0.0.1" 0
+        (lambda (listener)
+          (let ((port (fiber-tcp-listener-port listener)))
+            (with-nursery
+             (lambda (n)
+               (fiber-spawn
+                (lambda ()
+                  (with-nursery
+                   (lambda (sn)
+                     (let alp ((i 0))
+                       (if (fx< i conns)
+                           (let ((conn (fiber-tcp-accept! listener)))
+                             (fiber-spawn
+                              (lambda ()
+                                (with-fiber-tcp-stream
+                                 conn
+                                 (lambda (s)
+                                   (let ((buf (make-u8vector msg-len 0)))
+                                     (let elp ()
+                                       (if (tcp-read-exact! s buf msg-len)
+                                           (begin
+                                             (fiber-tcp-write-all! s buf 0 msg-len)
+                                             (elp))))))))
+                              sn)
+                             (alp (fx+ i 1))))))))
+                n)
+               (let clp ((cid 0))
+                 (if (fx< cid conns)
+                     (begin
+                       (fiber-spawn
+                        (lambda ()
+                          (with-fiber-tcp-stream
+                           (fiber-tcp-connect! "127.0.0.1" port)
+                           (lambda (s)
+                             (let ((tx (make-u8vector msg-len 0))
+                                   (rx (make-u8vector msg-len 0))
+                                   (base (fx* cid rpcs)))
+                               (let fill ((i 0))
+                                 (if (fx< i msg-len)
+                                     (begin
+                                       (u8vector-set! tx i (fxand (fx+ cid i) 255))
+                                       (fill (fx+ i 1)))))
+                               (let rlp ((r 0))
+                                 (if (fx< r rpcs)
+                                     (begin
+                                       (u8vector-set! tx 0 (fxand r 255))
+                                       (let ((rt0 (now-us)))
+                                         (fiber-tcp-write-all! s tx 0 msg-len)
+                                         (tcp-read-exact! s rx msg-len)
+                                         (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                                       (rlp (fx+ r 1)))))))))
+                        n)
+                       (clp (fx+ cid 1)))))))))
+        256))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_tcp_fanout_128" w (* conns rpcs) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7d. ht_async_tcp_select_mux (1:1 match with Rust 8 lanes x 4-socket tokio::select!)
+
+(define (bench-ht-async-tcp-select-mux w)
+  (let* ((lanes 8)
+         (msgs-per-sock 50)
+         (msg-len 64)
+         (target-bytes (fx* 4 (fx* msgs-per-sock msg-len)))
+         (samples (make-vector lanes 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (with-fiber-tcp-listener
+                      "127.0.0.1" 0
+                      (lambda (listener)
+                        (let ((port (fiber-tcp-listener-port listener)))
+                          (with-nursery
+                           (lambda (ln)
+                             (let slp ((sidx 0))
+                               (if (fx< sidx 4)
+                                   (begin
+                                     (fiber-spawn
+                                      (lambda ()
+                                        (with-fiber-tcp-stream
+                                         (fiber-tcp-connect! "127.0.0.1" port)
+                                         (lambda (s)
+                                           (let ((msg (make-u8vector msg-len 0)))
+                                             (let fill ((i 0))
+                                               (if (fx< i msg-len)
+                                                   (begin
+                                                     (u8vector-set! msg i (fxand (fx+ lane (fx+ sidx i)) 255))
+                                                     (fill (fx+ i 1)))))
+                                             (let mlp ((m 0))
+                                               (if (fx< m msgs-per-sock)
+                                                   (begin
+                                                     (u8vector-set! msg 0 (fxand m 255))
+                                                     (fiber-tcp-write-all! s msg 0 msg-len)
+                                                     (fiber-yield)
+                                                     (mlp (fx+ m 1)))))))))
+                                      ln)
+                                     (slp (fx+ sidx 1)))))
+                             (let* ((s0s (fiber-tcp-accept! listener))
+                                    (s1s (fiber-tcp-accept! listener))
+                                    (s2s (fiber-tcp-accept! listener))
+                                    (s3s (fiber-tcp-accept! listener)))
+                               (with-finally
+                                (lambda ()
+                                  (let ((lt0 (now-us))
+                                        (active (list (cons 'recv s0s)
+                                                      (cons 'recv s1s)
+                                                      (cons 'recv s2s)
+                                                      (cons 'recv s3s))))
+                                    (let rlp ((got 0) (ops active))
+                                      (if (and (fx< got target-bytes) (pair? ops))
+                                          (call-with-values
+                                           (lambda () (fiber-select-ops ops))
+                                           (lambda (idx chunk)
+                                             (if (eof-object? chunk)
+                                                 (let rm ((xs ops) (i 0) (acc '()))
+                                                   (if (null? xs)
+                                                       (rlp got (reverse acc))
+                                                       (if (fx= i idx)
+                                                           (rm (cdr xs) (fx+ i 1) acc)
+                                                           (rm (cdr xs) (fx+ i 1) (cons (car xs) acc)))))
+                                                 (rlp (fx+ got (u8vector-length chunk)) ops))))
+                                          (begin
+                                            (if (not (fx= got target-bytes))
+                                                (error "tcp select mux bytes mismatch" got target-bytes))
+                                            (vector-set! samples lane (fx- (now-us) lt0)))))))
+                                (lambda ()
+                                  (fiber-tcp-close! s0s)
+                                  (fiber-tcp-close! s1s)
+                                  (fiber-tcp-close! s2s)
+                                  (fiber-tcp-close! s3s))))))))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_tcp_select_mux" w (* lanes 4 msgs-per-sock) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
 ;;; 8. ht_spawn_blocking_4k (1:1 match with Rust tokio::task::spawn_blocking 64x64)
 
 (define (bench-ht-spawn-blocking-4k w)
@@ -633,6 +882,12 @@
 (bench-ht-async-tcp-echo workers)
 (##gc)
 (bench-ht-async-tcp-stream workers)
+(##gc)
+(bench-ht-async-pipe-pingpong workers)
+(##gc)
+(bench-ht-async-tcp-fanout-128 workers)
+(##gc)
+(bench-ht-async-tcp-select-mux workers)
 (##gc)
 (bench-ht-spawn-blocking-4k workers)
 (##gc)

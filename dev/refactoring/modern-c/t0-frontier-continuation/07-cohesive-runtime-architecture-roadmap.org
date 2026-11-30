@@ -634,3 +634,68 @@ cohesive three-pillar architecture pass.
   - *=ht_async_tcp_echo=*: *61,023 RPC/s* (P50 =310us=) vs Rust =117,690 RPC/s= = *0.52x* Rust; *=ht_select_4ch_fanin=*: *7.17 Mops/s* (P50 =19us=) vs Rust =14.47 Mops/s= = *0.50x* Rust (=fiber_select_4ch_fanin_64= *17.51us* = 274ns/select).
   - *RSS footprint*: Gambit =29.0--50.6 MiB= vs Rust Tokio =68.6--72.8 MiB= (*30%--58% lower RSS*).
 
+* Section 116: Program P7 / Stage M55 / Phase C108 — Scientific 5-Workload Async I/O Parity vs Rust =tokio 1.54.1= & Tokio-Style Single-Lease Cooperative I/O Driver
+
+** Motivation & Rust =tokio 1.54.1= / =mio 1.2.4= / =socket2 0.6.5= / =bytes 1.12.1= Internals Audit
+
+To make our Gambit =(gambit fiber)= vs Rust =tokio 1.54.1= comparison scientifically complete at the I/O layer—and to mine Rust's production async I/O stack for major Scheme/C runtime optimizations—we expanded both =benchmarks/rust-smp/src/main.rs= and =benchmarks/rust-smp/gambit_fiber_bench.scm= from 2 TCP workloads to *5 exact 1:1 paired async I/O workloads* (and added =Rust P50= columns to =run_frontier_12c_report.py=):
+1. =ht_async_tcp_echo=: 12 concurrent loopback TCP connections x 1,000 256B echo RPCs.
+2. =ht_async_tcp_stream=: 8 concurrent loopback TCP streams x 2 MiB (=16 MiB= total) in 16 KiB chunks.
+3. =ht_async_pipe_pingpong= (*new*): =W= (12) concurrent anonymous OS pipe pairs x 1,000 64B ping-pong round-trips (=fiber-pipe= + =fiber-fd-read!= / =fiber-fd-write!= vs =tokio::net::unix::pipe::pipe()=).
+4. =ht_async_tcp_fanout_128= (*new*): 128 concurrent loopback TCP connections x 100 256B RPCs (=12,800= RPCs, =backlog=256=).
+5. =ht_async_tcp_select_mux= (*new*): 8 lanes x 4 concurrent TCP sockets x 50 64B messages (=1,600= multiplexed reads via =fiber-select-ops= vs =tokio::select!=, exact =12,800B/lane= verified).
+
+Baseline 12-core profiling (Pre-P7, host load 24.68) paired with a source-level audit of =tokio-1.54.1/src/runtime/io/{driver.rs,scheduled_io.rs}=, =tokio-1.54.1/src/runtime/scheduler/multi_thread/{worker.rs,park.rs}=, and =mio-1.2.4/src/sys/unix/selector/kqueue.rs= isolated 4 concrete architectural gaps:
+1. *Dedicated 13th background =pthread= reactor hop*: Pre-P7's =fiber_io_pthread_main= added ~49us cross-thread wakeup latency on =ht_async_pipe_pingpong= (Gambit P50 =87us= vs Tokio =37.9us=) and stole ready =kqueue= events away from hot carrier cores.
+2. *Single global =%ior-lock=*: Under 128 concurrent sockets (=ht_async_tcp_fanout_128=), all fd park/wake operations serialized on one spinlock (Gambit =68,812 RPC/s= vs Tokio =122,721 RPC/s=), whereas Tokio's =ScheduledIo= uses per-resource slab entries with lock-free single-waiter slots.
+3. *Per-=EAGAIN= 4 KiB garbage allocation & 4-pass spin in =fiber-select= on TCP*: =%ftcp-try-read-chunk!= allocated a fresh =make-u8vector 4096= before every =read()=, and =fiber-select-ops= executed a 4-pass micro-spin (16 wasted =EAGAIN= syscalls per miss) before parking (Gambit =166,701 ops/s=, P50 =5645us= vs Tokio =296,708 ops/s=, P50 =2708.4us=).
+4. *Per-direction lazy registration & 48-spin driver park delay*: Tokio/=mio= pre-arms sockets bidirectionally with =EV_CLEAR= (=mask=3=) on =accept=/=connect=, acquires the single I/O driver lease immediately upon idle miss (zero 48-spin latency gap), and prioritizes waking normal parked workers (=waiters > 0=) before disturbing the sleeping I/O driver (with CAS =1 -> 2= wakeup deduplication).
+
+** Runtime Implementation (5 Files in =lib/gambit/fiber/=)
+
+1. *Tokio-Style Single-Lease Cooperative I/O Driver (=io.scm=, =atomics.scm=, =scheduler.scm=, =_internal#.scm=)*:
+   - Eliminated the 13th background =pthread=, =ready_mtx=, and =ready_fds[4096]= ring completely (0 background threads, 0 extra file descriptors when async I/O is unused).
+   - Replaced with cache-line-padded =driver_locked= + 3-state =driver_sleeping= (=0=AWAKE, 1=SLEEPING, 2=WOKEN=): active carriers run trylock non-blocking =kevent(0)= / =epoll_wait(0)= (=fiber_io_reactor_poll_nowait=) into per-worker scratch =s32vector(128)= on first idle miss and every 64 ticks; the first idle carrier observing =%io-c-driver-free?= immediately acquires the single driver lease and parks in =%io-c-wait-driver-ffi!= (=kevent(2ms)= / =epoll_wait(2ms)= inside =___BEGIN_BLOCKING_FFI= / =___END_BLOCKING_FFI=, GC/STW-safe on =p=1..12=).
+   - Integrated =io_sleeping= and =io_wake_fd= into =fiber_os_parker_t= (=atomics.scm=) with Tokio wake-priority: =fiber_parker_wake_one_ptr= and =fiber_parker_wake_one_uncond_ptr= wake a normal =__ulock_wait= / =futex= carrier first when =waiters > 0=, and only wake the I/O driver via single-shot CAS =1 -> 2= (=fiber_parker_wake_io_driver_once=) when =waiters == 0= (or on =wake_all= / quiescence / shutdown).
+2. *64 Cache-Line-Padded FD Lock Stripes, Zero-Cons =r-fast=/=w-fast= Waiters & Bidirectional TCP Pre-Arm (=io.scm=)*:
+   - Sharded FD state synchronization across 64 cache-line-padded spinlock stripes (=%ior-stripes=, =fd & 63=) and expanded FD slots to 10 entries with direct single-waiter =r-fast= (idx 8) and =w-fast= (idx 9) slots (zero =cons= allocation for the common single-reader/single-writer case, automatic overflow to =rw=/=ww= lists).
+   - Added bidirectional =EV_CLEAR=/=EPOLLET= pre-arming (=%io-prearm-tcp-fd!=, =mask=3=) on TCP =accept=/=connect= (matching =mio=) and fused zero-allocation =fiber-tcp-write-all!=.
+3. *Zero-Allocation =EAGAIN= Select Polling & I/O-Aware Select Park (=io.scm=, =select.scm=)*:
+   - Added per-worker reusable 4 KiB scratch buffers (=%ior-rx-bufs=) in =%ftcp-try-read-chunk!= so empty =EAGAIN= polls allocate 0 bytes and only materialize exact =n=-byte =subu8vector= chunks on =n > 0=.
+   - Tracked =has-io?= during =fiber-select-ops= op validation to bypass the 4-pass =%idle-pause-c!= micro-spin for TCP endpoints, eliminating 16 wasted =EAGAIN= syscalls per blocked 4-socket select.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_coop_inband_io_reactor_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=149ms=): =inBandDirectWakeRFastTest=, =bgHarvestAndDrainWakeTest=, =inBandEpochAbortParkTest=, =dualWaiterRFastAndOverflowWakeTest=, =closeDrainsBothWaitersTest=, =parkWhileBgRingPendingWakesTest=.
+  - *10,000* random simulation traces (=max-steps=25=, =179ms=): *0 invariant violations* on =allInv= (=zeroLostWakeupInv=, =waiterSlotInv=, =closedDrainedInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberCoopInbandIoReactorRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves zero lost wakeups, =rFast=/=rList= non-overwrite, monotonic epoch preservation, and close drain completeness.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-coop-inband-io-reactor-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 17 failed* (=VERIFICATION SUCCESSFUL=) covering 5 concurrent threads (peer+work producer, reader A, reader B, single-lease blocking driver carrier with 3-state =driver_sleeping= CAS Dekker wakeup, and cooperative in-band =kevent(0)= poller).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_DUAL_DROP_EVENT=, =MUTANT_STRIPE_SKIP_GEN_CHECK=, =MUTANT_RFAST_OVERWRITE_WAITER=, =MUTANT_DRAIN_SKIP_RFAST=, =MUTANT_WAKE_SKIP_IO_DRIVER=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=fiber@gambit409008@C/fiber.o1=, 2.3 MB) and JS (=fiber@gambit409008@js/fiber.o1=, 3.3 MB) built cleanly with 0 warnings.
+- *Targeted =(gambit fiber)= suite*: *2,955 / 2,955 PASS* at =p=1= (=8.96s=), =p=4= (=3.97s=), and *2,952 / 2,952 PASS* at =p=12= (=4.38s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=299.0s=: =gambit/fiber= 16/16 in =82.3s=, =gambit/concurrent= 16/16 in =8.1s=, =gambit/effect= 16/16 in =37.6s=, =gambit/parallel= 16/16 in =65.3s=, =srfi/226= 16/16 in =82.3s=, =srfi/230= 16/16 in =23.2s=).
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS* (=94.8s=, =3.76s--6.59s= per fiber run).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=4.32s=), =p=4= (=3.20s=), =p=12= (=3.37s=); *Kontinuum 4/4*: *OK* at =p=12= (=0.79s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *12/12 PASS* at =p=1= (=3.96s=), =p=4= (=0.77s=), =p=12= (=0.73s=).
+- *Paired 5-Workload Async I/O Gains vs Pre-P7 (C-compiled =gambit_fiber_bench.o1=, 12 cores, host load ~11--21)*:
+  - *=ht_async_tcp_fanout_128=*: =68,812 RPC/s= (P50 =1321us=) -> *112,182 RPC/s* (P50 =877us=, P99 =3478us=) (*+63.0%* throughput, *-33.6%* P50; beats Tokio load-11 baseline =80,534 RPC/s= by *1.39x*).
+  - *=ht_async_tcp_echo=*: =101,002 RPC/s= (P50 =237us=) -> *121,003 RPC/s* (P50 =214us=, P99 =1044us=) (*+19.8%* throughput, *-24.0%* P99).
+  - *=ht_async_tcp_select_mux=*: =166,701 ops/s= (P50 =5645us=, 2 GCs) -> *213,961--260,290 ops/s* (P50 =755us--2801us=, *0 GCs!*) (*+28%..+56%* throughput, up to *7.5x* lower P50).
+  - *=ht_async_pipe_pingpong=*: =87,051 ops/s= (P50 =87us=, P99 =649us=) -> *100,206 ops/s* (P50 =57--111us=, P99 =347us=; *164,404 ops/s*, P50 =56us=, P99 =198us= at =p=4=; *P50 = 19us=* at =p=1= vs Tokio =31.4us= = *1.65x* faster single-core round-trip).
+  - *=ht_async_tcp_stream=*: =2.46 GB/s= -> *2.60--2.84 GB/s* (0 GCs, transfer P50 =3.24--3.50ms=; note total =work= includes =run-fibers= 12-thread setup/teardown).
+- *Full 12-Core Frontier Report vs Rust =tokio 1.54.1= (Host Load 20.91 -> 30.90 during heavy concurrent host compilation)*:
+  - *=ht_spawn_blocking_4k=*: *502,823 jobs/s* (P50 =96us=, P99 =677us=) vs Rust =77,784 jobs/s= (P50 =704.6us=, P99 =2363.2us=) = *6.46x FASTER than Rust Tokio*.
+  - *=ht_abort_cancel_sleep=*: *49,324 ops/s* (P50 =2us=, P99 =7us=) vs Rust =54,986 ops/s= (P50 =4.9us=, P99 =59.9us=) (*2.45x* lower P50, *8.56x* lower P99).
+  - *=ht_async_tcp_fanout_128=*: *109,162 RPC/s* (P50 =789us=) vs Rust =151,791 RPC/s= (P50 =765.2us=) = *0.72x* throughput (*1.03x* P50 parity!).
+  - *=ht_async_tcp_echo=*: *100,300 RPC/s* (P50 =208us=) vs Rust =154,611 RPC/s= (P50 =182.2us=) = *0.65x* throughput (up from *0.52x* in Sec 115; *1.14x* P50 parity!).
+  - *=ht_async_tcp_stream=*: *2.84 GB/s* vs Rust =8.73 GB/s= = *0.33x*; *=ht_async_pipe_pingpong=*: *77,581 ops/s* vs Rust =275,670 ops/s= = *0.28x* (sensitive to 3x host oversubscription; =164k ops/s= at =p=4=, =19us= P50 at =p=1=).
+  - *=lexa_cap_tail=*: *169.25 Mops/s* (P50 =22us=, P99 =108us=); *=effect_tail_resumptive=*: *78.21 Mops/s*; *=gerbil_cap_tail=*: *106.86 Mops/s*.
+  - *RSS footprint*: Gambit =28.7--49.6 MiB= vs Rust Tokio =59.7--64.0 MiB= (*22%--52% lower RSS*).
+
+

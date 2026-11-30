@@ -1265,6 +1265,236 @@ fn measure_ht_async_tcp_stream(rt: &tokio::runtime::Runtime) -> RunSample {
 }
 
 // ---------------------------------------------------------------------------
+// 16b. ht_async_pipe_pingpong — W concurrent OS pipe pairs x 1000 64B round-trips
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_pipe_pingpong(rt: &tokio::runtime::Runtime, workers: usize) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::unix::pipe;
+
+    const ROUNDS: usize = 1000;
+    const MSG_LEN: usize = 64;
+    let lanes = workers.max(1);
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut hs = Vec::with_capacity(lanes);
+            for lane in 0..lanes {
+                hs.push(tokio::spawn(async move {
+                    let (mut tx1, mut rx1) = pipe::pipe().expect("pipe1");
+                    let (mut tx2, mut rx2) = pipe::pipe().expect("pipe2");
+                    let resp = tokio::spawn(async move {
+                        let mut buf = [0u8; MSG_LEN];
+                        for _ in 0..ROUNDS {
+                            rx1.read_exact(&mut buf).await.expect("pipe rx1");
+                            buf[0] = buf[0].wrapping_add(1);
+                            tx2.write_all(&buf).await.expect("pipe tx2");
+                        }
+                    });
+                    let mut tx = [0u8; MSG_LEN];
+                    let mut rx = [0u8; MSG_LEN];
+                    for i in 0..MSG_LEN {
+                        tx[i] = ((lane + i) & 0xff) as u8;
+                    }
+                    let mut lats = Vec::with_capacity(ROUNDS);
+                    let mut acc = 0u64;
+                    for r in 0..ROUNDS {
+                        tx[0] = (r & 0xff) as u8;
+                        let t0 = Instant::now();
+                        tx1.write_all(&tx).await.expect("pipe tx1");
+                        rx2.read_exact(&mut rx).await.expect("pipe rx2");
+                        lats.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                        acc = acc.wrapping_add(rx[0] as u64);
+                    }
+                    let _ = resp.await;
+                    (acc, lats)
+                }));
+            }
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(lanes * ROUNDS);
+            for h in hs {
+                let (a, mut l) = h.await.expect("pipe lane join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let total_ops = (lanes * ROUNDS) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 16c. ht_async_tcp_fanout_128 — 128 concurrent loopback TCP conns x 100 256B RPCs
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_tcp_fanout_128(rt: &tokio::runtime::Runtime) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const CONNS: usize = 128;
+    const RPCS_PER_CONN: usize = 100;
+    const MSG_LEN: usize = 256;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("fanout bind");
+            let addr = listener.local_addr().expect("fanout addr");
+
+            let srv = tokio::spawn(async move {
+                let mut srv_hs = Vec::with_capacity(CONNS);
+                for _ in 0..CONNS {
+                    let (mut sock, _) = listener.accept().await.expect("fanout accept");
+                    let _ = sock.set_nodelay(true);
+                    srv_hs.push(tokio::spawn(async move {
+                        let mut buf = [0u8; MSG_LEN];
+                        loop {
+                            if sock.read_exact(&mut buf).await.is_err() {
+                                break;
+                            }
+                            if sock.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for h in srv_hs {
+                    let _ = h.await;
+                }
+            });
+
+            let mut cli_hs = Vec::with_capacity(CONNS);
+            for cid in 0..CONNS {
+                cli_hs.push(tokio::spawn(async move {
+                    let mut sock = TcpStream::connect(addr).await.expect("fanout connect");
+                    let _ = sock.set_nodelay(true);
+                    let mut tx = [0u8; MSG_LEN];
+                    let mut rx = [0u8; MSG_LEN];
+                    for i in 0..MSG_LEN {
+                        tx[i] = ((cid + i) & 0xff) as u8;
+                    }
+                    let mut lats = Vec::with_capacity(RPCS_PER_CONN);
+                    let mut acc = 0u64;
+                    for r in 0..RPCS_PER_CONN {
+                        tx[0] = (r & 0xff) as u8;
+                        let t0 = Instant::now();
+                        sock.write_all(&tx).await.expect("fanout write_all");
+                        sock.read_exact(&mut rx).await.expect("fanout read_exact");
+                        lats.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                        acc = acc.wrapping_add(rx[0] as u64);
+                    }
+                    (acc, lats)
+                }));
+            }
+
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(CONNS * RPCS_PER_CONN);
+            for h in cli_hs {
+                let (a, mut l) = h.await.expect("fanout cli join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let _ = srv.await;
+            let total_ops = (CONNS * RPCS_PER_CONN) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 16d. ht_async_tcp_select_mux — 8 lanes x 4-socket tokio::select! multiplexing
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_tcp_select_mux(rt: &tokio::runtime::Runtime) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const LANES: usize = 8;
+    const MSGS_PER_SOCK: usize = 50;
+    const MSG_LEN: usize = 64;
+    const TARGET_BYTES_PER_LANE: usize = 4 * MSGS_PER_SOCK * MSG_LEN;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut lane_hs = Vec::with_capacity(LANES);
+            for lane in 0..LANES {
+                lane_hs.push(tokio::spawn(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.expect("mux bind");
+                    let addr = listener.local_addr().expect("mux addr");
+
+                    let mut senders = Vec::with_capacity(4);
+                    for sidx in 0..4 {
+                        senders.push(tokio::spawn(async move {
+                            let mut sock = TcpStream::connect(addr).await.expect("mux connect");
+                            let _ = sock.set_nodelay(true);
+                            let mut msg = [0u8; MSG_LEN];
+                            for i in 0..MSG_LEN {
+                                msg[i] = ((lane + sidx + i) & 0xff) as u8;
+                            }
+                            for m in 0..MSGS_PER_SOCK {
+                                msg[0] = (m & 0xff) as u8;
+                                sock.write_all(&msg).await.expect("mux write");
+                                tokio::task::yield_now().await;
+                            }
+                            let _ = sock.shutdown().await;
+                        }));
+                    }
+
+                    let (mut s0, _) = listener.accept().await.expect("acc0");
+                    let (mut s1, _) = listener.accept().await.expect("acc1");
+                    let (mut s2, _) = listener.accept().await.expect("acc2");
+                    let (mut s3, _) = listener.accept().await.expect("acc3");
+                    let _ = s0.set_nodelay(true);
+                    let _ = s1.set_nodelay(true);
+                    let _ = s2.set_nodelay(true);
+                    let _ = s3.set_nodelay(true);
+
+                    let mut b0 = [0u8; 4096];
+                    let mut b1 = [0u8; 4096];
+                    let mut b2 = [0u8; 4096];
+                    let mut b3 = [0u8; 4096];
+                    let (mut d0, mut d1, mut d2, mut d3) = (false, false, false, false);
+                    let mut got = 0usize;
+                    let mut acc = 0u64;
+                    let t0 = Instant::now();
+                    while got < TARGET_BYTES_PER_LANE {
+                        tokio::select! {
+                            Ok(n) = s0.read(&mut b0), if !d0 => {
+                                if n == 0 { d0 = true; } else { got += n; acc = acc.wrapping_add(b0[0] as u64); }
+                            }
+                            Ok(n) = s1.read(&mut b1), if !d1 => {
+                                if n == 0 { d1 = true; } else { got += n; acc = acc.wrapping_add(b1[0] as u64); }
+                            }
+                            Ok(n) = s2.read(&mut b2), if !d2 => {
+                                if n == 0 { d2 = true; } else { got += n; acc = acc.wrapping_add(b2[0] as u64); }
+                            }
+                            Ok(n) = s3.read(&mut b3), if !d3 => {
+                                if n == 0 { d3 = true; } else { got += n; acc = acc.wrapping_add(b3[0] as u64); }
+                            }
+                            else => break,
+                        }
+                    }
+                    let lat = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                    for sh in senders {
+                        let _ = sh.await;
+                    }
+                    assert_eq!(got, TARGET_BYTES_PER_LANE);
+                    (acc, lat)
+                }));
+            }
+            let mut total_acc = 0u64;
+            let mut lats = Vec::with_capacity(LANES);
+            for h in lane_hs {
+                let (a, l) = h.await.expect("mux lane join");
+                total_acc = total_acc.wrapping_add(a);
+                lats.push(l);
+            }
+            let total_ops = (LANES * 4 * MSGS_PER_SOCK) as u64;
+            (total_acc, total_ops, lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 17. ht_spawn_blocking_4k — 64 batches x 64 tokio::task::spawn_blocking jobs
 // ---------------------------------------------------------------------------
 
@@ -1401,6 +1631,9 @@ fn main() {
         "ht_select_4ch_fanin",
         "ht_async_tcp_echo",
         "ht_async_tcp_stream",
+        "ht_async_pipe_pingpong",
+        "ht_async_tcp_fanout_128",
+        "ht_async_tcp_select_mux",
         "ht_spawn_blocking_4k",
         "ht_sem_fast",
         "ht_abort_cancel_sleep",
@@ -1481,6 +1714,15 @@ fn main() {
                 "ht_async_tcp_stream" => {
                     let _ = measure_ht_async_tcp_stream(&rt);
                 }
+                "ht_async_pipe_pingpong" => {
+                    let _ = measure_ht_async_pipe_pingpong(&rt, args.workers.min(2));
+                }
+                "ht_async_tcp_fanout_128" => {
+                    let _ = measure_ht_async_tcp_fanout_128(&rt);
+                }
+                "ht_async_tcp_select_mux" => {
+                    let _ = measure_ht_async_tcp_select_mux(&rt);
+                }
                 "ht_spawn_blocking_4k" => {
                     let _ = measure_ht_spawn_blocking_4k(&rt);
                 }
@@ -1517,6 +1759,9 @@ fn main() {
                     "ht_select_4ch_fanin" => measure_ht_select_4ch_fanin(&rt, args.workers),
                     "ht_async_tcp_echo" => measure_ht_async_tcp_echo(&rt),
                     "ht_async_tcp_stream" => measure_ht_async_tcp_stream(&rt),
+                    "ht_async_pipe_pingpong" => measure_ht_async_pipe_pingpong(&rt, args.workers),
+                    "ht_async_tcp_fanout_128" => measure_ht_async_tcp_fanout_128(&rt),
+                    "ht_async_tcp_select_mux" => measure_ht_async_tcp_select_mux(&rt),
                     "ht_spawn_blocking_4k" => measure_ht_spawn_blocking_4k(&rt),
                     "ht_sem_fast" => measure_ht_sem_fast(&rt, args.workers),
                     "ht_abort_cancel_sleep" => measure_ht_abort_cancel_sleep(&rt),
