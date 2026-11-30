@@ -1563,3 +1563,52 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
 - *Full 6-suite SMP matrix (on newly rebuilt modular =gsi=)*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
 - *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
 - *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+
+
+* Section 98: Stage M37 (Phase C90) — Lock-Free Unbounded MPSC/MPMC Channel (=fiber-unbounded-channel=, =unbounded.scm=) & Direct Zero-Channel Timed =fiber-await-timeout= / =fiber-promise-await-timeout=
+:PROPERTIES:
+:CUSTOM_ID: sec-98-stage-m37-unbounded-channel-and-direct-timed-await
+:END:
+
+** 98.1 Three-Layer Formal Verification (Quint + Lean 4 + CBMC)
+
+- *Quint specification*: [[file:../models/quint/fiber_unbounded_channel_and_timed_await_smp.qnt][fiber_unbounded_channel_and_timed_await_smp.qnt]]
+  - Proves linearizable in-flight =close!= safety (=inv_uch_no_eof_before_admitted_item=), Dekker =seq_cst= no-lost-wakeup (=inv_uch_no_lost_wakeup=), exact admitted-item length conservation (=inv_uch_len_conservation=), direct timed await single-wake exclusivity (=inv_task_no_double_wake=), and stale-waiter cleanup (=inv_task_no_stale_waiter=).
+  - *5/5* deterministic Quint tests passing (90 ms) + *10,000* random simulation traces (152 ms at 65,789 traces/s) with *0 violations*.
+- *Lean 4 mechanized refinement proof*: [[file:../models/lean4/FiberUnboundedChannelAndTimedAwaitRefinement.lean][FiberUnboundedChannelAndTimedAwaitRefinement.lean]]
+  - Compiles cleanly (=exit 0=, *0 warnings*, *0 =sorry=*).
+- *CBMC PSO concurrent harness*: [[file:../../../../verification/cbmc/fiber-unbounded-channel-and-timed-await-smp/harness.c][harness.c]]
+  - Clean run (=cbmc --mm pso=): *0 of 20 failed* (=VERIFICATION SUCCESSFUL=).
+  - *4/4* adversarial negative mutants caught (=1 of 20 failed= each):
+    1. =-DMUTANT_UCH_EOF_WITH_INFLIGHT= (premature =#!eof= while admitted producer is in-flight).
+    2. =-DMUTANT_UCH_SKIP_DEKKER_WAKE= (lost wakeup when producer omits Dekker =rx_wait= check).
+    3. =-DMUTANT_AWAIT_TO_DOUBLE_WAKE= (double wake when completion races timer without atomic =CAS(1 -> 2)=).
+    4. =-DMUTANT_AWAIT_TO_STALE_WAITER_BLOCKS_NEXT= (stale timed-out waiter left in =waiter-fk= blocking subsequent direct waiter).
+
+** 98.2 Runtime Design & Modular Implementation
+
+- *Shared 5-state timed waiter entry protocol* (=vendor/gambit/lib/gambit/fiber/timer.scm=):
+  - Added =%timed-entry-claim!= and =%timed-entry-timeout!= operating on 3-word entries =#(est fk timeout-val)= (=0=ARMING, 1=PARKED, 2=WOKEN, 3=EARLY_WOKEN, 4=TIMED_OUT=) with ='timed-entry= dispatch in =%timer-fire-node!=, eliminating payload collisions with =#f= or =#!eof=.
+- *Lock-free unbounded MPSC/MPMC channel* (=vendor/gambit/lib/gambit/fiber/unbounded.scm=, wired in =fiber.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=, =makefile=):
+  - Exports 10 procedures: =make-fiber-unbounded-channel=, =fiber-unbounded-channel?=, =fiber-unbounded-send!=, =fiber-unbounded-try-recv!=, =fiber-unbounded-recv!=, =fiber-unbounded-recv-timeout!=, =fiber-unbounded-close!=, =fiber-unbounded-closed?=, =fiber-unbounded-len=, and =fiber-unbounded-empty?=.
+  - Combines =(gambit concurrent)= 448-slot 16-way cache-line-permuted FAA segmented =lf-queue= with a 128B-padded packed state word =(len << 2) | (rx_wait << 1) | closed=.
+  - =fiber-unbounded-send!= atomically admits while =closed == 0=, enqueues into =lf-queue=, executes =%seq-cst-fence!= (paired with =CAS_seq= on =rx_wait=), and wakes a live parked receiver only when bit 1 is set (0 spinlock acquisition on uncontended bursts).
+  - =fiber-unbounded-try-recv!= / =recv!= / =recv-timeout!= use =lf-queue-try-dequeue-or!= with a private sentinel so =#f= and =#!eof= payloads require zero boxing, never return =#!eof= while =len > 0= (admitted in-flight items), and broadcast remaining parked receivers via =%uch-wake-all-receivers!= when the final item drains after close (=prev_closed == 1 && prev_len == 1=).
+- *Direct zero-channel timed =fiber-await-timeout= & =fiber-promise-await-timeout=* (=vendor/gambit/lib/gambit/fiber/sync.scm=):
+  - Single-waiter timed awaits install a 5-state =#(est fk #f)= entry directly into =waiter-fk= (zero =done-ch= channel allocation, zero =fiber-select= allocation), arming a sharded per-worker timer and cleaning up stale =waiter-fk= entries under lock on timeout so subsequent single waiters retain the zero-channel fast path.
+  - Multi-waiter concurrent timed/untimed callers seamlessly materialize =done-ch= and fall back to =fiber-select= with remaining budget while =%ftask-complete!= / =%fprom-complete!= wake both direct =waiter-fk= (untimed =%fiber-k= or 5-state timed entry) and broadcast =done-ch=.
+
+** 98.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*1,624/1,624*, covering multi-segment >448-item FIFO order, =#f= payloads, post-close full drain, timed receive & stale waiter cleanup, 8-producer x 4-consumer 4,000-item MPMC stress, 40-round concurrent in-flight =send!= + =close!= + 4-receiver drain conservation, sequential direct timed await cleanup, 6-waiter mixed timed/untimed broadcast, and 100-promise concurrent timed race stress).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,8} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x gambit/concurrent=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) *3/3 OK* + Kontinuum *4/4* witness (*p=12*) =(#t #t #t #t)=.
+- *Stage M37 Native Compiled =.o1= Benchmarks (Apple M2 Pro, 12 cores)*:
+  - *=fiber-unbounded-send!= lock-free producer burst*: *19.61 Mops/s* (=w=1=, 51 ns/op) -> *73.47 Mops/s* (=w=12=, 2.4M sends in 32.7 ms).
+  - *=fiber-unbounded-send!= + =fiber-unbounded-try-recv!= round-trip*: *12.80 Mops/s* (=w=1=, 78 ns/pair) -> *26.88 Mops/s* (=w=12=, 2.4M pairs in 89.3 ms).
+  - *=fiber-unbounded-len= wait-free shared read*: *49.28 Mops/s* (=w=1=, 20 ns/op) -> *161.32 Mops/s* (=w=12=, 6.0M reads in 37.2 ms).
+  - *Direct zero-channel =fiber-promise-await-timeout= vs pre-M37 =fiber-select= baseline (parked + woken)*: *0.63 Mops/s* vs *0.35 Mops/s* (*1.80x* speedup at =w=1=); *0.85 Mops/s* vs *0.21 Mops/s* (*4.05x* speedup at =w=12=, 240k timed awaits in 282.7 ms vs 1,132.7 ms).
+  - *Direct zero-channel =fiber-await-timeout= (full =fiber-async= + =fiber-yield= + timed park + wake)*: *0.60 Mops/s* (=w=1=) -> *0.63 Mops/s* (=w=12=).
