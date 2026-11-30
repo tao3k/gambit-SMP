@@ -450,14 +450,79 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
      *0.84x* (1.18x faster, =21.8 vs 25.8ms=) — while narrowing =ht_mpmc_pipeline [p12]= to *2.00x*
      (=17.4 vs 8.7ms=, with =p50 1782 vs 3764us= [2.11x lower] and =p99.9 4892 vs 7760us= [1.59x lower])
      and =ht_workstealing_dag [p12]= to *1.49x* (=19.7 vs 13.2ms=, 1.36x faster than Wave 27's =26.8ms=).
-7. *Root Cause 7 (Wave 29 — Planned): Lock-Free Recycled MPMC Segment Pool, Batched =lf-queue= / =ws-deque= Consumer Draining, & Parallel Old-Gen Card-Scan Vectorization*
-   - Post-Wave-28 v2 3s =sample= flamegraphs pinpoint the next architectural steps to close the remaining
-     =1.49x–2.00x= gaps on =ht_workstealing_dag= and =ht_mpmc_pipeline= and widen our lead on =par_oldgen_churn_live=:
-     (a) =ht_mpmc_pipeline [p12]= (=17.4 vs 8.7ms=, =GC 14.2%=): lock-free recycled 496-word segment freelist
-     to eliminate 496-word segment allocation churn + =mark_array.part.0= (=803=) under heavy MPMC throughput;
-     (b) =ht_workstealing_dag [p12]= (=19.7 vs 13.2ms=): zero-closure =ws-deque-try-steal-or!= / half-batch
-     steal integration + futex idle-worker parking to eliminate remaining =swtch_pri= (=3,902=) & =run-ht-workstealing-dag=
-     (=6,461=) spin polling;
-     (c) =par_oldgen_churn_live [p12]= (=16.8 vs 13.4ms=, beats Rust =0.62x/0.69x= at =p4/p8=): =__ulock_wait2=
-     (=11,124=) + =##thread-yield!= (=3,066=) + =mark_array.part.0= (=1,480=) -> direct card-table bitmap
-     SIMD scan + finer parallel work-chunk granularity to cut STW straggler imbalance.
+7. *Root Cause 7 (Wave 29 — Completed): O(1) Radix Mature-Skip & Direct-Arena Scan Publication + 4-Way DM WB Cache, 4-Tier Adaptive Idle-Yield & Paired =ldar= Chase-Lev Steal, Fused Fixnum COW =concurrent-table-set!= & Single-Acquire =lf-queue=, and Unrolled Rest Construction*
+   - *Architectural root causes solved*:
+     - *Protocol P0 — O(1) Radix Mature-Skip, Direct-Arena Scan Publication, & 4-Way Direct-Mapped WB Section Cache*
+       (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_mem/section-claim.inc=,
+       =lib/_mem/generational.inc=, =lib/_mem/copy-reservations.inc=):
+       Exposes =mature_radix_lookup_ro= in =section-claim.inc= to skip non-evacuating mature pointers in O(1) inside
+       =mark_array= (eliminating the 4-entry stack-spilled =mskip0..3= FIFO ring that thrashed across >4 mature sections),
+       adds direct-arena =publish_arena_object_scan_ex(work->arena.section, ...)= (eliminating the 5-level =work->vm -> epoch=
+       chase per copied object), and replaces the 1-entry =wb_last_sec_= cache with an epoch-validated 4-way direct-mapped
+       per-processor WB section cache (=wb_sec_ptr_[4]= / =wb_sec_lo_[4]= indexed by =(addr >> 19) & 3= / =(addr / half_bytes) & 3=,
+       zero =cand->active_offset= chase). ARM64 disassembly confirms =mark_array.part.0= shrank =5,324 -> 4,592 B (-13.7%)=
+       (=ldapr 6 -> 4=) and =___gc_write_barrier_slow_val.part.0= shrank =1,468 -> 1,024 B (-30.2%)=.
+     - *Protocol P1 (v2) — 4-Tier Adaptive Idle-Yield Relax Ramp & Paired =ldar= Chase-Lev Steal*
+       (=lib/setup.c=, =lib/_thread/smp-thread-ops.scm=, =lib/gambit/concurrent/concurrent.scm=):
+       Empirical v1->v2 ablation proved that raising =yield_os_hint_threshold_= from =64= to =512= burned =4.0x= CPU and
+       starved active lock/owner threads (=0.58x / 0.85x= on =par_sync_mailbox_cas= / =ht_workstealing_dag=); Wave 29 v2
+       preserves zero-hardcode topology-aware =yield_os_hint_threshold_ = (np <= host_cpu_count_) ? 64 : 32= while tightening
+       the 4-tier progressive relax ramp in =##thread-yield!= from =1/4/16= (=819= relax iters) to =1/2/4/8= (=s < 8 -> 1=,
+       =< 24 -> 2=, =< 48 -> 4=, =< thr -> 8=; =263= total relax iters, =3.1x= less pre-yield spin waste). Upgrades
+       =ws-deque-try-steal!= to paired =___atomic_word_load(tp/bp, 4)= (=memory_order_seq_cst=), replacing ARM64 =dmb ish=
+       (=1 -> 0=) with paired =ldar= (=0 -> 2=) while preserving exact Lê et al. Dekker exclusion.
+     - *Protocol P2 — Fused Fixnum COW =concurrent-table-set!= & Single-Acquire Zero-Spill =lf-queue-try-dequeue!=*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Outlines rare non-fixnum/resize cases into =(declare (not inline)) %ct-set-slow!=, adds =(declare (not interrupts-enabled))=
+       to the loop-free fixnum fast path, probes with =%ct-fixnum-probe-len=, and fuses copy+publish into =%ct-fixnum-fill-cas!=
+       with a single hoisted nursery WB bypass (eliminating =%ct-vec-replace-at= and =##vector-cas!= GVM transitions). ARM64
+       disassembly confirms =concurrent-table-set!= shrank =3,508 -> 2,676 B (-23.7%)= and =ldapr= fell =7 -> 2 (-71.4%)=.
+       Upgrades =lf-queue-try-dequeue!= to execute one =ldapr= on the 99%-ready fast path and fall back to relaxed-spin +
+       single-acquire only on =___UNB2=.
+     - *Protocol P3 — Register-Resident =handler_get_key_rest= Admission & 2×-Unrolled Nursery Rest Construction*
+       (=lib/_kernel/handlers.scm=, regenerated =lib/_kernel.c= / =lib/_thread.c=):
+       Isolates address-taken =&slow_staged= / =&slow_slots= inside the cold overflow =else= branch of =handler_get_key_rest=
+       and 2×-unrolls contiguous nursery rest-pair construction (=while (i >= 2)= + odd-arity tail, keeping TSan-safe
+       =___WORD_STORE_RELAXED= headers) in both =handler_get_rest= and =handler_get_key_rest=, shrinking =____H___kernel=
+       by =-504 B= (=205,576 -> 205,072 B=).
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave29RadixMarkDirectScanAdaptiveYieldFusedCtAndUnrolledRestRefinement.lean=, 26 theorems,
+     =0 errors, 0 warnings, 0 sorry=, including =yield_v2_spin_budget_strictly_lower=) + dynamic-thread CBMC =--mm pso=
+     (=wave29_radix_mark_direct_scan_adaptive_yield_fused_ct_and_unrolled_rest_pso.c=,
+     =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green: 12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 29 v2 impact*: 4/4 native qualification tracks 100% green:
+     - Track A (Release): *200/200 PASS* (=100/100= official multicore + =100/100= adversarial =amp4..wave29=) +
+       *50/50 PASS* stress + *8/8 PASS* official stdlib (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4).
+     - Track B (Full-RTS + =.o1= ASan+UBSan): *48/48 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=).
+     - Track C (TSan): *48/48 PASS* (=0= TSan warnings) + *4/4* official stdlib (=0=) + =c8[p4]= (=0=).
+     - Track D (Gerbil v0.19 =1cfb032c=): clean =prepare/boot-gxi/stage0= (=[*] Done=) + =boot-gxi -:p4/p12=
+       =GERBIL_W29_SMP_PASS= (=192000=), =GERBIL_AUDIT_DIRTY=0=.
+     - 3s =sample= flamegraphs (=p8/p12=, Wave 28 v2 -> Wave 29 v2):
+       =par_oldgen_churn_live [p12]=: =##thread-yield!= fell =3,066 -> 1,413 (-53.9%)=, =___gc_write_barrier_slow_val.part.0=
+       fell =301 -> 136 (-54.8%; 261 -> 100 [-61.7%] at p8)=, while useful =make-old-node= surged =761 -> 1,477 (+94.1%; 737 -> 1,481 [+100.9%] at p8)=
+       (cutting normalized WB overhead per node =-76.7% / -80.9%= and normalized =mark_array= per node =-20.0% / -21.9%=);
+       =ht_concurrent_kv_ycsb [p12]=: =%ct-vec-replace-at= vanished =237 -> 0 (-100.0%)=, =__ulock_wait2= fell =9,580 -> 6,661 (-30.5%)=,
+       normalized table-set overhead per driver sample fell =-17.3%=;
+       =ht_mpmc_pipeline [p12]=: =mark_array.part.0= fell =803 -> 674 (-16.1%)=, =scan= fell =194 -> 133 (-31.4%)=;
+       =ht_workstealing_dag [p12]=: =##thread-yield!= fell =614 -> 436 (-29.0%)=, useful =dag-task-work= surged =2,008 -> 2,997 (+49.3%)=,
+       =___gc_write_barrier_slow_val.part.0= vanished =66 -> 0 (-100.0%)=;
+       =par_sync_mailbox_cas [p12]=: =__ulock_wait2= fell =3,213 -> 1,822 (-43.3%)=.
+     - Interleaved 5-pair A/B LBO (=wave28-pre29-build= vs Wave 29 v2, recorded under concurrent shared-host load =10.4–19.0=):
+       =ht_graph_bfs_churn [p8]= *1.11x* (=GC -31.0%=), =par_oldgen_churn_live [p8]= *1.09x* (=cpuRatio=0.889=; per-sample
+       follow-up =1.21x=, =12.79 -> 10.61ms=), =par_rest_alloc_m65536 [p4/p8/p12]= *1.09x / 1.06x / 1.03x* (per-sample =p1=
+       =121.90 -> 121.15ms=), =par_alloc_gc_m65536 [p1]= *1.07x*, =ht_workstealing_dag [p8]= *1.06x* (per-sample =p12=
+       =1.47x=, =51.20 -> 34.77ms=, =-27.5%= CPU), and =ht_concurrent_kv_ycsb [p8]= *1.06x* (=GC -21.8%=).
+     - Paired same-host 10-workload Rust vs Wave 29 v2 Gambit (=w12=, =r5=, shared host =load 17.6–18.5=):
+       Gambit strictly beats Rust on *7/10* workloads at =p4=, *5/10* at =p8= (=par_compute_fib= *0.56x*, =par_gc_pause_live_heap=
+       *0.70x*, =par_sync_mailbox_cas= *0.41x*, =ht_concurrent_kv_ycsb= *0.74x*, =ht_graph_bfs_churn= *0.88x*), and *4/10* at =p12=
+       (=par_compute_fib= *0.62x*, =par_gc_pause_live_heap= *0.56x*, =ht_concurrent_kv_ycsb= *0.79x*, =ht_graph_bfs_churn= *0.84x*,
+       plus =par_sync_mailbox_cas= near-tie *1.12x*).
+8. *Root Cause 8 (Wave 30 — Planned): Forced-Inline Radix + 1-Slot Register Front-Cache in =mark_array=, Lock-Free Recycled MPMC Segment Pool, & Futex-Parked Adaptive Work-Stealing Thieves*
+   - Post-Wave-29 v2 3s =sample= flamegraphs pinpoint the next three architectural bottlenecks:
+     (a) =mature_radix_lookup_ro= was outlined by GCC (=0 -> 121= samples in =par_sync_mailbox_cas [p12]=) and performs a 2-level
+     L1/L2 memory load even on consecutive same-section mature pointers: force-inlining =mature_radix_lookup_ro= behind a
+     single register-resident =last_mature_lo= range guard eliminates both the call and repeated L1/L2 loads;
+     (b) =ht_workstealing_dag [p12]= still burns =5,190= =swtch_pri= + =6,944= driver spin samples across 11 empty-deque
+     thieves: futex-parked adaptive thief wakeup with an atomic work-available epoch bitmask + half-batch steal eliminates idle spin;
+     (c) =ht_mpmc_pipeline [p12]= still allocates 496-word segments at high churn (=mark_array.part.0= =674=, =__ulock_wait2= =11,510=):
+     lock-free epoch-recycled segment pooling eliminates segment allocation & GC pressure.

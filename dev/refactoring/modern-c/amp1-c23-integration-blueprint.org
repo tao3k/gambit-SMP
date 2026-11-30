@@ -3775,3 +3775,80 @@ by Wave 24's 3s =sample= flamegraphs and =wave15[p12]= pure-yield RSS root-cause
   modified =vendor/gambit= files (on top of =origin/modern-c= =2dcd643c=); both
   =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream
   macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+
+* 33. Wave 29: O(1) Radix Mature-Skip & Direct-Arena Scan Publication + 4-Way DM WB Cache, 4-Tier Adaptive Idle-Yield & Paired =ldar= Chase-Lev Steal, Fused Fixnum COW =concurrent-table-set!= & Single-Acquire =lf-queue=, and Unrolled Rest Construction
+
+** Motivation & Root Causes (Wave 28 Post-Optimization Profiling & ARM64 Disassembly)
+1. *Stack-Spilled 4-Entry =mskip0..3= Thrashing, 5-Level Scan Publication Chase, & 1-Entry WB Cache Misses*:
+   - Wave 28 ARM64 disassembly showed =mark_array.part.0= (=5,324 B=) spilling 4 =mskip0..3= entries to =[sp, #0x70..#0x88]= and thrashing across >4 mature sections while =publish_object_scan_ex= chased =work->vm -> epoch= (5 pointer levels) on every copied object; meanwhile =___gc_write_barrier_slow_val.part.0= (=1,468 B=) thrashed on its 1-entry =wb_last_sec_= cache and chased =cand->active_offset= on every hit.
+2. *Idle-Yield Pre-OS-Yield Spin Waste & Pipeline-Draining =dmb ish= in =ws-deque-try-steal!=*:
+   - =par_oldgen_churn_live [p12]= spent =3,066= samples in =##thread-yield!= burning =819= relax iterations per empty cycle (=1/4/16= across 64 polls), while =ws-deque-try-steal!= emitted a full pipeline-draining =dmb ish= between =top= and =bottom= loads.
+3. *GVM-Transition Overhead in COW =concurrent-table-set!= & Redundant Acquire Reloads in =lf-queue-try-dequeue!=*:
+   - =ht_concurrent_kv_ycsb [p12]= spent =237= samples in =%ct-vec-replace-at= and =618= in =concurrent-table-set!= (=3,508 B=, =7 ldapr=) due to cross-helper COW copy and =##vector-cas!= GVM transitions; =lf-queue-try-dequeue!= reloaded ready slots twice via relaxed-then-acquire on the 99% non-empty fast path.
+4. *Remaining =handler_get_key_rest= Spills & Single-Pair Nursery Rest Loop*:
+   - =handler_get_key_rest= kept address-taken =&staged=/=&stack_slots= live in the fast block, and both =handler_get_rest= and =handler_get_key_rest= built contiguous nursery rest pairs 1 pair per iteration.
+
+** Implemented Runtime Architecture (=vendor/gambit=, Zero Plan Labels)
+1. *Protocol P0 — O(1) Radix Mature-Skip, Direct-Arena Scan Publication, & 4-Way Direct-Mapped WB Section Cache* (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_mem/section-claim.inc=, =lib/_mem/generational.inc=, =lib/_mem/copy-reservations.inc=):
+   - Moves =mature_radix_lookup_ro= into =section-claim.inc= and replaces =mark_array='s 4-entry FIFO ring with O(1) radix mature-skip (guarded by =!(m_sec->flags & ___MSECTION_FLAG_EVACUATING)= and preserving =major_shade_mature_movable_ps= under concurrent Major marking), and adds direct-arena =publish_arena_object_scan_ex(work->arena.section, ...)= eliminating the 5-level =work->vm -> epoch= chase.
+   - Upgrades =___pstate_mem= to a 4-way direct-mapped epoch-validated WB mature-section cache (=wb_sec_ptr_[4]=, =wb_sec_lo_[4]=, indexed by =(addr >> 19) & 3= / =(addr / half_bytes) & 3=, zero =cand->active_offset= chase, cleared on epoch bump).
+   - Verified ARM64 disassembly (=unified-1d72c8cb-build= vs =wave28-pre29-build=):
+     - =mark_array.part.0=: *5,324 -> 4,592 B (-13.7%)*, =ldapr 6 -> 4=.
+     - =___gc_write_barrier_slow_val.part.0=: *1,468 -> 1,024 B (-30.2%)*.
+2. *Protocol P1 (v2) — 4-Tier Adaptive Idle-Yield Relax Ramp & Paired =ldar= Chase-Lev Steal* (=lib/setup.c=, =lib/_thread/smp-thread-ops.scm=, =lib/gambit/concurrent/concurrent.scm=):
+   - *Empirical Apple-Silicon v1->v2 ablation*: Raising =yield_os_hint_threshold_= from =64= to =512= (v1) caused idle threads in contended lock/mailbox/DAG workloads (=par_sync_mailbox_cas=, =ht_workstealing_dag=) to burn =4.0x= CPU and starve active lock/owner threads (=0.58x / 0.85x=). Wave 29 v2 restores zero-hardcode topology-aware =yield_os_hint_threshold_ = (np <= host_cpu_count_) ? 64 : 32= while tightening the 4-tier progressive relax ramp in =##thread-yield!= from =1/4/16= (=819= relax iters) to =1/2/4/8= (=s < 8 -> 1=, =< 24 -> 2=, =< 48 -> 4=, =< thr -> 8=; =263= total relax iters, *3.1x* less spin waste).
+   - Upgrades =ws-deque-try-steal!= to paired =___atomic_word_load(tp/bp, 4)= (=memory_order_seq_cst=), verified via ARM64 disassembly as *dmb ish: 1 -> 0* and *ldar: 0 -> 2*.
+3. *Protocol P2 — Fused Fixnum COW =concurrent-table-set!= & Single-Acquire Zero-Spill =lf-queue-try-dequeue!=* (=lib/gambit/concurrent/concurrent.scm=):
+   - Outlines non-fixnum/resize cases into =(declare (not inline)) %ct-set-slow!=, adds =(declare (not interrupts-enabled))= to the loop-free fixnum fast path, probes with =%ct-fixnum-probe-len=, and fuses copy+publish into =%ct-fixnum-fill-cas!= with a single hoisted nursery WB bypass (eliminating =%ct-vec-replace-at= and =##vector-cas!= GVM transitions).
+   - Verified ARM64 disassembly: =concurrent-table-set!= shrank *3,508 -> 2,676 B (-23.7%)*, =ldapr 7 -> 2 (-71.4%)=.
+   - Upgrades =lf-queue-try-dequeue!= to execute an initial =ldapr= on the 99%-ready fast path and fall back to relaxed-spin + single-acquire only on =___UNB2=.
+4. *Protocol P3 — Register-Resident =handler_get_key_rest= Admission & 2×-Unrolled Nursery Rest Construction* (=lib/_kernel/handlers.scm=, regenerated =lib/_kernel.c= / =lib/_thread.c=):
+   - Isolates address-taken =&slow_staged=/=&slow_slots= inside the cold overflow =else= branch of =handler_get_key_rest= and 2×-unrolls contiguous nursery rest-pair construction (=while (i >= 2)= + odd-arity tail, preserving TSan-safe =___WORD_STORE_RELAXED= headers) in =handler_get_rest= and =handler_get_key_rest=, shrinking =____H___kernel= *205,576 -> 205,072 B (-504 B)*.
+
+** Zero-Hardcode Formal Verification (Lean 4 Unbounded-=N= + Dynamic-Thread CBMC =--mm pso=)
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Wave29RadixMarkDirectScanAdaptiveYieldFusedCtAndUnrolledRestRefinement.lean=, =0 errors, 0 warnings, 0 sorry=, 26 theorems proved for unbounded =N, hw, S, k, nbKey, len : Nat=):
+  - Protocol P0: =radix_mature_skip_sound_non_evac=, =radix_mature_skip_never_skips_evacuating=, =radix_mature_skip_shades_when_major_marking=, =radix_mature_skip_disabled_on_major_gc=, =direct_arena_scan_cell_exact=, =direct_arena_publish_monotonic_bit_or=, =wb_dm4_cache_epoch_valid_exact=, =wb_dm4_distinct_adjacent_sections_no_evict=, =wb_dm4_epoch_bump_invalidates_all_slots=.
+  - Protocol P1: =yield_threshold_topology_bounds=, =yield_relax_ramp_monotone_and_bounded=, =yield_v2_spin_budget_strictly_lower=, =yield_streak_bounded_liveness=, =chase_lev_seq_cst_loads_dekker_exclusion=, =chase_lev_empty_peek_zero_fence_sound=.
+  - Protocol P2: =ct_fused_probe_encode_disjoint=, =ct_fused_probe_insert_recovers_new_len=, =ct_fused_nursery_wb_bypass_sound=, =ct_fused_update_preserves_size_insert_increments=, =lfq_single_acquire_fast_path_establishes_hb=, =lfq_race_fallback_spin_then_acquire_linearizable=.
+  - Protocol P3: =key_rest_small_arity_sum_no_overflow=, =key_rest_cold_overflow_equivalence=, =rest_unroll2_preserves_exact_list_order=, =rest_unroll2_exact_heap_grant_bound=, =rest_unroll2_preserves_length=.
+- *Dynamic-Thread CBMC =--mm pso= Model* (=dev/refactoring/modern-c/models/cbmc/wave29_radix_mark_direct_scan_adaptive_yield_fused_ct_and_unrolled_rest_pso.c=):
+  - Zero hardcoded thread counts: parameterized via =-DMODEL_MAX_WORKERS=N= and =__CPROVER_ASYNC_W= across =N ∈ {4, HOST_CPUS=12, 16}= × =MODEL_PROTOCOL ∈ {0,1,2,3}= -> *12/12 SAFE PASS* (=0= failed checks).
+  - *5/5 Mutants Killed* (=rc=10= at live =HOST_CPUS=12=):
+    - =MUTANT_1= (P0): skip a =gc_evacuating == 1= mature section in radix mature-skip -> KILLED (=rc=10=).
+    - =MUTANT_2= (P0): omit =wb_last_epoch_= check in 4-way direct-mapped WB section cache -> KILLED (=rc=10=).
+    - =MUTANT_3= (P1): omit Dekker =SEQ_CST= ordering in Chase-Lev pop/steal under PSO -> KILLED (=rc=10=).
+    - =MUTANT_4= (P2): omit release publication fence on =lf-queue-enqueue!= under PSO -> KILLED (=rc=10=).
+    - =MUTANT_5= (P3): drop odd-arity tail pair in 2×-unrolled rest-pair construction -> KILLED (=rc=10=).
+
+** Native 4-Track Qualification, Interleaved LBO, Flamegraphs, & Rust Comparison
+- *Track A (Release Unified Matrix + Stress + Official Stdlib, =.cache/tasks/wave29-profile/track_a_summary.json=)*:
+  - *200/200 PASS*: =100/100= official multicore (=p1/p4/p8/p12=, =t5/t6= 8/8 PASS) +
+    =100/100= adversarial (=amp4..wave29=, 25 suites × 4 topologies; =wave29= marker =WAVE29_ADVERSARIAL_PASS=).
+  - *50/50 PASS* stress repeats (=amp4[p8]= 10/10, =wave29[p8]= 5/5, =wave29[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5) + *8/8 PASS* official stdlib
+    (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4).
+- *Track B (Full-RTS + =.o1= Instrumented Native ASan + UBSan, =.cache/tasks/wave29-profile/runtime_asan_ubsan_w29_results.json=)*:
+  - *48/48 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=), with all 13 C RTS objects at =-O1 -fsanitize=address,undefined=, =_kernel.o=/=_thread.o= at =-O0 -fsanitize=undefined=, and all =.o1= modules/tests at =-fsanitize=address,undefined=.
+- *Track C (Native TSan, =.cache/tasks/wave29-profile/runtime_tsan_w29_results.json=)*:
+  - *48/48 PASS* (=0= TSan warnings) + *4/4* official stdlib (=0= warnings) + =c8[p4]= (=0= warnings).
+- *Track D (Gerbil v0.19 =1cfb032c= Clean Bootstrap & SMP Spot-Check, =.cache/tasks/wave29-gerbil-spot/=)*:
+  - Non-destructive clean from-scratch =prepare / boot-gxi / stage0= (=[*] Done=) + =boot-gxi -:p4= & =-:p12= SMP threads (=(GERBIL_W29_SMP_PASS p4/p12 ... 192000)=) with =GERBIL_AUDIT_DIRTY=0=.
+- *5-Pair Interleaved A/B LBO (=wave28-pre29-build= vs Wave 29 v2, =.cache/tasks/wave29-profile/lbo_wave29_results.json=, shared host =load 10.4–19.0=)*:
+  - =ht_graph_bfs_churn [p8]=: *1.11x* (=16.93 -> 15.22ms=, GC =1.16 -> 0.80ms [-31.0%]=, =cpuRatio=0.917=, =p999 -18.1%=).
+  - =par_oldgen_churn_live [p8]=: *1.09x* (=11.71 -> 10.71ms=, GC =5.33 -> 4.92ms=, =cpuRatio=0.889=; per-sample follow-up =1.21x=, =12.79 -> 10.61ms=, CPU =-22%=).
+  - =par_rest_alloc_m65536=: *1.09x* at =p4= (=42.94 -> 39.45ms=, GC =-13.9%=), *1.06x* at =p8= (=30.31 -> 28.51ms=), *1.03x* at =p12= (=26.29 -> 25.61ms=, =cpuRatio=0.941=; per-sample =p1= =121.90 -> 121.15ms=).
+  - =par_alloc_gc_m65536 [p1]=: *1.07x* (=53.30 -> 49.65ms=); =ht_concurrent_kv_ycsb [p8]=: *1.06x* (=14.69 -> 13.86ms=, GC =2.52 -> 1.97ms [-21.8%]=); =ht_workstealing_dag [p8]=: *1.06x* (=15.98 -> 15.01ms=, =cpuRatio=0.917=; per-sample =p12= =1.47x=, =51.20 -> 34.77ms=, CPU =-27.5%=); =par_sync_mailbox_cas [p1/p8]=: *1.05x / 1.02x* (=p12 cpuRatio=0.667=).
+- *Post-Wave-29 v2 3s =sample= Flamegraphs (=.cache/tasks/wave29-profile/sample_w29_summary.json=, Wave 28 v2 -> Wave 29 v2)*:
+  - =par_oldgen_churn_live [p12]=: =##thread-yield!= fell =3,066 -> 1,413 (-53.9%)=, =___gc_write_barrier_slow_val.part.0= fell =301 -> 136 (-54.8%)=, useful =make-old-node= surged =761 -> 1,477 (+94.1%)= (normalized WB/node *-76.7%*, normalized =mark_array=/node *-20.0%*).
+  - =par_oldgen_churn_live [p8]=: =___gc_write_barrier_slow_val.part.0= fell =261 -> 100 (-61.7%)=, =__ulock_wait2= fell =9,372 -> 6,533 (-30.3%)=, useful =make-old-node= doubled =737 -> 1,481 (+100.9%)= (normalized WB/node *-80.9%*, normalized =mark_array=/node *-21.9%*).
+  - =ht_concurrent_kv_ycsb [p12]=: =%ct-vec-replace-at= vanished =237 -> 0 (-100.0%)=, =__ulock_wait2= fell =9,580 -> 6,661 (-30.5%)=, normalized table-set/driver fell *-17.3%*.
+  - =ht_mpmc_pipeline [p12]=: =mark_array.part.0= fell =803 -> 674 (-16.1%)=, =scan= fell =194 -> 133 (-31.4%)=, =lf-queue-enqueue!= =950 -> 940=, =mark_reachable_from_marked= =292 -> 287=.
+  - =ht_workstealing_dag [p12]=: =##thread-yield!= fell =614 -> 436 (-29.0%)=, useful =dag-task-work= surged =2,008 -> 2,997 (+49.3%)=, =___gc_write_barrier_slow_val.part.0= vanished =66 -> 0 (-100.0%)=, =__ulock_wait2= fell =2,629 -> 2,434 (-7.4%)=.
+  - =par_sync_mailbox_cas [p12]=: =__ulock_wait2= fell =3,213 -> 1,822 (-43.3%)=, =##thread-mailbox-next-or-receive= fell =528 -> 412 (-22.0%)=, =##thread-send-with-mb= fell =483 -> 395 (-18.2%)=.
+- *Paired Same-Host 10-Workload Rust vs Wave 29 v2 Gambit (=.cache/tasks/wave29-profile/rust-vs-gambit-wave29/comparison_w12.json=, =w12=, =r5=, shared host =load 17.6–18.5=)*:
+  - *7/10 beats/ties at =p4=*, *5/10 strict beats at =p8=* (=par_compute_fib= *0.56x*, =par_gc_pause_live_heap= *0.70x*, =par_sync_mailbox_cas= *0.41x*, =ht_concurrent_kv_ycsb= *0.74x*, =ht_graph_bfs_churn= *0.88x*), and *4/10 strict beats at =p12=* (=par_compute_fib= *0.62x* [1.61x faster], =par_gc_pause_live_heap= *0.56x* [1.77x faster], =ht_concurrent_kv_ycsb= *0.79x* [1.27x faster, =20.2M ops/s=], =ht_graph_bfs_churn= *0.84x* [1.20x faster, =126.8M ops/s=], plus =par_sync_mailbox_cas= near-tie *1.12x*).
+- *Cleanliness & Honest Admission Boundary*: =WAVE29_PLAN_LABEL_HITS=0= across all 11
+  modified =vendor/gambit= files (on top of =origin/modern-c= =d177160a=); both
+  =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream
+  macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.
