@@ -1659,3 +1659,48 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *=fiber-mutex-lock-timeout!= + =unlock!= (uncontended wait-bit fast path)*: *20.30 Mops/s* (=w=1=, 49 ns/pair) -> *101.72 Mops/s* (=w=12=, 5.01x scaling; 3.6M pairs in 35.4 ms).
   - *Direct zero-channel timed =fiber-cancel-token-wait!= vs pre-M38 =fiber-select= baseline*: *1.13 vs 0.53 Mops/s* (*2.13x* speedup at =w=1=); *0.80 vs 0.44 Mops/s* (*1.82x* speedup at =w=12=).
   - *Direct zero-channel =fiber-latch-wait-timeout!= (parked + woken)*: *0.95 Mops/s* (=w=1=) -> *0.83 Mops/s* (=w=12=).
+
+
+* Section 100: Stage M39 (Phase C92) — Timed Writer-Fair Wait-Bit RWLock (=read/write-lock-timeout!=), Timed Dynamic =fiber-join-set-join-next-timeout!=, & Native =fiber-unbounded-channel= Support in =fiber-select=
+:PROPERTIES:
+:CUSTOM_ID: sec-100-stage-m39-timed-rwlock-joinset-unbounded-select
+:END:
+
+** 100.1 Three-Layer Formal Verification (Quint + Lean 4 + CBMC)
+
+- *Quint specification*: [[file:../models/quint/fiber_timed_rwlock_joinset_unbounded_select_smp.qnt][fiber_timed_rwlock_joinset_unbounded_select_smp.qnt]]
+  - Proves timed writer-fair RWLock mutual exclusion & single-wake exclusivity (=inv_rw_mutual_exclusion=), writer-timeout unlink reader-cascade & skip-dead unlock soundness (=inv_rw_no_stranded_reader=), timed =fiber-join-set= skip-dead wakeup (=inv_js_sound=), and unbounded-channel =fiber-select= 4-state Dekker no-lost-wakeup (=inv_uch_sel_dekker=).
+  - *5/5* deterministic Quint tests passing (203 ms) + *10,000* random simulation traces (187 ms at 53,476 traces/s) with *0 violations*.
+- *Lean 4 mechanized refinement proof*: [[file:../models/lean4/FiberTimedRwlockJoinSetUnboundedSelectRefinement.lean][FiberTimedRwlockJoinSetUnboundedSelectRefinement.lean]]
+  - Compiles cleanly (=exit 0=, *0 warnings*, *0 =sorry=*).
+- *CBMC PSO concurrent harness*: [[file:../../../../verification/cbmc/fiber-timed-rwlock-joinset-unbounded-select-smp/harness.c][harness.c]]
+  - Clean run (=cbmc --mm pso=): *0 of 25 failed* (=VERIFICATION SUCCESSFUL=).
+  - *4/4* adversarial negative mutants caught:
+    1. =-DMUTANT_RW_HANDOFF_TO_TIMED_OUT_WRITER= (1/25 failed: hands write lock to already timed-out writer W1).
+    2. =-DMUTANT_RW_CLEAR_WAITBIT_WITH_LIVE_READER= (1/24 failed: clears wait-bit on writer unlink without cascading queued reader R2).
+    3. =-DMUTANT_FJS_SKIP_DEAD_DROPS_WAKE_FOR_B= (1/25 failed: stops wakeup after popping dead timed-out joiner A, stranding live B).
+    4. =-DMUTANT_UCH_SEL_SKIP_DEKKER_WAKE= (1/25 failed: omits Dekker wakeup on =sel-rx= selector).
+
+** 100.2 Runtime Design & Modular Implementation
+
+- *Timed writer-fair wait-bit RWLock* (=vendor/gambit/lib/gambit/fiber/locks.scm=):
+  - Added =fiber-rwlock-read-lock-timeout!= and =fiber-rwlock-write-lock-timeout!= while keeping all 4 C23 uncontended fast-path primitives at slot 1 untouched.
+  - Shared =%rw-handoff-locked!= skips dead timed-out writers/readers on unlock handoff; =%rw-unlink-entry!= immediately cascade-grants all live queued readers when the final queued writer times out while no writer is active, eliminating false reader starvation.
+- *Timed dynamic task pool* (=vendor/gambit/lib/gambit/fiber/sync.scm=):
+  - Added =fiber-join-set-join-next-timeout!= (distinguishing =done-val= vs =timeout-val=, propagating exceptions, preserving =#f= payloads) backed by 5-state timed waiter entries with skip-dead wakeup in =%fjs-push-result!= and =%fjs-pop-locked!=.
+- *Native =fiber-unbounded-channel= =recv:= integration in =fiber-select= / =fiber-select-ops=* (=unbounded.scm=, =select.scm=, =fiber#.scm=, =fiber.sld=):
+  - Added =sel-rx= 4-state select waiter list to =fiber-unbounded-channel= under =rx-lock= (zero overhead on uncontended sends when bit 1 =rx_wait= is 0), unified =%select-try-recv!= in the inline rotating fast-poll macro, and wired Dekker registration/unregistration + wakeups across =send!=, =send-batch!=, and =close!=.
+
+** 100.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*1,705/1,705*, +30 new assertions covering deterministic writer-timeout reader-cascade, 60-round tight timed RWLock mutual-exclusion race, timed =fiber-join-set= skip-dead wakeup & exception propagation, and mixed bounded/unbounded =fiber-select= SMP stress with =send!= + =send-batch!= + =close!=).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,8} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x gambit/concurrent=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) *3/3 OK* + Kontinuum *4/4* witness (*p=12*) =(#t #t #t #t)=.
+- *Stage M39 Native Compiled =.o1= Benchmarks (Apple M2 Pro, 12 cores)*:
+  - *=fiber-rwlock-read-lock-timeout!= + =read-unlock!= (fast path)*: *18.45 Mops/s* (=w=1=) -> *121.54 Mops/s* (=w=12=, *6.59x* scaling; 3.6M pairs in 29.6 ms).
+  - *=fiber-rwlock-write-lock-timeout!= + =write-unlock!= (fast path)*: *22.33 Mops/s* (=w=1=) -> *115.80 Mops/s* (=w=12=, *5.19x* scaling; 3.6M pairs in 31.1 ms).
+  - *Mixed =fiber-select= on =fiber-channel= + =fiber-unbounded-channel= (inline fast-poll)*: *7.36 Mops/s* (=w=1=) -> *34.82 Mops/s* (=w=12=, *4.73x* scaling; 2.4M selects in 68.9 ms).
+  - *=fiber-join-set-join-next-timeout!= (spawn + timed streaming join)*: *0.36 Mops/s* (=w=1=) -> *0.84 Mops/s* (=w=12=, 240k tasks in 284.7 ms).
