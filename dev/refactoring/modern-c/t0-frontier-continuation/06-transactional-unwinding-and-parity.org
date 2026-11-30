@@ -1704,3 +1704,47 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *=fiber-rwlock-write-lock-timeout!= + =write-unlock!= (fast path)*: *22.33 Mops/s* (=w=1=) -> *115.80 Mops/s* (=w=12=, *5.19x* scaling; 3.6M pairs in 31.1 ms).
   - *Mixed =fiber-select= on =fiber-channel= + =fiber-unbounded-channel= (inline fast-poll)*: *7.36 Mops/s* (=w=1=) -> *34.82 Mops/s* (=w=12=, *4.73x* scaling; 2.4M selects in 68.9 ms).
   - *=fiber-join-set-join-next-timeout!= (spawn + timed streaming join)*: *0.36 Mops/s* (=w=1=) -> *0.84 Mops/s* (=w=12=, 240k tasks in 284.7 ms).
+
+
+* Section 101: Stage M40 (Phase C93) — Lock-Free 9-State Cancel-Safe =fiber-oneshot= Support in =fiber-select= & Direct Fast-Path =fiber-send-timeout!= / =fiber-recv-timeout!= (Bounded + Unbuffered Rendezvous)
+:PROPERTIES:
+:CUSTOM_ID: sec-101-stage-m40-oneshot-select-and-channel-timeout
+:END:
+
+** 101.1 Three-Layer Formal Verification (Quint + Lean 4 + CBMC)
+
+- *Quint specification*: [[file:../models/quint/fiber_oneshot_select_and_channel_timeout_smp.qnt][fiber_oneshot_select_and_channel_timeout_smp.qnt]]
+  - Proves 9-state =fiber-oneshot= cancel-safety (=inv_os_cancel_safe=: payload preserved in =SENT(2)= even if another =fiber-select= arm wins and unregisters), clean rollback on unregister (=inv_os_unreg_restores_empty=: =9 -> 0= restores =EMPTY= for reuse), Dekker no-lost-wakeup (=inv_os_sel_dekker=), and direct =fiber-send-timeout!= immediate close wakeup (=inv_send_to_close_sound=).
+  - *5/5* deterministic Quint tests passing (76 ms) + *10,000* random simulation traces (122 ms at 81,967 traces/s) with *0 violations*.
+- *Lean 4 mechanized refinement proof*: [[file:../models/lean4/FiberOneshotSelectAndChannelTimeoutRefinement.lean][FiberOneshotSelectAndChannelTimeoutRefinement.lean]]
+  - Compiles cleanly (=exit 0=, *0 warnings*, *0 =sorry=*).
+- *CBMC PSO concurrent harness*: [[file:../../../../verification/cbmc/fiber-oneshot-select-and-channel-timeout-smp/harness.c][harness.c]]
+  - Clean run (=cbmc --mm pso=): *0 of 21 failed* (=VERIFICATION SUCCESSFUL=).
+  - *4/4* adversarial negative mutants caught (=1 of 21 failed= each):
+    1. =-DMUTANT_OS_SEL_SEND_DROPS_PAYLOAD= (drops payload on =9 -> 2=, violating cancel-safety).
+    2. =-DMUTANT_OS_SEL_UNREG_LEAVES_STATE_9= (leaves =SELECT_WAITING(9)= wedged after unregister).
+    3. =-DMUTANT_OS_SEL_SKIP_WAKE= (omits waking =sel= entry on send, causing lost wakeup).
+    4. =-DMUTANT_SEND_TO_CLOSE_NO_WAKE= (omits waking parked =fiber-send-timeout!= on channel close).
+
+** 101.2 Runtime Design & Modular Implementation
+
+- *Lock-free 9-state cancel-safe =fiber-oneshot= =recv:= in =fiber-select= / =fiber-select-ops=* (=oneshot.scm=, =select.scm=):
+  - Added state =9 = SELECT_WAITING= to =fiber-oneshot='s single-word state machine (0 extra overhead on fast paths): =%oneshot-sel-register-c!= transitions =0 -> 3 -> 9=, =%oneshot-sel-unregister-c!= rolls back =9 -> 8 -> 0= if still unmatched, =%oneshot-send-c!= transitions =9 -> 1 -> 2= storing payload in =os.val= (100% cancel-safe) and wakes =sel= via =%ch-sel-wake-entry!=, and =%oneshot-close-c!= transitions =9 -> 8 -> 6= and wakes =sel=.
+  - Unified =%select-try-recv!= across bounded/unbuffered =fiber-channel=, =fiber-unbounded-channel=, and =fiber-oneshot=; fixed =%select-reg-ready?= so closed ='send= clauses do not spin-abort in multi-arm =fiber-select=.
+- *Direct zero-select fast-path =fiber-send-timeout!= & =fiber-recv-timeout!=* (=channel.scm=, =select.scm=, =channel-recv.scm=, =fiber#.scm=, =fiber.sld=):
+  - Uncontended fast hits execute =fiber-try-send!= / =fiber-try-recv!= with zero closure/select allocation and zero-boxing =#f= / =#!eof= preservation.
+  - Contended bounded channels use direct single-channel 4-state Dekker parking (=%ch-single-park-timeout-cont!=) skipping redundant first-pass syscalls and unregistrations, waking immediately with a closed-channel error when =fiber-channel-close!= runs during =fiber-send-timeout!=.
+  - Unbuffered (=cap == 0=) channels support full direct timed-to-timed, timed-to-untimed, and timed-to-try rendezvous via 5-state timed rendezvous entries (=%ch-unbuf-pop-timed-locked!=, =%ch-unbuf-park-send-timeout-cont!=, =%ch-unbuf-park-recv-timeout-cont!=).
+
+** 101.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*1,732/1,732*, +27 new assertions covering bounded/SPSC/unbuffered timed send & recv, immediate close wakeup on parked =fiber-send-timeout!=, cancel-safe =fiber-oneshot= =recv:= in =fiber-select= with rollback-to-empty reuse, closed/full multi-arm select, and 60-round SMP cancel-safety race).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,8} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x gambit/concurrent=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) *3/3 OK* + Kontinuum *4/4* witness (*p=12*) =(#t #t #t #t)=.
+- *Stage M40 Native Compiled =.o1= Benchmarks (Apple M2 Pro, 12 cores)*:
+  - *=fiber-send-timeout!= + =fiber-recv-timeout!= fast path*: *4.77 Mops/s* (=w=1=) -> *34.31 Mops/s* (=w=12=, moderate load; *17.58 Mops/s* at host load ~42.6).
+  - *Direct parked =fiber-recv-timeout!= vs =fiber-select= baseline (under concurrent load ~42.6)*: *0.48 vs 0.12 Mops/s* (*4.00x* speedup at =w=1=); *0.39 vs 0.21 Mops/s* (*1.86x* speedup at =w=12=).
+  - *Cancel-safe 9-state =fiber-oneshot= inside multi-arm =fiber-select= (parked + woken)*: *0.30 Mops/s* (=w=1=) -> *0.27 Mops/s* (=w=12=).
