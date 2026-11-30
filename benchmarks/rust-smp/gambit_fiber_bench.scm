@@ -76,6 +76,16 @@
   (let ((env (getenv "FIBER_WORKERS" "12")))
     (or (string->number env) 12)))
 
+(define bench-cold-runtime?
+  (equal? (getenv "BENCH_COLD_RUNTIME" "0") "1"))
+
+(define *bench-runtime* #f)
+
+(define (run-bench-fibers thunk w)
+  (if (and *bench-runtime* (not bench-cold-runtime?))
+      (fiber-runtime-block-on *bench-runtime* thunk)
+      (run-fibers thunk workers: w)))
+
 ;;;----------------------------------------------------------------------------
 ;;; 1. ht_effect_pingpong (1:1 match with Rust Tokio mpsc::channel(16))
 
@@ -87,7 +97,7 @@
          (samples (make-vector (fx* pairs batches) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -125,7 +135,7 @@
                            pn)))))
                    n)
                   (ploop (fx+ p 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_effect_pingpong" w (* pairs total-rounds) elapsed samples s0 s1))))
@@ -141,7 +151,7 @@
          (samples (make-vector (fx* lanes batches) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -176,7 +186,7 @@
                            ln)))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_generator_stream" w (* lanes total-items) elapsed samples s0 s1))))
@@ -192,7 +202,7 @@
          (samples (make-vector (fx* lanes batches) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -239,7 +249,7 @@
                            ln)))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_generator_stream_batch16" w (* lanes total-items) elapsed samples s0 s1))))
@@ -254,7 +264,7 @@
          (samples (make-vector nurseries 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (let nloop ((ni 0))
          (if (fx< ni nurseries)
@@ -272,7 +282,7 @@
                           (floop (fx+ fi 1)))))))
                (vector-set! samples ni (fx- (now-us) bt0))
                (nloop (fx+ ni 1))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (if (not (fx= (atomic-fxbox-ref completed) (fx* nurseries per-nursery)))
@@ -326,7 +336,7 @@
          (samples (make-vector (fx* lanes rounds) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -362,7 +372,7 @@
                                (rloop (fx+ r 1) acc))))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_select_4ch_fanin" w (* lanes rounds target) elapsed samples s0 s1))))
@@ -371,13 +381,7 @@
 ;;; 6. ht_async_tcp_echo (1:1 match with Rust tokio::net 32 conns x 500 64B RPCs)
 
 (define (tcp-read-exact! stream buf len)
-  (let lp ((off 0))
-    (if (fx< off len)
-        (let ((n (fiber-tcp-read! stream buf off len)))
-          (if (fx<= n 0)
-              #f
-              (lp (fx+ off n))))
-        #t)))
+  (fx= (fiber-tcp-read-exact! stream buf 0 len) len))
 
 (define (bench-ht-async-tcp-echo w)
   (let* ((conns 32)
@@ -386,7 +390,7 @@
          (samples (make-vector (fx* conns rpcs) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-fiber-tcp-listener
         "127.0.0.1" 0
@@ -442,7 +446,7 @@
                                        (rlp (fx+ r 1)))))))))
                         n)
                        (clp (fx+ cid 1)))))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_async_tcp_echo" w (* conns rpcs) elapsed samples s0 s1))))
@@ -458,7 +462,7 @@
          (samples (make-vector streams 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-fiber-tcp-listener
         "127.0.0.1" 0
@@ -505,7 +509,7 @@
                                (vector-set! samples sid (fx- (now-us) st0))))))
                         n)
                        (clp (fx+ sid 1)))))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_async_tcp_stream" w (* streams bytes-per-stream) elapsed samples s0 s1))))
@@ -514,22 +518,10 @@
 ;;; 7b. ht_async_pipe_pingpong (1:1 match with Rust tokio::net::unix::pipe W x 1000 x 64B)
 
 (define (fd-read-exact! fd buf len)
-  (let lp ((off 0))
-    (if (fx< off len)
-        (let ((n (fiber-fd-read! fd buf off len)))
-          (if (fx<= n 0)
-              #f
-              (lp (fx+ off n))))
-        #t)))
+  (fx= (fiber-fd-read-exact! fd buf 0 len) len))
 
 (define (fd-write-all! fd buf len)
-  (let lp ((off 0))
-    (if (fx< off len)
-        (let ((n (fiber-fd-write! fd buf off len)))
-          (if (fx<= n 0)
-              #f
-              (lp (fx+ off n))))
-        #t)))
+  (fx= (fiber-fd-write-all! fd buf 0 len) len))
 
 (define (bench-ht-async-pipe-pingpong w)
   (let* ((lanes (max 1 w))
@@ -538,7 +530,7 @@
          (samples (make-vector (fx* lanes rounds) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -593,7 +585,7 @@
                           (fiber-fd-close! w2)))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_async_pipe_pingpong" w (* lanes rounds) elapsed samples s0 s1))))
@@ -608,7 +600,7 @@
          (samples (make-vector (fx* conns rpcs) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-fiber-tcp-listener
         "127.0.0.1" 0
@@ -665,7 +657,7 @@
                         n)
                        (clp (fx+ cid 1)))))))))
         256))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_async_tcp_fanout_128" w (* conns rpcs) elapsed samples s0 s1))))
@@ -681,7 +673,7 @@
          (samples (make-vector lanes 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -754,7 +746,7 @@
                                   (fiber-tcp-close! s3s))))))))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_async_tcp_select_mux" w (* lanes 4 msgs-per-sock) elapsed samples s0 s1))))
@@ -768,7 +760,7 @@
          (samples (make-vector batches 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (let blp ((b 0) (acc 0))
          (if (fx< b batches)
@@ -785,7 +777,7 @@
                      (begin
                        (vector-set! samples b (fx- (now-us) bt0))
                        (blp (fx+ b 1) a))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_spawn_blocking_4k" w (* batches per-batch) elapsed samples s0 s1))))
@@ -800,7 +792,7 @@
          (samples (make-vector (fx* lanes batches) 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (with-nursery
         (lambda (n)
@@ -824,7 +816,7 @@
                                (blp (fx+ b 1)))))))
                    n)
                   (lloop (fx+ lane 1))))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_sem_fast" w (* lanes batches per-batch) elapsed samples s0 s1))))
@@ -838,7 +830,7 @@
          (samples (make-vector rounds 0))
          (s0 (##process-statistics))
          (t0 (now-us)))
-    (run-fibers
+    (run-bench-fibers
      (lambda ()
        (let rlp ((r 0))
          (if (fx< r rounds)
@@ -863,37 +855,49 @@
                    (fiber-oneshot-recv! done)
                    (vector-set! samples r (fx- (now-us) at0))))
                (rlp (fx+ r 1))))))
-     workers: w)
+     w)
     (let ((elapsed (fx- (now-us) t0))
           (s1 (##process-statistics)))
       (report-result "ht_abort_cancel_sleep" w rounds elapsed samples s0 s1))))
 
 ;; Run all paired benchmarks (GC between isolated workloads, matching Rust Runtime drop)
-(bench-ht-effect-pingpong workers)
-(##gc)
-(bench-ht-generator-stream workers)
-(##gc)
-(bench-ht-generator-stream-batch16 workers)
-(##gc)
-(bench-ht-fiber-fanout-100k workers)
-(##gc)
-(bench-ht-select-4ch-fanin workers)
-(##gc)
-(bench-ht-async-tcp-echo workers)
-(##gc)
-(bench-ht-async-tcp-stream workers)
-(##gc)
-(bench-ht-async-pipe-pingpong workers)
-(##gc)
-(bench-ht-async-tcp-fanout-128 workers)
-(##gc)
-(bench-ht-async-tcp-select-mux workers)
-(##gc)
-(bench-ht-spawn-blocking-4k workers)
-(##gc)
-(bench-ht-sem-fast workers)
-(##gc)
-(bench-ht-abort-cancel-sleep workers)
-(##gc)
-(bench-lexa-cap-tail workers)
+(define (run-all-benches)
+  (bench-ht-effect-pingpong workers)
+  (##gc)
+  (bench-ht-generator-stream workers)
+  (##gc)
+  (bench-ht-generator-stream-batch16 workers)
+  (##gc)
+  (bench-ht-fiber-fanout-100k workers)
+  (##gc)
+  (bench-ht-select-4ch-fanin workers)
+  (##gc)
+  (bench-ht-async-tcp-echo workers)
+  (##gc)
+  (bench-ht-async-tcp-stream workers)
+  (##gc)
+  (bench-ht-async-pipe-pingpong workers)
+  (##gc)
+  (bench-ht-async-tcp-fanout-128 workers)
+  (##gc)
+  (bench-ht-async-tcp-select-mux workers)
+  (##gc)
+  (bench-ht-spawn-blocking-4k workers)
+  (##gc)
+  (bench-ht-sem-fast workers)
+  (##gc)
+  (bench-ht-abort-cancel-sleep workers)
+  (##gc)
+  (bench-lexa-cap-tail workers))
+
+(if bench-cold-runtime?
+    (run-all-benches)
+    (with-fiber-runtime
+     (lambda (rt)
+       (set! *bench-runtime* rt)
+       ;; Warm carrier pool once, matching Rust tokio::runtime::Runtime startup
+       (fiber-runtime-block-on rt (lambda () (fiber-yield)))
+       (run-all-benches)
+       (set! *bench-runtime* #f))
+     workers: workers))
 (exit 0)

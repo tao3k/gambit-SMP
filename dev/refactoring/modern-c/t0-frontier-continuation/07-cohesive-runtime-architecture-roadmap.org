@@ -698,4 +698,62 @@ Baseline 12-core profiling (Pre-P7, host load 24.68) paired with a source-level 
   - *=lexa_cap_tail=*: *169.25 Mops/s* (P50 =22us=, P99 =108us=); *=effect_tail_resumptive=*: *78.21 Mops/s*; *=gerbil_cap_tail=*: *106.86 Mops/s*.
   - *RSS footprint*: Gambit =28.7--49.6 MiB= vs Rust Tokio =59.7--64.0 MiB= (*22%--52% lower RSS*).
 
+* Section 117: Program P8 / Stage M56 / Phase C109 — Persistent Multi-Epoch =fiber-runtime= (ABA-Immune), Dynamic C FD Slab Dekker Filter, Fused Exact/Vectored Async I/O & 3-Way =io.scm= Modularization
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Before finalizing code for Program P8, an explicit 7-gate adversarial and architectural review intercepted *4 real defects / anti-patterns* prior to shipping:
+1. *Cross-Epoch ABA Race (Intercepted before coding)*: A naive boolean =epoch-done (0/1)= allows a delayed carrier from Epoch 1 (observing =quiescent? = #t= before preemption) to execute =CAS(0 -> 1)= after Epoch 2 begins, prematurely completing Epoch 2. Replaced with a *monotonic odd/even =epoch-seq= CAS* (=2k = IDLE=, =2k+1 = RUNNING=), mathematically proven ABA-immune across 2 concurrent carriers in Quint, Lean 4, and CBMC PSO.
+2. *Zero Hardcoding (G1)*: Eliminated static =4096= FD limits in C (replaced by a lazy 2-level chunked C FD slab: 1,024 entries/chunk x 1,024 chunks = up to 1,048,576 OS FDs, allocating only 12 KiB for typical processes with a single source of truth), removed the bogus =wid < pcores= macOS thread-pinning assumption in =scheduler.scm=, and chunked POSIX =readv=/=writev= over arbitrary buffer counts (>64 buffers tested).
+3. *3-Way Modularization of =io.scm=*: Split the 2,162-line =io.scm= losslessly along orthogonal subsystem boundaries into =io.scm= (971 lines: pure-C reactor core, dynamic FD slab & POSIX FFI), =io-reactor.scm= (746 lines: 64-stripe reactor, Dekker park/wake continuations, pipes & direct FD I/O), and =io-tcp.scm= (457 lines: async TCP listener/stream, exact & vectored =readv=/=writev=, and =fiber-select= endpoints), wired cleanly in =fiber.scm= and =makefile=.
+4. *Anti-Defensive-Coding Audit (G7)*: Purged dead legacy background-thread fields (=%ior-stop?=, =%ior-thread=), dead dual-truth FD slot indices 6--7 (shrinking Scheme FD slots from 10 -> 8 entries), the always-=#f= =%io-has-ready?= / =%io-c-has-ready?= shim, and redundant =and pvec= checks, while verifying all 6 =with-exception-catcher= blocks in =scheduler.scm= strictly re-raise exceptions.
+
+** Runtime Implementation (11 Files in =lib/gambit/fiber/=)
+
+1. *Persistent Multi-Epoch =fiber-runtime= (=context.scm=, =scheduler.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=)*:
+   - Added production reusable runtime API matching =tokio::runtime::Runtime=: =make-fiber-runtime=, =fiber-runtime?=, =fiber-runtime-workers=, =fiber-runtime-closed?=, =fiber-runtime-block-on=, =fiber-runtime-shutdown!=, and =with-fiber-runtime=.
+   - Uses monotonic odd/even =%sched-epoch-seq=, a dedicated =%sched-ext-spawned= counter (keeping per-carrier =spawned-vec[i]= 100% single-writer owner-only =STLR=), a dedicated =epoch-parker= (=__ulock_wait=/=futex=), and a mutex gate serializing concurrent external OS-thread =block-on= callers while preserving native per-epoch quiescence, exception propagation, and control-state isolation.
+   - Updated =%io-park-and-poll-driver!= to check =%sched-check-quiescent-or-exit!= so persistent runtimes sleep at 0% CPU between epochs.
+2. *Dynamic 2-Level C FD Slab & Lock-Free Dekker Zero-Waiter Filter (=io.scm=, =io-reactor.scm=)*:
+   - Moved =r_gen=, =w_gen=, =has_waiter=, and =armed= into lazily allocated 1024-entry C slab chunks (=fiber_io_fd_state_t=).
+   - =fiber_io_slab_bump_and_filter= increments =r_gen=/=w_gen= (=seq_cst=) and filters against =has_waiter= (=seq_cst=) directly inside =kevent=/=epoll_wait= C loops, absorbing spurious zero-waiter =EVFILT_WRITE=/=EVFILT_READ= edges in pure C with 0 locks and 0 Scheme dispatch.
+   - Waiter-abort paths under =stripe_lock= conditionally clear =has_waiter= only when =r-fast == #f && rw == '() && rs == '()=, preserving concurrent parked waiters.
+3. *Fused Exact/All & POSIX Scatter/Gather Vectored Async I/O (=io.scm=, =io-reactor.scm=, =io-tcp.scm=)*:
+   - Added C-fused non-blocking loops and public APIs =fiber-fd-read-exact!=, =fiber-fd-write-all!=, =fiber-tcp-read-exact!=, fused =fiber-tcp-write-all!=, plus arbitrary-length POSIX scatter/gather =fiber-tcp-readv!= and =fiber-tcp-writev!= (stack-allocated 64-=iovec= batches, zero heap alloc, chunked for >64 buffers) and =fiber-pipe= read-end =EV_CLEAR= pre-arming.
+
+** Formal Verification (3-Layer Proof Stack — Hardened for Cross-Epoch ABA)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_persistent_rt_and_c_dekker_io_smp.qnt=):
+  - *4/4* deterministic tests passing (=2,376ms=), including =staleCarrierAbaRejectedAcrossEpochsTest= (2 concurrent carriers across Epoch 1 -> Epoch 2) and =concurrentReaderBAbortPreservesReaderAWaiterTest=.
+  - *10,000* random traces (=max-steps=30=, =875ms=): *0 invariant violations* on =allInv= (=hasWaiterSoundInv=, =zeroLostWakeupInv=, =persistentRtAbaSafeInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberPersistentRtAndCDekkerIoRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =io_c_poller_harvest_preserves_inv=, =io_reader_a_park_preserves_inv=, =rt_start_epoch_preserves_inv=, =rt_stale_carrier_cas_is_noop= (complete ABA immunity), =rt_active_carrier_cas_preserves_inv=, and =rt_shutdown_preserves_inv=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-persistent-rt-and-c-dekker-io-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 23 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*6/6 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_POLLER_RELAXED_DEKKER=, =MUTANT_READER_CLEAR_OTHER_WAITER=, =MUTANT_POLLER_SKIP_GEN_INC=, =MUTANT_RT_EARLY_EXIT=, =MUTANT_RT_STALE_ROOT_DONE=, and =MUTANT_RT_BOOLEAN_EPOCH_ABA=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=2.3 MB=) and JS (=3.4 MB=) built cleanly with 0 warnings across the modular 3-file I/O layout.
+- *Expanded =(gambit fiber)= suite* (+224 new assertions covering 20-epoch =fiber-runtime= reuse, error recovery, concurrent OS-thread =block-on=, nested-call rejection, idempotent shutdown, fused exact/all I/O & 72-buffer =readv=/=writev=): *3,179 / 3,179 PASS* at =p=1= (=10.94s=), *3,178 / 3,178 PASS* at =p=4= (=5.10s=), *3,179 / 3,179 PASS* at =p=12= (=5.24s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=gambit/fiber= 16/16, =gambit/concurrent= 16/16, =gambit/effect= 16/16, =gambit/parallel= 16/16, =srfi/226= 16/16, =srfi/230= 16/16).
+- *Adversarial =p=12= stress*: *40/40 PASS* (=101.4s=, =gambit/fiber= =3.62s--6.57s=).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12=; *Kontinuum 4/4*: *OK* at =p=12= (=2.23s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *12/12 PASS* at =p=1= (=5.32s=), =p=4= (=1.95s=), =p=12= (=2.37s=).
+- *12-Core Warm Persistent =with-fiber-runtime= vs Cold =run-fibers= (Load 23.84 -> 19.38)*:
+  - *=ht_async_pipe_pingpong=*: *109,291 ops/s* (P50 =66us=, new 12-core record, *+25.5%* vs Pre-P7 =87k=) vs =99,292= cold.
+  - *=ht_generator_stream=*: *33.47 Mops/s* (0 GCs, P50 =15us=, P99 =201us=) vs =19.80M= cold (*+69.0%* warm reuse).
+  - *=ht_generator_stream_batch16=*: *37.83 Mops/s* vs =19.31M= cold (*+95.9%* warm reuse).
+  - *=ht_async_tcp_stream=*: *2.84 GB/s* (0 GCs); *=ht_abort_cancel_sleep=*: *82k--113.5k ops/s* (P50 =2us=, P99 =6--14us=).
+- *Full 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Warm =with-fiber-runtime=, Host Load 73.87 -> 35.52)*:
+  - *=ht_abort_cancel_sleep=*: *120,048 ops/s* (P50 =2us=, P99 =5us=) vs Rust =38,193= (P50 =7.2us=, P99 =80.0us=) = *3.14x FASTER* (*16x* lower P99).
+  - *=ht_async_tcp_echo=*: *100,324 RPC/s* (P50 =232us=, P99 =1507us=) vs Rust =32,424= (P50 =435.3us=, P99 =7181.5us=) = *3.09x FASTER*.
+  - *=ht_fiber_fanout_100k=*: *1,857,493 tasks/s* (46.9 MiB RSS) vs Rust =1,536,634= (66.4 MiB RSS) = *1.21x FASTER* at 29% lower RSS.
+  - *=ht_async_tcp_stream=*: *2.44 GB/s* vs Rust =3.78 GB/s= = *0.65x* (up from *0.33x* in Sec 116!).
+  - *=ht_async_tcp_select_mux=*: *233,032 ops/s* (0 GCs) vs Rust =366,874= = *0.64x* (up from *0.56x* Pre-P7).
+  - *=ht_async_pipe_pingpong=*: *94,226 ops/s* (P50 =61us=) vs Rust =226,923= (P50 =42.1us=) = *0.42x* (up from *0.28x* in Sec 116).
+  - *=ht_async_tcp_fanout_128=*: *66,977 RPC/s* (P50 =959us=, =93.1k= at load 23.8) vs Rust =128,893= (P50 =866.1us=) = *0.52x* (*1.11x* P50).
+  - *RSS footprint*: Gambit =29.0--53.5 MiB= vs Rust Tokio =66.2--71.8 MiB= (*25%--56% lower RSS*).
+
+
 
