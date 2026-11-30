@@ -304,16 +304,88 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
      [1.45x faster; *0.22x* at p4], =par_alloc_gc_m65536= *0.84x* [1.19x faster],
      =par_gc_pause_live_heap= *0.94x* [1.07x faster]), closes =par_compute_fib= to *1.12x*
      (=S=8.92x= vs Rust =6.70x=), and narrows =par_rest_alloc_m65536= from =2.01x= to *1.44x*.
-5. *Root Cause 5 (Wave 27 — Planned): Recycled Lock-Free Segment Pool, Zero-Closure Batch Work-Stealing, & Parallel Old-Gen Mark-Array Unrolling*
-   - Post-Wave-26 3s =sample= flamegraphs pinpoint the next architectural speedups:
-     (a) =ht_mpmc_pipeline [p12]= (=16.4ms vs 3.2ms=, =GC 19.7%=): lock-free recycled segment pool
-     to eliminate remaining =mark_array.part.0= (=807=) + =mark_reachable_from_marked= (=497=) GC
-     churn and evaluate sharded MPMC lanes for parity with Tokio's sharded per-lane channels;
-     (b) =ht_workstealing_dag [p12]= (=22.2ms vs 6.2ms=): =swtch_pri= (=3710=) +
-     =___H_run_2d_ht_2d_workstealing_2d_dag= (=7928=) + =ws-deque-try-steal!= (=2904=) -> adaptive
-     spin-before-yield + batch stealing (=ws-deque-try-steal-batch!=) and zero-allocation
-     =ws-deque-try-steal-or!= fast paths;
-     (c) =par_oldgen_churn_live [p12]= (=9.3ms vs 5.7ms=, =GC 56.6%=): =mark_array.part.0= (=2556=)
-     + =scan= (=958=) + =__ulock_wait2= (=11362=) -> vectorized / 4-way unrolled card-marking &
-     destination-slab prefetching plus finer parallel work-chunk granularity to cut STW straggler
-     imbalance.
+5. *Root Cause 5 (Wave 27 — Completed): Work-Aware =##thread-yield!= & =host_cpu_count_= Init Fix, Zero-Frame Leaf Atomics, Dekker-Tainted =prim_clean_bits= Global Fast Path, & Zero-Spill =handler_get_key_rest=*
+   - *Architectural root causes solved*:
+     - *Protocol A — Work-Aware =##thread-yield!= & Preserved =host_cpu_count_=*
+       (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/setup.c=,
+       =lib/_thread/smp-thread-ops.scm=):
+       Fixed a latent initialization-order bug where =___setup_mem_vmstate= unconditionally
+       clobbered =host_cpu_count_= back to =2= after =setup_vmstate_owned= had detected
+       =___cpu_count(-1) = 12=, causing all =p >= 4= runs to falsely execute oversubscribed
+       STW GC barrier spins (=256= instead of =4096/1024=) and oversubscribed yield thresholds.
+       Added allocation-progress streak reset (=___hp != last_empty_yield_hp_=), immediate
+       =s == 1u || (s & 7u) == 0u= =runq_nonempty_mask_= stealing, progressive =1 / 4 / 16=
+       =___CPU_RELAX()= (=s < 4 / < 16 / < thr=), and zero-hardcode hardware-adaptive OS hint
+       threshold =(nproc <= host_cpu_count_) ? 64 : 32= (empirically rejecting =thr=4096= after
+       catching =0.55x / cpuRatio=2.188= producer starvation under 11 spinning thieves on 8P+4E
+       cores, and rejecting flat =1/2/4= relax after catching =0.61x/0.78x= =q0= cache-line
+       hammering).
+     - *Protocol B — Outlined Cold Error Helpers & Zero-Frame Leaf =(srfi 230)= / =(gambit concurrent)=*
+       (=lib/srfi/230/230.scm=, =lib/gambit/concurrent/concurrent.scm=):
+       Marks cold error/slow helpers =(declare (not inline))= and bounded loop-free atomic leaves
+       =(declare (not interrupts-enabled))=, keeping inline =(##values #t r)= on high-hit
+       =lf-queue-try-dequeue!= / =ws-deque-try-pop!= while outlining =%values-ok= on 95%-empty
+       =ws-deque-try-steal!=. ARM64 disassembly confirms =srfi/230#atomic-fxbox-ref= shrank
+       =464 -> 131= insts (=-71.8%=, C stack frame =176B -> 0B=), =atomic-fxbox-fetch-add!=
+       =653 -> 184= (=-71.8%=, =176B -> 16B=), =ws-deque-try-steal!= =416 -> 172= (=-58.7%=,
+       =176B -> 64B=), and =concurrent-table-ref= =343 -> 153= (=-55.4%=, =176B -> 32B=).
+     - *Protocol C — Dekker-Tainted Per-VM =prim_clean_bits= & Zero-=ldapr= =___binding_prm_load=*
+       (=include/_gambit/native_platform.h.in=, =include/_gambit/declarations_end.h.in=,
+       =lib/_mem/global-bindings.inc=, =lib/_mem/memory-lifecycle.inc=):
+       Maintains per-VM =prim_clean_bits= + monotonic sticky =prim_tainted_bits= under =SEQ_CST=
+       Dekker re-check so =___binding_glo_load= (for =!TSan= and =___LBLCOUNT < 4000=) and
+       =___binding_prm_load= return immutable =global->prm= directly without =___PRMCELL='s
+       hidden =ldapr= acquire barrier. ARM64 =objdump= confirms =gambit_ht_bench.o1= =ldapr=
+       barriers collapsed =7,340 -> 2,975 (-59.5%, 4,365 acquire barriers eliminated)= with
+       zero extra RMWs on non-primitive global stores.
+     - *Protocol D — Zero-Spill Small-Arity =handler_get_key_rest=*
+       (=lib/_kernel/handlers.scm=):
+       Hoists =dsssl_flag = ___ps->temp4= and takes a direct register sum =stack_slots = j + nb_key + 1=
+       when =k <= 32 && nb_key <= 32=, eliminating address-taken =&staged= / =&stack_slots= spills.
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRestRefinement.lean=, 21 theorems,
+     =0 errors, 0 warnings, 0 sorry=) + dynamic-thread CBMC =--mm pso=
+     (=wave27_work_aware_yield_leaf_atomics_prim_clean_glo_and_key_rest_pso.c=,
+     =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green: 12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 27 impact*: 4/4 native qualification tracks 100% green (Track A
+     *192/192* + *50/50* stress + *8/8* stdlib; Track B full-RTS-instrumented ASan+UBSan
+     *44/44* =0/0= + *4/4* stdlib; Track C TSan *44/44* =0= warnings + *4/4* stdlib + =c8[p4]=;
+     Track D Gerbil v0.19 =1cfb032c= clean =prepare/boot-gxi/stage0= + =boot-gxi -:p4/p12=
+     =GERBIL_W27_SUM=19840= PASS, =0 dirty=; Wave 27 v3 re-verified on Release/ASan/TSan
+     including =t5/t6/c14= with =0= errors/warnings and =wave15[p12]= =0.79s / 124.5 MiB=).
+     5-pair interleaved A/B LBO (=wave26-pre27-build= vs Wave 27 v3):
+     =par_sync_mailbox_cas [p8/p12]= *1.30x / 1.14x* (=cpuRatio=0.750 / 0.867=),
+     =par_alloc_gc_m65536 [p12]= *1.19x* (=rss 92.3 -> 82.0 MiB=),
+     =par_oldgen_churn_live [p8]= *1.18x* (=11.64 -> 9.86ms=),
+     =ht_workstealing_dag [p8/p12]= *1.13x / 1.02x* (=p999 1318 -> 735us [-44.2%]=,
+     =cpuRatio=0.923 / 0.941=), =ht_concurrent_kv_ycsb [p8]= *1.12x* (=cpuRatio=0.900=),
+     =ht_graph_bfs_churn [p12]= *1.08x* (=12.20 -> 11.24ms=, all-time best), and
+     =ht_mpmc_pipeline [p8/p12]= *1.04x / 1.03x* (=p12 p50 6571 -> 4041us [-38.5%]=,
+     =p95 -24.7%=). 3s =sample= flamegraphs (=p12=): =ht_workstealing_dag= =atomic-fxbox-ref=
+     fell =1452 -> 550 (-62.1%)=, =run-ht-workstealing-dag= fell =7928 -> 4980 (-37.2%)=,
+     useful =dag-task-work= rose =3605 -> 4419 (+22.6%)=, =__ulock_wait2= fell =-12.7%=;
+     =par_oldgen_churn_live= =##thread-yield!= fell =2166 -> 1196 (-44.8%)=;
+     =ht_mpmc_pipeline= =__ulock_wait2= fell =7213 -> 4189 (-41.9%)=;
+     =ht_concurrent_kv_ycsb= =__ulock_wait2= fell =4951 -> 4087 (-17.5%)=;
+     =par_sync_mailbox_cas= =__ulock_wait2= fell =2909 -> 1984 (-31.8%)= and
+     =##thread-send-with-mb= fell =446 -> 323 (-27.6%)=.
+     In 10-workload Rust vs Wave 27 v3 Gambit (=w12=, 5 repeats), Gambit achieves *0.29x*
+     (3.44x faster; *0.24x* at =p4=, *0.35x* at =p8=) on =par_sync_mailbox_cas=, *0.43x*
+     (2.30x faster, =214.3M ops/s=, 3.03x lower RSS; sweeps =p1..p12=) on =ht_graph_bfs_churn=,
+     *0.80x* (*0.69x* at =p4=, *0.60x* at =p8=, =34.6M ops/s=, 3.06x lower RSS) on
+     =ht_concurrent_kv_ycsb=, first-ever =p1/p4= wins (*0.85x / 0.79x*) + *1.31x* at =p12=
+     (=10.1 vs 7.7ms=) on =par_oldgen_churn_live=, and narrows =ht_mpmc_pipeline [p12]= from
+     =5.12x= to *3.22x* (=17.7 vs 5.5ms=, =p50 3167 vs 2531us=) and =ht_workstealing_dag [p8/p12]=
+     from =3.58x= to *2.88x / 3.12x*.
+6. *Root Cause 6 (Wave 28 — Planned): Recycled Lock-Free MPMC Segment Pool, Zero-Allocation Batch Stealing, & Parallel Old-Gen Mark-Array Unrolling*
+   - Post-Wave-27 v3 3s =sample= flamegraphs pinpoint the next architectural speedups:
+     (a) =ht_mpmc_pipeline [p12]= (=17.7ms vs 5.5ms=, =GC 20.6%=): lock-free recycled segment pool
+     + sharded lane evaluation to eliminate remaining =mark_array.part.0= (=760=) +
+     =mark_reachable_from_marked= (=628=) GC churn and achieve parity with Tokio's sharded channels;
+     (b) =ht_workstealing_dag [p12]= (=26.8ms vs 8.6ms=): =run-ht-workstealing-dag= (=4980=) +
+     =ws-deque-try-steal!= (=4231=) + =swtch_pri= (=3972=) -> zero-allocation
+     =ws-deque-try-steal-or!= / batch stealing (=ws-deque-try-steal-batch!=) + futex parking for
+     sustained empty steal streaks;
+     (c) =par_oldgen_churn_live [p12]= (=10.1ms vs 7.7ms=, =GC 56%=): =__ulock_wait2= (=11329=) +
+     =mark_array.part.0= (=2563=) + =scan= (=965=) -> 4-way unrolled card-marking & destination-slab
+     prefetching plus finer parallel work-chunk granularity to cut STW straggler imbalance.

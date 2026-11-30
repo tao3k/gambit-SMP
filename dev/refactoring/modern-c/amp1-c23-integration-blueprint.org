@@ -3600,3 +3600,90 @@ by Wave 24's 3s =sample= flamegraphs and =wave15[p12]= pure-yield RSS root-cause
   =lib/_kernel/handlers.scm=); both =nativeRuntimeAdmitted= and =releaseAdmitted= remain
   strictly =false= pending an upstream macOS-clean Gerbil tree completing full recursive
   =gxtest ./...= with =OK=.
+
+
+* 31. Wave 27: Work-Aware =##thread-yield!= & =host_cpu_count_= Init Fix, Zero-Frame Leaf Atomics, Dekker-Tainted =prim_clean_bits= Global Fast Path, & Zero-Spill =handler_get_key_rest=
+
+** Motivation & Root Causes (Wave 26 Post-Optimization Profiling & ARM64 Disassembly)
+1. *Latent =host_cpu_count_= Clobber & Unreset =##thread-yield!= Streak*:
+   - =setup_vmstate_owned()= (=lib/setup.c:6365=) detected =___cpu_count(-1) = 12=, but the subsequent =setup_os_and_mem_vmstate()= -> =___setup_mem_vmstate()= (=lib/_mem/memory-lifecycle.inc:569=) unconditionally overwrote =host_cpu_count_ = 2=, forcing every =p >= 4= topology into oversubscribed STW GC barrier spins (=256= instead of =4096/1024=) and oversubscribed yield thresholds.
+   - Furthermore, =##thread-yield!= never reset =empty_yield_streak_= when heap allocation (=___hp=) advanced, leaving active mutators stuck in =16 × isb= (=2,166= samples on =par_oldgen_churn_live [p12]=) and delaying =runq_nonempty_mask_= checks until =s == 4=.
+2. *Cold Error-Helper Inlining Under =(declare (block))=: =srfi/230= & =gambit/concurrent=*:
+   - Gambit inlined =(##list ...)= / =##raise-type-exception= together with =___group_demand_enter= and =___POLL= into every hot atomic leaf, bloating =srfi/230#atomic-fxbox-ref= to =464= instructions / =176B= C stack frame and =ws-deque-try-steal!= to =416= instructions / =176B= frame.
+3. *Hidden =___PRMCELL= Acquire Barriers in =___binding_glo_load= & =___binding_prm_load=*:
+   - =___PRMCELL(g->prm)= expanded to =__atomic_load_n(..., __ATOMIC_ACQUIRE)= (=ldapr=), emitting *7,340* =ldapr= barriers in =gambit_ht_bench.o1= and blocking GCC from constant-folding =___EQP(___GLO_x, ___PRM_x)= on unmodified primitive bindings.
+4. *Address-Taken =staged= / =stack_slots= Spills in =handler_get_key_rest=*:
+   - Passing =&staged= and =&stack_slots= to =___rest_signed_sum= spilled =j=, =nb_key=, and =staged= to the C stack on every small-arity keyword+rest invocation.
+
+** Implemented Runtime Architecture (=vendor/gambit=, Zero Plan Labels)
+1. *Protocol A — Work-Aware =##thread-yield!= & Preserved =host_cpu_count_=* (=include/_gambit/memory_state.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/setup.c=, =lib/_thread/smp-thread-ops.scm=):
+   - Preserves =host_cpu_count_= across =___setup_mem_vmstate= (=if (host_cpu_count_ < 2) host_cpu_count_ = 2= + post-setup refresh in =setup.c=), verified live as =np=1/4/8/12 -> hw=12, thr=64= and =np=16 -> hw=12, thr=32=.
+   - Adds =___WORD *last_empty_yield_hp_;= to =___pstate_mem=; resets =empty_yield_streak_ = 0u= whenever =___hp != last_empty_yield_hp_=; checks =runq_nonempty_mask_= immediately on =s == 1u || (s & 7u) == 0u=; uses progressive =1 / 4 / 16= =___CPU_RELAX()= (=s < 4 / < 16 / < thr=) and zero-hardcode =(nproc <= host_cpu_count_) ? 64 : 32=.
+   - *Empirical Apple-Silicon discovery*: Testing =thr = 4096= caused 11 spinning thieves to starve Worker 0 on 8P+4E cores (=0.55x=, =cpuRatio = 2.188= on =ht_workstealing_dag [p12]=), and flat =1/2/4= relax hammered =q0= (=0.61x / 0.78x=); progressive =1/4/16= + =thr = 64 : 32= reversed =ht_workstealing_dag [p8/p12]= to *1.13x / 1.02x* (=cpuRatio = 0.923 / 0.941=, =p999 -44.2%=) while keeping =wave15[p12]= at *0.79s / 124.5 MiB*.
+2. *Protocol B — Outlined Cold Error Helpers & Zero-Frame Leaf Atomics* (=lib/srfi/230/230.scm=, =lib/gambit/concurrent/concurrent.scm=):
+   - Marks cold error/slow helpers =(declare (not inline))= and bounded loop-free atomic primitives =(declare (not interrupts-enabled))=, preserving inline =(##values #t r)= on high-hit =lf-queue-try-dequeue!= / =ws-deque-try-pop!= while outlining =%values-ok= on 95%-empty =ws-deque-try-steal!=.
+   - Verified ARM64 disassembly (=unified-1d72c8cb-build=):
+     - =srfi/230#atomic-fxbox-ref=: *464 -> 131 insts (-71.8%)*, frame *176B -> 0B*, =ldapr 3 -> 1=.
+     - =srfi/230#atomic-fxbox-fetch-add!=: *653 -> 184 insts (-71.8%)*, frame *176B -> 16B (-90.9%)*, =ldapr 2 -> 0=.
+     - =ws-deque-try-steal!=: *416 -> 172 insts (-58.7%)*, frame *176B -> 64B (-63.6%)*, =ldapr 4 -> 2=.
+     - =concurrent-table-ref=: *343 -> 153 insts (-55.4%)*, frame *176B -> 32B (-81.8%)*, =ldapr 3 -> 1=.
+     - =ws-deque-push!=: *347 -> 170 insts (-51.0%)*; =lf-queue-enqueue!=: *498 -> 300 insts (-39.8%)*.
+3. *Protocol C — Dekker-Tainted Per-VM =prim_clean_bits= & Zero-=ldapr= =___binding_prm_load=* (=include/_gambit/native_platform.h.in=, =include/_gambit/declarations_end.h.in=, =lib/_mem/memory-lifecycle.inc=, =lib/_mem/global-bindings.inc=):
+   - Adds per-VM =prim_clean_bits[___GLOBAL_INLINE_PAGES]= and monotonic sticky =prim_tainted_bits[___GLOBAL_INLINE_PAGES]= to =___global_slot_store= maintained under =SEQ_CST= Dekker re-check (zero extra RMWs when =prm_val == ___FAL=).
+   - Direct =return global->prm;= on =!TSan= (and =___LBLCOUNT < 4000= in =___binding_glo_load=, keeping =___WORD_LOAD_ACQUIRE= under TSan) collapses ARM64 =ldapr= instructions in =gambit_ht_bench.o1= from *7,340 -> 2,975 (-59.5%, 4,365 barriers eliminated)*.
+4. *Protocol D — Zero-Spill Small-Arity =handler_get_key_rest=* (=lib/_kernel/handlers.scm=):
+   - Hoists =dsssl_flag = ___ps->temp4= and takes register-only =stack_slots = j + nb_key + 1= when =k <= 32 && nb_key <= 32=, avoiding address-taken =&staged= / =&stack_slots= spills.
+
+** Zero-Hardcode Formal Verification (Lean 4 Unbounded-=N= + Dynamic-Thread CBMC =--mm pso=)
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRestRefinement.lean=, =0 errors, 0 warnings, 0 sorry=, 21 theorems proved for unbounded =N, hw, G, k, nbKey : Nat=):
+  - Protocol A: =host_cpu_count_preserved_after_mem_setup=, =yield_thr_pos_and_bounded=, =yield_thr_monotone_oversub=, =yield_work_progress_resets_streak=, =yield_spin_strictly_advances_or_hints=, =yield_first_poll_checks_runq_mask=, =yield_relax_schedule_bounded=.
+  - Protocol B: =srfi230_order_code_valid_range=, =srfi230_load_store_subset_rmw=, =outlined_values_ok_exact_and_zero_empty_alloc=.
+  - Protocol C: =prim_clean_init_inv=, =prim_clean_read_refines_ordinary=, =prim_clean_store_preserves_inv=, =prim_clean_store_other_clears_and_taints=, =prim_clean_taint_is_sticky=, =prim_clean_non_prim_zero_rmw=, =prim_clean_rebind_preserves_inv=, =prim_clean_dekker_concurrent_sound=, =prim_clean_multi_vm_isolated=.
+  - Protocol D: =key_rest_small_stack_slots_no_overflow=, =key_rest_small_total_words_bounded=.
+- *Dynamic-Thread CBMC =--mm pso= Model* (=dev/refactoring/modern-c/models/cbmc/wave27_work_aware_yield_leaf_atomics_prim_clean_glo_and_key_rest_pso.c=):
+  - Zero hardcoded thread counts: parameterized via =-DMODEL_MAX_WORKERS=N= and =__CPROVER_ASYNC_W= across =N ∈ {4, HOST_CPUS=12, 16}= × =MODEL_PROTOCOL ∈ {0,1,2,3}= -> *12/12 SAFE PASS* (=0= failed checks).
+  - *5/5 Mutants Killed* (=rc=10= at live =HOST_CPUS=12=):
+    - =MUTANT_1= (P0): omitted =___hp != last_empty_yield_hp_= streak reset -> KILLED (=rc=10=).
+    - =MUTANT_2= (P1): omitted =prim_clean_bits= clear on non-primitive global write -> KILLED (=rc=10=).
+    - =MUTANT_3= (P1): allowed re-enabling =prim_clean_bits= despite sticky =prim_tainted_bits= -> KILLED (=rc=10=).
+    - =MUTANT_4= (P2): non-atomic =top = t + 1= in leaf =ws-deque-try-steal!= -> KILLED (=rc=10=).
+    - =MUTANT_5= (P3): off-by-one =stack_slots = j + nb_key= missing =+ 1= in =handler_get_key_rest= -> KILLED (=rc=10=).
+
+** Native 4-Track Qualification, Interleaved LBO, Flamegraphs, & Rust Comparison
+- *Track A (Release Unified Matrix + Stress + Official Stdlib)*:
+  - *192/192 PASS*: =100/100= official multicore (=p1/p4/p8/p12=, =t5/t6= 8/8 PASS) +
+    =92/92= adversarial (=amp4..wave27=, 23 suites × 4 topologies; =wave27[p4/p8/p12]= 0.03s–0.07s).
+  - *50/50 PASS* stress repeats (=amp4[p8]= 10/10, =wave27[p8]= 5/5, =wave27[p12]= 5/5,
+    =c14[p8]= 20/20, =c8[p8]= 5/5, =c8[p12]= 5/5) + *8/8 PASS* official stdlib
+    (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4).
+  - Wave 27 v3 re-verified on Release (=wave27[p1/p4/p8/p12]= 4/4 PASS, =wave15[p12]= 0.79s / 124.5 MiB, =wave25[p12]= 0.32s / 87.2 MiB).
+- *Track B (Full-RTS + =.o1= Instrumented Native ASan + UBSan)*:
+  - Core RTS objects (=mem.o= 782/7, =setup.o= 71/6, =_thread.o= 1589/7, =_kernel.o= 237/5 ASan/UBSan symbols) + all =.o1= modules genuinely instrumented: *44/44 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=), plus Wave 27 v3 re-verified on =wave27[p4/p8]= & =t5/t6/c14[p4]= (=0/0=).
+- *Track C (Native TSan)*:
+  - *44/44 PASS* (=0= TSan warnings, incl. rebuilt =gambit/parallel=) + *4/4* official stdlib (=0= warnings) + =c8[p4]= (=0= warnings), plus Wave 27 v3 re-verified on =wave27[p4/p8]= & =t5/t6/c14[p4]= (=0= warnings).
+- *Track D (Gerbil v0.19 =1cfb032c= Clean Bootstrap & SMP Spot-Check)*:
+  - Non-destructive clean from-scratch =prepare / boot-gxi / stage0= (=[*] Done=) + =boot-gxi -:p4= & =-:p12= SMP threads (=GERBIL_W27_SUM=19840=) with =GERBIL_AUDIT_DIRTY=0=.
+- *5-Pair Interleaved A/B LBO (=wave26-pre27-build= vs Wave 27 v3, =.cache/tasks/wave27-profile/lbo_wave27_results.json=)*:
+  - =par_sync_mailbox_cas=: *1.30x* at =p8= (=14.69 -> 11.27ms=, =cpuRatio=0.750=), *1.14x* at =p12= (=19.86 -> 17.48ms=, =cpuRatio=0.867=), *1.04x* at =p1=.
+  - =par_alloc_gc_m65536=: *1.19x* at =p12= (=14.87 -> 12.47ms=, =rss 92.3 -> 82.0MiB=), *1.08x* at =p4=.
+  - =par_oldgen_churn_live=: *1.18x* at =p8= (=11.64 -> 9.86ms=, =gc 5.67 -> 4.81ms=), *1.03x* at =p1=.
+  - =ht_workstealing_dag=: *1.13x* at =p8= (=18.33 -> 16.26ms=, =cpuRatio=0.923=), *1.02x* at =p12= (=20.82 -> 20.50ms=, =p999 1318 -> 735us [-44.2%]=, =cpuRatio=0.941=), *1.03x* at =p1=.
+  - =ht_concurrent_kv_ycsb=: *1.12x* at =p8= (=16.88 -> 15.09ms=, =cpuRatio=0.900=), *1.04x* at =p1=.
+  - =ht_graph_bfs_churn=: *1.08x* at =p12= (=12.20 -> 11.24ms=, all-time best), *1.06x* at =p1/p4= (=p4 p95 106 -> 60us [-43.4%]=, =cpuRatio=0.900=).
+  - =ht_mpmc_pipeline=: *1.04x* at =p8= (=p50 -19.4%=, =cpuRatio=0.917=), *1.03x* at =p12= (=17.67 -> 17.11ms=, =p50 6571 -> 4041us [-38.5%]=, =p95 -24.7%=, =p999 -11.1%=).
+- *Post-Wave-27 v3 3s =sample= Flamegraphs (=.cache/tasks/wave27-profile/sample_w27_summary.json=)*:
+  - =ht_workstealing_dag [p12]=: =srfi/230#atomic-fxbox-ref= fell =1452 -> 550 (-62.1%)=, =run-ht-workstealing-dag= fell =7928 -> 4980 (-37.2%)=, useful =dag-task-work= rose =3605 -> 4419 (+22.6%)=, =__ulock_wait2= fell =1555 -> 1358 (-12.7%)=.
+  - =par_oldgen_churn_live [p12]=: =##thread-yield!= fell =2166 -> 1196 (-44.8%)=.
+  - =ht_mpmc_pipeline [p12]=: =__ulock_wait2= fell =7213 -> 4189 (-41.9%)=, =atomic-fxbox-fetch-add!= fell =499 -> 454 (-9.0%)=.
+  - =ht_concurrent_kv_ycsb [p12]=: =__ulock_wait2= fell =4951 -> 4087 (-17.5%)=.
+  - =par_sync_mailbox_cas [p12]=: =__ulock_wait2= fell =2909 -> 1984 (-31.8%)=, =##thread-send-with-mb= fell =446 -> 323 (-27.6%)=, =##btq-insert!= fell =402 -> 331 (-17.7%)=.
+- *Paired 10-Workload Rust vs Wave 27 v3 Gambit (=.cache/tasks/wave27-profile/rust-vs-gambit-wave27/comparison_w12.json=, =w12=, =r5=)*:
+  - =par_sync_mailbox_cas=: *0.29x* at =p12= (=13.1 vs 45.1ms=, 3.44x faster; sweeps =p4 0.24x=, =p8 0.35x=, =p12 0.29x=).
+  - =ht_graph_bfs_churn=: *0.43x* at =p12= (=14.7 vs 33.8ms=, 2.30x faster, =214.3M ops/s=, 3.03x lower RSS; sweeps =p1..p12=).
+  - =ht_concurrent_kv_ycsb=: *0.80x* at =p12= (=14.2 vs 17.7ms=, =34.6M ops/s=, 3.06x lower RSS; sweeps =p4 0.69x=, =p8 0.60x=, =p12 0.80x=).
+  - =par_oldgen_churn_live=: first-ever =p1/p4= wins (*0.85x / 0.79x*), =p8= *1.13x* (=8.8 vs 7.8ms=), =p12= narrowed =1.63x -> 1.31x= (=10.1 vs 7.7ms=).
+  - =ht_mpmc_pipeline [p12]= narrowed =5.12x -> 3.22x= (=17.7 vs 5.5ms=, =p50 3167 vs 2531us=); =ht_workstealing_dag [p8/p12]= narrowed =3.58x -> 2.88x / 3.12x=.
+- *Cleanliness & Honest Admission Boundary*: =WAVE27_PLAN_LABEL_HITS=0= across all 10
+  modified =vendor/gambit= files (on top of =origin/modern-c= =e4d84ada=); both
+  =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream
+  macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.

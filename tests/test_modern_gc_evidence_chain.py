@@ -28,6 +28,7 @@ LEAN_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave23SchedulerA
 LEAN_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave24FreshNurseryBitmaskStealAndClockRefinement.lean"
 LEAN_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave25CachedTailLfqBatchStealPrimlockGcAndLazyMaskRefinement.lean"
 LEAN_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave26HysteresisLfqFrameDietProgressBackoffAndStealRefinement.lean"
+LEAN_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRestRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -51,6 +52,7 @@ CBMC_WAVE23_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave23_p2c_sched
 CBMC_WAVE24_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave24_fresh_nursery_bitmask_steal_and_lfq_wb_pso.c"
 CBMC_WAVE25_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave25_cached_tail_lfq_batch_steal_primlock_gc_and_lazy_mask_pso.c"
 CBMC_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave26_hysteresis_lfq_frame_diet_progress_backoff_and_steal_pso.c"
+CBMC_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave27_work_aware_yield_leaf_atomics_prim_clean_glo_and_key_rest_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1375,7 +1377,79 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w26["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w26["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w26["unifiedMulticoreMatrixAndStress"]["passed"], 188)
-        self.assertEqual(len(receipt["artifactSha256"]), 62)
+
+        # Wave 27 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + work-aware ##thread-yield! & host_cpu_count_ init preservation, cold-error-outlined
+        # zero-frame leaf (srfi 230) & (gambit concurrent), Dekker-tainted per-VM prim_clean_bits
+        # & zero-ldapr ___binding_prm_load, and zero-spill small-arity handler_get_key_rest
+        lean_w27 = LEAN_WAVE27_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w27))
+        for thm in (
+            "host_cpu_count_preserved_after_mem_setup",
+            "yield_thr_pos_and_bounded",
+            "yield_thr_monotone_oversub",
+            "yield_work_progress_resets_streak",
+            "yield_spin_strictly_advances_or_hints",
+            "yield_first_poll_checks_runq_mask",
+            "yield_relax_schedule_bounded",
+            "srfi230_order_code_valid_range",
+            "srfi230_load_store_subset_rmw",
+            "outlined_values_ok_exact_and_zero_empty_alloc",
+            "prim_clean_init_inv",
+            "prim_clean_read_refines_ordinary",
+            "prim_clean_store_preserves_inv",
+            "prim_clean_store_other_clears_and_taints",
+            "prim_clean_taint_is_sticky",
+            "prim_clean_non_prim_zero_rmw",
+            "prim_clean_rebind_preserves_inv",
+            "prim_clean_dekker_concurrent_sound",
+            "prim_clean_multi_vm_isolated",
+            "key_rest_small_stack_slots_no_overflow",
+            "key_rest_small_total_words_bounded",
+        ):
+            self.assertRegex(lean_w27, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w27 = CBMC_WAVE27_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w27)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w27)
+            self.assertIn(macro, blueprint)
+
+        np_h = (ROOT / "vendor/gambit/include/_gambit/native_platform.h.in").read_text()
+        de_h = (ROOT / "vendor/gambit/include/_gambit/declarations_end.h.in").read_text()
+        gb_inc = (ROOT / "vendor/gambit/lib/_mem/global-bindings.inc").read_text()
+        srfi230_src = (ROOT / "vendor/gambit/lib/srfi/230/230.scm").read_text()
+
+        self.assertIn("last_empty_yield_hp_", ms_h)
+        self.assertIn("last_empty_yield_hp_", ml_inc)
+        self.assertIn("last_empty_yield_hp_", thread_scm)
+        self.assertIn("host_cpu_count_ < 2", ml_inc)
+        self.assertIn("prim_clean_bits", np_h)
+        self.assertIn("prim_tainted_bits", np_h)
+        self.assertIn("prim_clean_bits", de_h)
+        self.assertIn("prim_clean_bits", gb_inc)
+        self.assertIn("prim_tainted_bits", gb_inc)
+        self.assertIn("(not interrupts-enabled)", srfi230_src)
+        self.assertIn("%values-ok", conc_src)
+        self.assertIn("dsssl_flag", kernel_scm)
+
+        w27 = receipt["verificationResults"]["wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRest"]
+        self.assertEqual(w27["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w27["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w27["lean4UnboundedNProof"]["theoremsProved"], 21)
+        self.assertEqual(w27["cbmcWave27ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w27["cbmcWave27ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w27["cbmcWave27ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w27["cbmcWave27PsoMutants"]["killed"], 5)
+        self.assertEqual(w27["runtimeTsanQualification"]["passed"], 44)
+        self.assertEqual(w27["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w27["runtimeAsanUbsanQualification"]["passed"], 44)
+        self.assertEqual(w27["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w27["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w27["unifiedMulticoreMatrixAndStress"]["passed"], 192)
+        self.assertEqual(len(receipt["artifactSha256"]), 64)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
