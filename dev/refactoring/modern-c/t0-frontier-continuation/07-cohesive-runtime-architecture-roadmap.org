@@ -1,0 +1,146 @@
+#+TITLE: Frontier T0 Continuation Architecture — Part 7: Cohesive Runtime Architecture Roadmap & Anti-Fragmentation Programs (P1--P4)
+#+AUTHOR: Gambit SMP Modern-C Architecture Review
+#+STARTUP: overview
+
+* Overview
+
+This chapter records the holistic post-Stage M48 architectural audit of Gambit SMP's
+=(gambit fiber)= runtime, C/Scheme I/O substrate, Rust Tokio benchmark suite, and
+downstream Gerbil Kontinuum stack, and establishes a *4-Phase Cohesive Advancement
+Program (Programs P1--P4, Stages M49--M52)* designed to eliminate piecemeal
+fragmentation and deliver complete end-to-end production runtime parity.
+
+* Holistic Post-Stage M48 Architectural Audit
+
+** 1. Current Inventory & Maturity
+
+At the close of Stage M48 (=vendor/gambit@7b4fe431=, =gambit-SMP@0695e335=):
+- *=(gambit fiber)=*: *224 exported public symbols* across *15,722 non-test LOC*
+  (25,311 LOC including tests), delivering a complete in-memory concurrency layer:
+  work-stealing Chase-Lev scheduler, 128B-padded C23 atomics, sharded spin-inbox
+  timer wheels, 6 channel families (bounded Vyukov MPMC, unbuffered rendezvous,
+  zero-=seq[]= SPSC, lock-free unbounded MPMC, single-word oneshot, watch/broadcast),
+  waiter-bit-in-state locks/semaphores/rwlocks/barriers/condvars/once/latch/notify/
+  cancel-tokens/rate-limiters, structured nurseries/tasks/promises/pools/join-sets,
+  and *12/12 unified =fiber-select= endpoints* with fair and =(biased:)= modes.
+- *Gambit C/Scheme Runtime*: =lib/os_io.c= already provides =kqueue= (Darwin/BSD),
+  =epoll= (Linux), and =poll=/=select= backends with FD-generation custody (=dev_gen=),
+  while =lib/_io.scm= dispatches blocking waits through =##wait-for-io!= in
+  =lib/_thread/smp-mutex.scm=.
+- *Rust Tokio Benchmark Baseline*: =benchmarks/rust-smp/src/main.rs= tracks 14
+  12-core SMP benchmarks (compute, GC/allocation, mailbox CAS, YCSB KV, MPMC
+  pipeline, BFS, work-stealing DAG, effect ping-pong, generator streams, 100k fiber
+  fanout, and =full_load_hybrid_tokio_rayon=).
+- *Downstream Gerbil (=gerbil-smp=)*: =src/std/sync/*= and =src/std/io/*= have
+  zero direct integration with =(gambit fiber)= (its vendored =fiber/= snapshot
+  dates back to Stage M10).
+
+** 2. Four Systemic Gaps & Fragmentation Root Causes
+
+Continuing piecemeal 2--3 helper additions across existing in-memory sync types
+would yield diminishing returns while leaving four foundational gaps open:
+
+1. *Internal Structural Fragmentation in =(gambit fiber)=*:
+   - =sync.scm= grew into a *1,752-line monolith* bundling 6 unrelated domains
+     (=fiber-task=, =fiber-promise=, timeout scopes, parallel combinators,
+     =fiber-ticker=, =fiber-pool=, =fiber-join-set=).
+   - The 5-state timed waiter CAS protocol (=0=ARMING, 1=PARKED, 2=WOKEN,
+     3=EARLY_WOKEN, 4=TIMED_OUT=), mixed FIFO waiter-queue draining, and 4-state
+     select-list wake loops were duplicated across 7 separate modules (=timer.scm=,
+     =locks.scm=, =oneshot.scm=, =pubsub.scm=, =unbounded.scm=, =barriers.scm=,
+     and =sync.scm=).
+2. *Zero Non-Blocking Async I/O Reactor & Missing OS Blocking-Offload Pool*:
+   - =(gambit fiber)= currently has *zero* async I/O primitives. Any fiber invoking
+     standard Gambit port/TCP/pipe/subprocess I/O enters =##wait-for-io!=, which
+     parks the *entire OS worker carrier thread*, starving or deadlocking the M:N
+     scheduler once =W= fibers block concurrently.
+   - There is no dedicated OS blocking-offload pool (=tokio::task::spawn_blocking=)
+     for synchronous filesystem, DNS, or blocking C FFI calls.
+3. *Cooperative-Only Cancellation & Missing Fiber-Local Structured Context*:
+   - =nursery-cancel!= and =fiber-cancel-token-cancel!= require manual polling or
+     explicit =fiber-select= arms; there is no unified interruptible waiter protocol
+     for =fiber-task-abort!=, =fiber-semaphore-close!=, or inherited
+     =with-fiber-local= / =fiber-current-cancel-token= context.
+4. *End-to-End 12-Core Tokio Parity & Downstream Gerbil Bridge Gap*:
+   - No unified 12-core end-to-end benchmark harness covers async TCP I/O,
+     =spawn_blocking=, and hybrid workloads alongside =benchmarks/rust-smp=, and
+     Gerbil's =:std/sync= / =:std/io= do not yet bridge onto =(gambit fiber)=.
+
+* 4-Phase Cohesive Advancement Program (Programs P1--P4)
+
+| Program | Stage / Phase | Cohesive Pillar | Core Deliverables & Exit Criteria |
+|---------+---------------+-----------------+-----------------------------------|
+| *P1* | Stage M49 (Phase C102) | *Structural Consolidation & Unified Waiter Kernel* | Extract =waiter.scm= (single source of truth for 5-state timed waiter CAS, early-handoff acquire visibility, select wake lists, and mixed FIFO queue drains); decompose 1,752-line =sync.scm= into =task.scm=, =combinators.scm=, =pool.scm=, and =joinset.scm=; prove unified waiter kernel across Quint + Lean 4 + CBMC PSO (4/4 mutants); verify 0% performance regression across full 96/96 + 40/40 + Gerbil matrix. |
+| *P2* | Stage M50 (Phase C103) | *Native Non-Blocking Async I/O Reactor & Blocking Offload Pool* | Build =io.scm= (C =kqueue=/=epoll=/=poll= one-shot fd reactor + JS dual-target fallback, zero-carrier-blocking TCP listener/stream/fd readiness =fiber-tcp-listen=, =accept!=, =connect!=, =read!=, =write!=, =close!=, timed I/O, and native =fiber-select= I/O arms) + =blocking.scm= (lazily-spawned bounded OS thread offload pool =fiber-spawn-blocking= / =fiber-blocking-call= / =timeout=) plugged directly into =waiter.scm=. |
+| *P3* | Stage M51 (Phase C104) | *Unified Interruptible Cancellation & Fiber-Local Context* | Extend =waiter.scm= with cancelable-waiter hooks so =fiber-task-abort!=, =fiber-join-set-abort-all!=, and =fiber-semaphore-close!= cleanly unpark and unwind fibers blocked in channels, locks, timers, or async I/O without leaking locks/permits/fds; add structured =with-fiber-local= & inherited =fiber-current-cancel-token=. |
+| *P4* | Stage M52 (Phase C105) | *12-Core End-to-End Tokio Parity Suite & Gerbil Kontinuum Bridge* | Build unified 12-core Gambit-vs-Rust Tokio benchmark suite (channels, select, timers, async TCP echo/fanout, =spawn_blocking=, hybrid) and bridge =(gambit fiber)= cleanly into Gerbil =gerbil-smp= (=:std/sync= / =:std/io=) with full regression verification. |
+
+* 110. Program P1 / Stage M49 (Phase C102): Unified 5-State Waiter & Wake Kernel (=waiter.scm=) + 4-Way Domain Decomposition of =sync.scm=
+
+** Architecture & Implementation (=lib/gambit/fiber/=)
+
+1. *Single-Source-of-Truth Waiter & Wake Kernel (=waiter.scm=, =_internal#.scm=)*:
+   - Extracts the 5-state timed waiter protocol (=0=ARMING, 1=PARKED, 2=WOKEN,
+     3=EARLY_WOKEN, 4=TIMED_OUT=) and mixed queue wakeup primitives into
+     =lib/gambit/fiber/waiter.scm= (included immediately after =context.scm= inside
+     the single =(block)= compilation unit so every helper inlines with zero call tax):
+     - =%waiter-est-claim!=, =%waiter-est-timeout!=, =%waiter-est-park!=
+     - =%timed-entry-claim!=, =%timed-entry-timeout!=, =%timed-entry-park!=
+     - =%wake-select-list!=, =%wake-waiter-list!=, =%drain-mixed-waiters!=
+   - Eliminates duplicated CAS/drain/wake boilerplate across 6 modules:
+     - =timer.scm= delegates =%timed-entry-claim!= / =%timed-entry-timeout!= to =waiter.scm=.
+     - =locks.scm= delegates =%fsem-claim-entry!= / =%fsem-timeout-entry!= to =%waiter-est-*=.
+     - =oneshot.scm= delegates =%fnot-claim-entry!= to =%waiter-est-claim!=.
+     - =pubsub.scm= delegates =%fwatch-wake-selects!= and =%fbc-wake-selects!= to =%wake-select-list!=.
+     - =unbounded.scm= delegates =%uch-wake-all-receivers!= to =%drain-mixed-waiters!= + =%wake-waiter-list!= + =%wake-select-list!=.
+     - =joinset.scm= delegates =%fjs-wake-all!=, =%fjs-pop-locked!=, and =fiber-join-set-drain-ready!= to =%drain-mixed-waiters!= and =%wake-waiter-list!=.
+2. *4-Way Domain Decomposition of Monolithic =sync.scm= (1,752 LOC -> 4 focused modules)*:
+   - =task.scm= (573 LOC): =fiber-task= (=fiber-async=, =fiber-await=, =fiber-try-await=,
+     =fiber-await-timeout=, =fiber-timeout=) & =fiber-promise=.
+   - =combinators.scm= (366 LOC): =with-nursery-timeout=, =fiber-join-all= / =timeout=,
+     =fiber-race= / =timeout=, =fiber-map=, =fiber-for-each=, and =fiber-ticker=.
+   - =pool.scm= (263 LOC): =fiber-pool= bounded worker pool & batch submission.
+   - =joinset.scm= (565 LOC): =fiber-join-set= dynamic task set & batch drain/join-all.
+   - Removes monolithic =sync.scm= and updates =fiber.scm= and =makefile= cleanly.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_unified_waiter_kernel_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=102ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=timedEntrySafetyInv=, =mixedDrainConservationInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberUnifiedWaiterKernelRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: terminal immutability
+    (=terminal_blocks_claim=, =terminal_blocks_timeout=), mutual exclusion and
+    exact-once resume across all 4 interleavings (normal/early claim vs normal/early
+    timeout), and =drain_mixed_exact_conservation=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-unified-waiter-kernel-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 25 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_NO_ACQUIRE_ON_EARLY_PARK=, =MUTANT_DOUBLE_WAKE_ON_EARLY_CLAIM=,
+    =MUTANT_TIMEOUT_OVERWRITES_WOKEN=, =MUTANT_MIXED_DRAIN_STOPS_ON_DEAD=.
+
+** Verification & Native =.o1= Non-Regression Benchmarks (Apple M2 Pro, Darwin arm64)
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.9 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.8 MB) built cleanly with zero warnings.
+- *Targeted =(gambit fiber)= suite*: *2,445 / 2,445* passed at =p=1=, =p=4=, and =p=12=
+  (+10 deterministic mixed-queue/unified-waiter assertions across unbounded channels,
+  semaphores, notify, watch, and broadcast).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=,
+  =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=25x gambit/fiber + 20x gambit/concurrent=, guarded by
+  external =SIGKILL= watchdogs since =gsi= intercepts =SIGALRM=): *45/45 PASS*
+  (=5.07s--7.51s= per fiber suite run).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4*
+  (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *Native =.o1= Non-Regression Throughput (Host Load 74.39 / 98.21)*:
+  - *=fiber-watch-send-if-modified!= (4 parked subscribers, 20K unchanged storm)*:
+    *28.66 Mops/s* (=w=1=), *28.09 vs 0.204 Mops/s* (*137.40x* at =w=12=, zero
+    regression after =waiter.scm= consolidation).
+  - *=fiber-join-set-drain-ready!= vs =try-join-next!= (32K items, =w=12=)*:
+    *7.44 vs 0.559 Mitems/s* (*13.31x* under heavy contention, confirming zero
+    inlining overhead from splitting =sync.scm= into =task.scm= / =combinators.scm= /
+    =pool.scm= / =joinset.scm=).
