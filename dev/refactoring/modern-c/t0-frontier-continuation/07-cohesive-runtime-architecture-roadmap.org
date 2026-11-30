@@ -526,3 +526,111 @@ offload queue (=8,875 jobs/s=, =95.4 ms= P99), and (2) stale channel =rx_wait= /
     (P99 *117.2 us*) = *2.05x FASTER than Rust Tokio*.
   - *=ht_fiber_fanout_100k=*: *1.30 Mtasks/s* (44.8 MiB RSS) vs Rust *677k tasks/s*
     (65.4 MiB RSS) = *1.92x FASTER than Rust Tokio*.
+
+* 115. Program P6 / Stage M54 (Phase C107): Persistent Edge-Triggered Async I/O Reactor, Fused Multi-Channel Select Fast-Poll & Core-Local Channel LIFO Affinity
+
+Following the Program P5 blocking-pool breakthrough, Program P6 closes the
+remaining 12-core throughput and scaling gaps identified across async TCP I/O,
+multi-channel =fiber-select=, and bounded producer/consumer channels in one
+cohesive three-pillar architecture pass.
+
+** Architecture & Implementation
+
+1. *Persistent Edge-Triggered Async I/O Reactor (=EV_CLEAR= / =EPOLLET=) + Readiness Epochs (=io.scm=, =atomics.scm=, =scheduler.scm=)*:
+   - Replaced per-=EAGAIN= =EV_ONESHOT= / =EPOLLONESHOT= kernel syscalls on
+     =fiber-tcp-read!=, =fiber-tcp-write!=, =fiber-tcp-accept!=, =fiber-fd-read!=,
+     and =fiber-fd-write!= with persistent =EV_CLEAR= / =EPOLLET= registration
+     (=fiber_io_reactor_arm_edge= / =%io-c-arm-edge!=) armed once per =(fd, dir)=.
+   - Added O(1) direct-indexed FD slot storage (=%ior-fd-vec= size 4096 +
+     =%ior-table= overflow) with per-fd monotonic readiness epochs (=r-gen= /
+     =w-gen=) snapshotted lock-free via =%io-peek-gen-acq= before non-blocking
+     syscalls and verified under =%ior-lock= inside zero-allocation 3-arg
+     =%io-park-edge-cont!= (eliminating per-=EAGAIN= vector allocations and
+     guaranteeing zero lost wakeups under ARM64 / PSO).
+   - Monotonic edge-mode interop (driven directly by a Quint counterexample
+     before coding): =%io-sel-register!=, =%io-park-cont!=, and
+     =%io-park-timeout-cont!= never downgrade an already =EV_CLEAR=-armed fd back
+     to =EV_ONESHOT= (re-arming =EV_CLEAR= / =EPOLLET= preserves persistent
+     delivery while immediately triggering if already level-ready).
+   - Non-thundering-herd wakeups: =fiber_parker_wake_one_uncond_ptr= in
+     =atomics.scm= wakes a single parked OS carrier when =pushed == 1= instead of
+     broadcasting to all 12 carriers, and =%sched-switch-next!= cooperatively
+     drains ready I/O events every 16 ticks (1 null-check branch when I/O unused).
+2. *Fused Single-C-Call Multi-Channel =fiber-select= Fast-Poll & Zero-=seq_cst= Open-Empty =fiber-try-recv!= (=select.scm=, =channel.scm=, =fiber#.scm=, =fiber.sld=)*:
+   - Added =%CH-CLOSED-EMPTY= tag in =%ch-recv-fast-c!= (reading =tail_p= bit 0
+     with acquire ordering on empty check) to eliminate the redundant =seq_cst=
+     =(%ch-closed-seq? ch)= hardware barrier on every open-empty =fiber-try-recv!=
+     and =fiber-recv!= poll while preserving 100% linearizable closed-drain -> =#!eof=.
+   - Added =%select-poll-ch4-c!= / =%select-poll-ch4!= / =%select-take-val!= in
+     =select.scm= and wired 2..4-arm pure-=recv:= =fiber-select= forms in both
+     =fiber#.scm= and =fiber.sld= to execute fair-rotating or =(biased:)=
+     multi-channel polling with built-in 4-pass micro-spin in a single C call
+     (zero Scheme dispatch, zero =ops=/closure allocations, instant fallback to
+     the full 14-endpoint generic path for non-channel, unbuffered, closed, or
+     blocked selects).
+3. *Core-Local L1 LIFO Affinity on Full-Ring Channel Wakeups & Fence-Free Acquire Vyukov Ring (=channel.scm=, =channel-batch.scm=, =channel-send.scm=)*:
+   - Fixed 12-core full-ring cross-core lockstep thrashing in =%ch-recv-fast-c!=
+     inline =tx-fast= refill: keeps the woken sender core-local in =ctx.lifo=
+     when the ring is near-full (=buffered >= 75% cap=) instead of ejecting it
+     to =dq= + waking another OS carrier on every single item.
+   - Removed unconditional =%ch-flush-lifo-to-dq!= on single-waiter wakes in
+     =%ch-wake-n-receivers!= / =%ch-wake-n-senders!= (=channel-batch.scm=),
+     preserving automatic LIFO-eviction spill for >=2 waiters while keeping
+     1-to-1 batched producer/consumer lanes L1-hot on their own core.
+   - Switched Vyukov MPMC =seq[idx]= loads in =%ch-send-fast-c!= and
+     =%ch-recv-fast-c!= to acquire (=mo=1=) without redundant
+     =__atomic_thread_fence(__ATOMIC_ACQUIRE)=, and added SATB-guarded write
+     barriers in =channel-send.scm=.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_edge_io_select_channel_smp.qnt=):
+  - Caught a real =EV_CLEAR -> EV_ONESHOT= downgrade race on the first run and
+    validated the monotonic =ioSelectRearmEdge= design.
+  - *6/6* deterministic =run *Test= scenarios passing (=352ms=).
+  - *10,000* random simulation traces (=max-steps=40=, =1,825ms=): *0 invariant violations*
+    (=ioZeroLostWakeupInv=, =ioClosedNoWaitersInv=, =ioAccountingInv=,
+    =chConservationInv=, =chTxWaitBitInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberEdgeIoSelectChannelRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*:
+    =io_init_inv=, =io_peer_write_preserves_inv=, =io_reactor_drain_preserves_inv=,
+    =io_reader_park_under_lock_preserves_inv=, =io_select_rearm_edge_preserves_inv=,
+    =io_close_fd_preserves_inv=, =ch_pop_refill_lifo_preserves_inv=, and
+    =closed_poll_never_open_empty=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-edge-io-select-channel-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 17 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_IO_SKIP_GEN_CHECK=, =MUTANT_IO_SKIP_GEN_INC=,
+    =MUTANT_RING_RELAXED_SEQ_NO_ACQ=, =MUTANT_CLOSE_SKIP_CLOSED_TAG=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=fiber@gambit409008@C/fiber.o1=, 2.2 MB)
+  and JS (=fiber@gambit409008@js/fiber.o1=, 3.2 MB) built cleanly with 0 warnings.
+- *Targeted =(gambit fiber)= suite*: *2,955 / 2,955 PASS* at =p=1= (=8.04s=),
+  =p=4= (=3.86s=), and =p=12= (=4.12s=) (31%--42% faster test execution).
+- *6-suite SMP matrix*: *96/96 PASS* (=154.3s=, =gambit/fiber= 16/16 in =72.2s=).
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*
+  (=111.5s=, =4.37s--6.03s= per fiber run).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=7.41s=), =p=4= (=4.40s=),
+  =p=12= (=4.35s=); *Kontinuum 4/4*: *OK* at =p=12= (=0.83s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*:
+  *12/12 PASS* at =p=1= (=5.24s=), =p=4= (=0.97s=), =p=12= (=1.02s=).
+- *Standalone 12-Core Before vs After P6 Gains (C-compiled =gambit_fiber_bench.o1=, load ~26--30)*:
+  - *=ht_generator_stream=*: =25.15 Mops/s= (P99 =447us=) -> *45.20 Mops/s* (P50 =18us=, P99 =176us=) (*+79.7%* throughput, *-60.6%* P99).
+  - *=ht_generator_stream_batch16=*: =34.78 Mops/s= (P99 =733us=) -> *56.41 Mops/s* (P50 =10us=, P99 =383us=) (*+62.2%* throughput, *-47.7%* P99).
+  - *=ht_select_4ch_fanin=*: =5.25 Mops/s= (P50 =28us=, P99 =1975us=) -> *9.35 Mops/s* (P50 =16us=, P99 =964us=) (*+78.3%* throughput, *-51.2%* P99).
+  - *=ht_async_tcp_echo=*: =61,660 RPC/s= (P50 =379us=, P99 =2521us=) -> *91,019 RPC/s* (P50 =258us=, P99 =1695us=) (*+47.6%* throughput, *-32.8%* P99).
+  - *=ht_async_tcp_stream=*: =2.68 GB/s= -> *3.81 GB/s* (*+42.3%* throughput).
+  - *=ht_effect_pingpong=*: =7.43 Mops/s= (P50 =73us=) -> *9.36 Mops/s* (P50 =49us=) (*+26.0%* throughput).
+- *12-Core Head-to-Head Parity Report vs Rust =tokio 1.54.1= (Host Load 22.50)*:
+  - *=ht_abort_cancel_sleep=*: *108,648 ops/s* (P99 =15us=) vs Rust =14,949 ops/s= (P99 =485.6us=) = *7.27x FASTER than Rust Tokio*.
+  - *=ht_spawn_blocking_4k=*: *397,015 jobs/s* (P99 =2.36ms=) vs Rust =117,547 jobs/s= (P99 =3.14ms=) = *3.38x FASTER than Rust Tokio*.
+  - *=ht_sem_fast=*: *154.01 Mops/s* vs Rust =108.32 Mops/s= = *1.42x FASTER than Rust Tokio*.
+  - *=ht_generator_stream_batch16=*: *45.74 Mops/s* (P50 =10us=) vs Rust =44.33 Mops/s= = *1.03x FASTER than Rust Tokio* (crossed 1.0x parity from 0.52x!).
+  - *=ht_fiber_fanout_100k=*: *1.87 Mtasks/s* (43.3 MiB RSS) vs Rust =1.99 Mtasks/s= (68.8 MiB RSS) = *0.94x* Rust at *37% lower RSS*.
+  - *=ht_generator_stream=* (single-item): *25.72 Mops/s* (P50 =14us=) vs Rust =44.33 Mops/s= = *0.58x* Rust (up from 0.43x).
+  - *=ht_async_tcp_echo=*: *61,023 RPC/s* (P50 =310us=) vs Rust =117,690 RPC/s= = *0.52x* Rust; *=ht_select_4ch_fanin=*: *7.17 Mops/s* (P50 =19us=) vs Rust =14.47 Mops/s= = *0.50x* Rust (=fiber_select_4ch_fanin_64= *17.51us* = 274ns/select).
+  - *RSS footprint*: Gambit =29.0--50.6 MiB= vs Rust Tokio =68.6--72.8 MiB= (*30%--58% lower RSS*).
+
