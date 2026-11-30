@@ -1612,3 +1612,50 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *=fiber-unbounded-len= wait-free shared read*: *49.28 Mops/s* (=w=1=, 20 ns/op) -> *161.32 Mops/s* (=w=12=, 6.0M reads in 37.2 ms).
   - *Direct zero-channel =fiber-promise-await-timeout= vs pre-M37 =fiber-select= baseline (parked + woken)*: *0.63 Mops/s* vs *0.35 Mops/s* (*1.80x* speedup at =w=1=); *0.85 Mops/s* vs *0.21 Mops/s* (*4.05x* speedup at =w=12=, 240k timed awaits in 282.7 ms vs 1,132.7 ms).
   - *Direct zero-channel =fiber-await-timeout= (full =fiber-async= + =fiber-yield= + timed park + wake)*: *0.60 Mops/s* (=w=1=) -> *0.63 Mops/s* (=w=12=).
+
+
+* Section 99: Stage M38 (Phase C91) — Batched Lock-Free Unbounded Channels (=send-batch!= / =try-recv-batch!= / =drain!=), Timed Wait-Bit =fiber-mutex-lock-timeout!=, & Direct Zero-Channel Timed =fiber-cancel-token-wait!= / =fiber-latch-wait-timeout!=
+:PROPERTIES:
+:CUSTOM_ID: sec-99-stage-m38-batch-unbounded-and-timed-mutex-latch
+:END:
+
+** 99.1 Three-Layer Formal Verification (Quint + Lean 4 + CBMC)
+
+- *Quint specification*: [[file:../models/quint/fiber_batch_unbounded_and_timed_mutex_latch_smp.qnt][fiber_batch_unbounded_and_timed_mutex_latch_smp.qnt]]
+  - Proves batched unbounded length conservation (=inv_uch_batch_conservation=), last-batch-after-close broadcast to parked receivers (=inv_uch_batch_close_broadcast=), timed wait-bit mutex single-wake exclusivity (=inv_mtx_single_wake_a=) and skip-dead-entry ownership soundness (=inv_mtx_ownership_sound=), plus direct timed latch/cancel-token single-wake exclusivity and stale-waiter cleanup (=inv_latch_single_wake_and_clean=).
+  - *5/5* deterministic Quint tests passing (94 ms) + *10,000* random simulation traces (206 ms at 48,544 traces/s) with *0 violations*.
+- *Lean 4 mechanized refinement proof*: [[file:../models/lean4/FiberBatchUnboundedAndTimedMutexLatchRefinement.lean][FiberBatchUnboundedAndTimedMutexLatchRefinement.lean]]
+  - Compiles cleanly (=exit 0=, *0 warnings*, *0 =sorry=*).
+- *CBMC PSO concurrent harness*: [[file:../../../../verification/cbmc/fiber-batch-unbounded-and-timed-mutex-latch-smp/harness.c][harness.c]]
+  - Clean run (=cbmc --mm pso=): *0 of 27 failed* (=VERIFICATION SUCCESSFUL=).
+  - *4/4* adversarial negative mutants caught:
+    1. =-DMUTANT_UCH_BATCH_NO_LAST_BROADCAST= (1/27 failed: omits broadcast when last batch drains after close).
+    2. =-DMUTANT_MTX_HANDOFF_TO_TIMED_OUT= (1/27 failed: hands mutex ownership to an already timed-out waiter).
+    3. =-DMUTANT_MTX_CLEAR_WAITBIT_WITH_LIVE_B= (2/27 failed: clears wait-bit =3 -> 1= on unlink while live follower B remains queued).
+    4. =-DMUTANT_LATCH_TO_DOUBLE_WAKE= (1/27 failed: double-wakes direct timed latch entry without atomic =CAS(1 -> 2)=).
+
+** 99.2 Runtime Design & Modular Implementation
+
+- *Batched lock-free unbounded channels* (=vendor/gambit/lib/gambit/fiber/unbounded.scm=, exported in =fiber#.scm= & =fiber.sld=):
+  - Added =fiber-unbounded-send-batch!=, =fiber-unbounded-try-recv-batch!=, and =fiber-unbounded-drain!=.
+  - Amortizes atomic length admission (=CAS_seq(s -> s + 4*k)=) and subtraction (=sub_seq(4*m)=) to ONE atomic RMW per batch over =(gambit concurrent)= =lf-queue-enqueue-batch!= / =lf-queue-try-dequeue-batch!=, wakes up to =k= parked receivers in one spinlock pass, and broadcasts remaining receivers whenever a post-close batch drains =len= to =0=.
+- *Timed wait-bit =fiber-mutex-lock-timeout!=* (=vendor/gambit/lib/gambit/fiber/locks.scm=):
+  - Retains the zero-=seq_cst= single-word uncontended fast path (=CAS(0 -> 1)= / =CAS(1 -> 0)= at slot 1).
+  - Upgrades the contended queue to a FIFO list of =%fiber-k= and 5-state =#(est fk #f)= timed entries; =%mtx-unlink-entry!= removes timed-out entries and only clears wait-bit (=3 -> 1=) when no live waiters remain; =fiber-mutex-unlock!= skips dead timed-out entries on handoff and cleanly releases =locked= to =0= if none remain.
+- *Direct zero-channel timed =fiber-cancel-token-wait!= & =fiber-latch-wait-timeout!=* (=pubsub.scm= & =barriers.scm=):
+  - Upgrades =fiber-cancel-token-cancel!= and =fiber-latch-count-down!= to claim 5-state =#(est fk #f)= entries in =waiter-fk= via =%timed-entry-claim!=.
+  - Single-waiter timed waits park directly in =waiter-fk= (zero =done-ch= / zero =fiber-select= allocation) with stale-waiter cleanup on timeout; concurrent multi-waiter calls seamlessly fall back to lazy broadcast =done-ch=.
+
+** 99.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*1,675/1,675*, +51 new assertions covering multi-segment 520-item batched send/drain with =#f= slices, 4x4 mixed batch+blocking SMP stress, timed mutex timeout+unlink preserving wait-bit for live follower, 60-round tight timed mutex contention race, and sequential cleanup + 6-waiter mixed timed/untimed broadcast on both =fiber-latch= and =fiber-cancel-token=).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,8} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x gambit/concurrent=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) *3/3 OK* + Kontinuum *4/4* witness (*p=12*) =(#t #t #t #t)=.
+- *Stage M38 Native Compiled =.o1= Benchmarks (Apple M2 Pro, 12 cores)*:
+  - *=fiber-unbounded-send-batch!= + =fiber-unbounded-drain!= (batch=64)*: *57.68 Mitems/s* (=w=1=, *4.51x* vs single-item) -> *141.20 Mitems/s* (=w=12=, *5.25x* vs single-item; 7.68M items in 54.4 ms).
+  - *=fiber-mutex-lock-timeout!= + =unlock!= (uncontended wait-bit fast path)*: *20.30 Mops/s* (=w=1=, 49 ns/pair) -> *101.72 Mops/s* (=w=12=, 5.01x scaling; 3.6M pairs in 35.4 ms).
+  - *Direct zero-channel timed =fiber-cancel-token-wait!= vs pre-M38 =fiber-select= baseline*: *1.13 vs 0.53 Mops/s* (*2.13x* speedup at =w=1=); *0.80 vs 0.44 Mops/s* (*1.82x* speedup at =w=12=).
+  - *Direct zero-channel =fiber-latch-wait-timeout!= (parked + woken)*: *0.95 Mops/s* (=w=1=) -> *0.83 Mops/s* (=w=12=).
