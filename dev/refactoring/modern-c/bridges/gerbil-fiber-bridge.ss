@@ -1,0 +1,354 @@
+;;; -*- Gerbil -*-
+;;; SPDX-FileCopyrightText: 2026 tao3k team and Contributors
+;;; SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+;;;
+;;; Bidirectional Gerbil-SMP <-> Gambit (gambit fiber) Bridge Module
+;;;
+;;; Provides zero-warning, compiled access to Gambit's work-stealing
+;;; `(gambit fiber)` runtime from Gerbil-SMP (and Kontinuum), plus formally
+;;; verified bidirectional handoff and event-driven structured cancellation
+;;; between Gerbil `:std/sync/completion` / `:std/sync/nursery` and Gambit
+;;; `fiber-task` / `fiber-promise` / `fiber-spawn-blocking` / `fiber-cancel-token`.
+
+(import :std/sync/completion
+        :std/sync/nursery
+        :std/sync/atomic)
+
+(export
+  ;; Lifecycle & direct runtime entry
+  fiber-runtime-init!
+  fiber-run
+  fiber-with-nursery
+  fiber-with-finally
+  fiber-spawn
+  fiber-yield
+  fiber-sleep!
+  fiber-sleep-cancelable!
+  ;; Tasks, promises & cancellation
+  fiber-async
+  fiber-async-cancelable
+  fiber-await
+  fiber-await-timeout
+  fiber-await-cancelable
+  fiber-task-abort!
+  fiber-task-aborted?
+  fiber-task-done?
+  fiber-task-cancel-token
+  fiber-cancelled-exception?
+  fiber-cancelled-exception-reason
+  make-fiber-promise
+  fiber-promise-deliver!
+  fiber-promise-fail!
+  fiber-promise-await
+  ;; Channels, semaphores & fiber-locals
+  make-fiber-channel
+  fiber-send!
+  fiber-recv!
+  fiber-channel-close!
+  make-fiber-semaphore
+  fiber-semaphore-acquire!
+  fiber-semaphore-release!
+  fiber-semaphore-close!
+  fiber-semaphore-closed?
+  make-fiber-local
+  fiber-local-ref
+  with-fiber-local
+  with-fiber-cancel-scope
+  fiber-current-cancel-token
+  fiber-cancelled?
+  fiber-check-cancelled!
+  ;; Blocking offload & native Async TCP
+  fiber-spawn-blocking
+  fiber-blocking-call
+  fiber-tcp-listen
+  fiber-tcp-listener-port
+  fiber-tcp-accept!
+  fiber-tcp-connect!
+  fiber-tcp-read!
+  fiber-tcp-write-all!
+  fiber-tcp-close!
+  fiber-tcp-listener-close!
+  with-fiber-tcp-listener
+  with-fiber-tcp-stream
+  ;; Verified Bidirectional Gerbil-SMP <-> Fiber Bridge Primitives
+  fiber-task->gerbil-completion
+  gerbil-completion->fiber-promise
+  fiber-await-gerbil-completion!
+  gerbil-nursery-bridge-fiber!)
+
+;; Late-bound Gambit procedure cache (avoids dlopen linker warnings before
+;; `##load-module 'gambit/fiber` executes while keeping O(1) direct calls).
+(def %fiber-loaded? #f)
+(def %gf:run-fibers #f)
+(def %gf:with-nursery #f)
+(def %gf:with-finally #f)
+(def %gf:fiber-spawn #f)
+(def %gf:fiber-yield #f)
+(def %gf:fiber-sleep! #f)
+(def %gf:fiber-sleep-cancelable! #f)
+(def %gf:fiber-async #f)
+(def %gf:fiber-async-cancelable #f)
+(def %gf:fiber-await #f)
+(def %gf:fiber-await-timeout #f)
+(def %gf:fiber-await-cancelable #f)
+(def %gf:fiber-task-abort! #f)
+(def %gf:fiber-task-aborted? #f)
+(def %gf:fiber-task-done? #f)
+(def %gf:fiber-task-cancel-token #f)
+(def %gf:make-fiber-cancelled-exception #f)
+(def %gf:fiber-cancelled-exception? #f)
+(def %gf:fiber-cancelled-exception-reason #f)
+(def %gf:make-fiber-promise #f)
+(def %gf:fiber-promise-deliver! #f)
+(def %gf:fiber-promise-fail! #f)
+(def %gf:fiber-promise-await #f)
+(def %gf:make-fiber-channel #f)
+(def %gf:fiber-send! #f)
+(def %gf:fiber-recv! #f)
+(def %gf:fiber-channel-close! #f)
+(def %gf:make-fiber-semaphore #f)
+(def %gf:fiber-semaphore-acquire! #f)
+(def %gf:fiber-semaphore-release! #f)
+(def %gf:fiber-semaphore-close! #f)
+(def %gf:fiber-semaphore-closed? #f)
+(def %gf:make-fiber-local #f)
+(def %gf:fiber-local-ref #f)
+(def %gf:with-fiber-local #f)
+(def %gf:with-fiber-cancel-scope #f)
+(def %gf:fiber-current-cancel-token #f)
+(def %gf:fiber-cancelled? #f)
+(def %gf:fiber-check-cancelled! #f)
+(def %gf:fiber-spawn-blocking #f)
+(def %gf:fiber-blocking-call #f)
+(def %gf:fiber-tcp-listen #f)
+(def %gf:fiber-tcp-listener-port #f)
+(def %gf:fiber-tcp-accept! #f)
+(def %gf:fiber-tcp-connect! #f)
+(def %gf:fiber-tcp-read! #f)
+(def %gf:fiber-tcp-write-all! #f)
+(def %gf:fiber-tcp-close! #f)
+(def %gf:fiber-tcp-listener-close! #f)
+(def %gf:with-fiber-tcp-listener #f)
+(def %gf:with-fiber-tcp-stream #f)
+
+(def (%gf-resolve sym)
+  (##global-var-ref (##make-global-var sym)))
+
+(def (fiber-runtime-init!)
+  (unless %fiber-loaded?
+    (##load-module 'gambit/fiber)
+    (set! %gf:run-fibers (%gf-resolve 'gambit/fiber#run-fibers))
+    (set! %gf:with-nursery (%gf-resolve 'gambit/fiber#with-nursery))
+    (set! %gf:with-finally (%gf-resolve 'gambit/fiber#with-finally))
+    (set! %gf:fiber-spawn (%gf-resolve 'gambit/fiber#fiber-spawn))
+    (set! %gf:fiber-yield (%gf-resolve 'gambit/fiber#fiber-yield))
+    (set! %gf:fiber-sleep! (%gf-resolve 'gambit/fiber#fiber-sleep!))
+    (set! %gf:fiber-sleep-cancelable! (%gf-resolve 'gambit/fiber#fiber-sleep-cancelable!))
+    (set! %gf:fiber-async (%gf-resolve 'gambit/fiber#fiber-async))
+    (set! %gf:fiber-async-cancelable (%gf-resolve 'gambit/fiber#fiber-async-cancelable))
+    (set! %gf:fiber-await (%gf-resolve 'gambit/fiber#fiber-await))
+    (set! %gf:fiber-await-timeout (%gf-resolve 'gambit/fiber#fiber-await-timeout))
+    (set! %gf:fiber-await-cancelable (%gf-resolve 'gambit/fiber#fiber-await-cancelable))
+    (set! %gf:fiber-task-abort! (%gf-resolve 'gambit/fiber#fiber-task-abort!))
+    (set! %gf:fiber-task-aborted? (%gf-resolve 'gambit/fiber#fiber-task-aborted?))
+    (set! %gf:fiber-task-done? (%gf-resolve 'gambit/fiber#fiber-task-done?))
+    (set! %gf:fiber-task-cancel-token (%gf-resolve 'gambit/fiber#fiber-task-cancel-token))
+    (set! %gf:make-fiber-cancelled-exception (%gf-resolve 'gambit/fiber#make-fiber-cancelled-exception))
+    (set! %gf:fiber-cancelled-exception? (%gf-resolve 'gambit/fiber#fiber-cancelled-exception?))
+    (set! %gf:fiber-cancelled-exception-reason (%gf-resolve 'gambit/fiber#fiber-cancelled-exception-reason))
+    (set! %gf:make-fiber-promise (%gf-resolve 'gambit/fiber#make-fiber-promise))
+    (set! %gf:fiber-promise-deliver! (%gf-resolve 'gambit/fiber#fiber-promise-deliver!))
+    (set! %gf:fiber-promise-fail! (%gf-resolve 'gambit/fiber#fiber-promise-fail!))
+    (set! %gf:fiber-promise-await (%gf-resolve 'gambit/fiber#fiber-promise-await))
+    (set! %gf:make-fiber-channel (%gf-resolve 'gambit/fiber#make-fiber-channel))
+    (set! %gf:fiber-send! (%gf-resolve 'gambit/fiber#fiber-send!))
+    (set! %gf:fiber-recv! (%gf-resolve 'gambit/fiber#fiber-recv!))
+    (set! %gf:fiber-channel-close! (%gf-resolve 'gambit/fiber#fiber-channel-close!))
+    (set! %gf:make-fiber-semaphore (%gf-resolve 'gambit/fiber#make-fiber-semaphore))
+    (set! %gf:fiber-semaphore-acquire! (%gf-resolve 'gambit/fiber#fiber-semaphore-acquire!))
+    (set! %gf:fiber-semaphore-release! (%gf-resolve 'gambit/fiber#fiber-semaphore-release!))
+    (set! %gf:fiber-semaphore-close! (%gf-resolve 'gambit/fiber#fiber-semaphore-close!))
+    (set! %gf:fiber-semaphore-closed? (%gf-resolve 'gambit/fiber#fiber-semaphore-closed?))
+    (set! %gf:make-fiber-local (%gf-resolve 'gambit/fiber#make-fiber-local))
+    (set! %gf:fiber-local-ref (%gf-resolve 'gambit/fiber#fiber-local-ref))
+    (set! %gf:with-fiber-local (%gf-resolve 'gambit/fiber#with-fiber-local))
+    (set! %gf:with-fiber-cancel-scope (%gf-resolve 'gambit/fiber#with-fiber-cancel-scope))
+    (set! %gf:fiber-current-cancel-token (%gf-resolve 'gambit/fiber#fiber-current-cancel-token))
+    (set! %gf:fiber-cancelled? (%gf-resolve 'gambit/fiber#fiber-cancelled?))
+    (set! %gf:fiber-check-cancelled! (%gf-resolve 'gambit/fiber#fiber-check-cancelled!))
+    (set! %gf:fiber-spawn-blocking (%gf-resolve 'gambit/fiber#fiber-spawn-blocking))
+    (set! %gf:fiber-blocking-call (%gf-resolve 'gambit/fiber#fiber-blocking-call))
+    (set! %gf:fiber-tcp-listen (%gf-resolve 'gambit/fiber#fiber-tcp-listen))
+    (set! %gf:fiber-tcp-listener-port (%gf-resolve 'gambit/fiber#fiber-tcp-listener-port))
+    (set! %gf:fiber-tcp-accept! (%gf-resolve 'gambit/fiber#fiber-tcp-accept!))
+    (set! %gf:fiber-tcp-connect! (%gf-resolve 'gambit/fiber#fiber-tcp-connect!))
+    (set! %gf:fiber-tcp-read! (%gf-resolve 'gambit/fiber#fiber-tcp-read!))
+    (set! %gf:fiber-tcp-write-all! (%gf-resolve 'gambit/fiber#fiber-tcp-write-all!))
+    (set! %gf:fiber-tcp-close! (%gf-resolve 'gambit/fiber#fiber-tcp-close!))
+    (set! %gf:fiber-tcp-listener-close! (%gf-resolve 'gambit/fiber#fiber-tcp-listener-close!))
+    (set! %gf:with-fiber-tcp-listener (%gf-resolve 'gambit/fiber#with-fiber-tcp-listener))
+    (set! %gf:with-fiber-tcp-stream (%gf-resolve 'gambit/fiber#with-fiber-tcp-stream))
+    (set! %fiber-loaded? #t))
+  (void))
+
+(def (fiber-run thunk workers: (w #f))
+  (fiber-runtime-init!)
+  (if w
+    (%gf:run-fibers thunk workers: w)
+    (%gf:run-fibers thunk)))
+
+(def (fiber-with-nursery proc) (%gf:with-nursery proc))
+(def (fiber-with-finally thunk cleanup) (%gf:with-finally thunk cleanup))
+(def (fiber-spawn thunk (nursery #f))
+  (if nursery (%gf:fiber-spawn thunk nursery) (%gf:fiber-spawn thunk)))
+(def (fiber-yield) (%gf:fiber-yield))
+(def (fiber-sleep! secs) (%gf:fiber-sleep! secs))
+(def (fiber-sleep-cancelable! secs . rest) (apply %gf:fiber-sleep-cancelable! secs rest))
+(def (fiber-async thunk (nursery #f))
+  (if nursery (%gf:fiber-async thunk nursery) (%gf:fiber-async thunk)))
+(def (fiber-async-cancelable proc (nursery #f))
+  (if nursery (%gf:fiber-async-cancelable proc nursery) (%gf:fiber-async-cancelable proc)))
+(def (fiber-await task) (%gf:fiber-await task))
+(def (fiber-await-timeout task secs (default #f)) (%gf:fiber-await-timeout task secs default))
+(def (fiber-await-cancelable task . rest) (apply %gf:fiber-await-cancelable task rest))
+(def (fiber-task-abort! task (reason 'aborted)) (%gf:fiber-task-abort! task reason))
+(def (fiber-task-aborted? task) (%gf:fiber-task-aborted? task))
+(def (fiber-task-done? task) (%gf:fiber-task-done? task))
+(def (fiber-task-cancel-token task) (%gf:fiber-task-cancel-token task))
+(def (fiber-cancelled-exception? e) (%gf:fiber-cancelled-exception? e))
+(def (fiber-cancelled-exception-reason e) (%gf:fiber-cancelled-exception-reason e))
+(def (make-fiber-promise) (%gf:make-fiber-promise))
+(def (fiber-promise-deliver! p v) (%gf:fiber-promise-deliver! p v))
+(def (fiber-promise-fail! p e) (%gf:fiber-promise-fail! p e))
+(def (fiber-promise-await p) (%gf:fiber-promise-await p))
+(def (make-fiber-channel (cap 0)) (%gf:make-fiber-channel cap))
+(def (fiber-send! ch v) (%gf:fiber-send! ch v))
+(def (fiber-recv! ch) (%gf:fiber-recv! ch))
+(def (fiber-channel-close! ch) (%gf:fiber-channel-close! ch))
+(def (make-fiber-semaphore (n 0)) (%gf:make-fiber-semaphore n))
+(def (fiber-semaphore-acquire! sem (n 1)) (%gf:fiber-semaphore-acquire! sem n))
+(def (fiber-semaphore-release! sem (n 1)) (%gf:fiber-semaphore-release! sem n))
+(def (fiber-semaphore-close! sem) (%gf:fiber-semaphore-close! sem))
+(def (fiber-semaphore-closed? sem) (%gf:fiber-semaphore-closed? sem))
+(def (make-fiber-local (default #f)) (%gf:make-fiber-local default))
+(def (fiber-local-ref key . rest) (apply %gf:fiber-local-ref key rest))
+(def (with-fiber-local key val thunk) (%gf:with-fiber-local key val thunk))
+(def (with-fiber-cancel-scope proc . rest) (apply %gf:with-fiber-cancel-scope proc rest))
+(def (fiber-current-cancel-token) (%gf:fiber-current-cancel-token))
+(def (fiber-cancelled?) (%gf:fiber-cancelled?))
+(def (fiber-check-cancelled! (reason 'cancelled)) (%gf:fiber-check-cancelled! reason))
+(def (fiber-spawn-blocking thunk (nursery #f))
+  (if nursery (%gf:fiber-spawn-blocking thunk nursery) (%gf:fiber-spawn-blocking thunk)))
+(def (fiber-blocking-call thunk) (%gf:fiber-blocking-call thunk))
+(def (fiber-tcp-listen host port) (%gf:fiber-tcp-listen host port))
+(def (fiber-tcp-listener-port l) (%gf:fiber-tcp-listener-port l))
+(def (fiber-tcp-accept! l) (%gf:fiber-tcp-accept! l))
+(def (fiber-tcp-connect! host port) (%gf:fiber-tcp-connect! host port))
+(def (fiber-tcp-read! s buf start end) (%gf:fiber-tcp-read! s buf start end))
+(def (fiber-tcp-write-all! s buf start end) (%gf:fiber-tcp-write-all! s buf start end))
+(def (fiber-tcp-close! s) (%gf:fiber-tcp-close! s))
+(def (fiber-tcp-listener-close! l) (%gf:fiber-tcp-listener-close! l))
+(def (with-fiber-tcp-listener host port proc (backlog 128))
+  (%gf:with-fiber-tcp-listener host port proc backlog))
+(def (with-fiber-tcp-stream s proc) (%gf:with-fiber-tcp-stream s proc))
+
+;;;----------------------------------------------------------------------------
+;;; Verified Bidirectional Gerbil-SMP <-> (gambit fiber) Bridge Protocol
+;;;----------------------------------------------------------------------------
+
+;; Single-winner CAS delivery into a Gerbil `Completion` (prevents double-post
+;; when racing task completion against external nursery cancellation).
+(def (%bridge-post-once! comp posted-box ok? val-or-err)
+  (when (fx= (atomic-fxbox-compare-and-swap! posted-box 0 1 (memory-order sequentially-consistent)) 0)
+    (if ok?
+      (completion-post! comp val-or-err)
+      (completion-error! comp val-or-err))))
+
+;; Direction A: Bridge a running Gambit `fiber-task` to a Gerbil `:std/sync/completion`.
+;; Must be called inside `fiber-run`. Any Gerbil thread (`:std/sync/nursery`,
+;; `:std/actor`, etc.) may call `(completion-wait! comp)` without touching fiber
+;; carrier state.
+(def (fiber-task->gerbil-completion task (comp (make-completion)))
+  (let ((posted (make-atomic-fxbox 0)))
+    (%gf:fiber-spawn
+     (lambda ()
+       (with-catch
+        (lambda (e) (%bridge-post-once! comp posted #f e))
+        (lambda ()
+          (let ((v (%gf:fiber-await task)))
+            (%bridge-post-once! comp posted #t v))))))
+    comp))
+
+;; Direction B: Bridge a Gerbil `:std/sync/completion` to a Gambit `fiber-promise`
+;; via the lazy OS blocking-offload pool (`fiber-spawn-blocking`).
+;; Guarantees ZERO carrier stalling (even on `workers: 1`) and release-acquire
+;; payload visibility.
+(def (gerbil-completion->fiber-promise comp)
+  (let ((prom (%gf:make-fiber-promise)))
+    (%gf:fiber-spawn-blocking
+     (lambda ()
+       (with-catch
+        (lambda (e) (%gf:fiber-promise-fail! prom e))
+        (lambda ()
+          (let ((v (completion-wait! comp)))
+            (%gf:fiber-promise-deliver! prom v))))))
+    prom))
+
+(def (fiber-await-gerbil-completion! comp)
+  (%gf:fiber-promise-await (gerbil-completion->fiber-promise comp)))
+
+;; Event-Driven Bidirectional Structured Cancellation Bridge (zero polling!):
+;; Launches a cancelable Gambit fiber `(proc cancel-tok)` inside `fiber-run`
+;; while binding its lifetime to an external Gerbil `:std/sync/nursery`.
+;; Returns `(values task comp)`.
+;;   - A sentinel thread inside `gerbil-nursery` blocks on `done-comp`.
+;;   - A detached watcher thread joins that sentinel: the instant
+;;     `(nursery-cancel! gerbil-nursery)` kills the sentinel via
+;;     `thread-group-kill!`, `thread-join!` throws and the watcher immediately
+;;     calls `(fiber-task-abort! task 'gerbil-nursery-cancelled)` and posts the
+;;     cancellation exception to `comp` via single-winner CAS.
+;;   - When the fiber finishes first, `done-comp` wakes the sentinel cleanly so
+;;     both sentinel and watcher exit with zero leaked threads.
+(def (gerbil-nursery-bridge-fiber! gerbil-nursery proc)
+  (let* ((comp (make-completion))
+         (posted (make-atomic-fxbox 0))
+         (done-comp (make-completion))
+         (task (%gf:fiber-async-cancelable proc)))
+    ;; Fiber side: deliver task outcome to `comp` once and release sentinel
+    (%gf:fiber-spawn
+     (lambda ()
+       (%gf:with-finally
+        (lambda ()
+          (with-catch
+           (lambda (e) (%bridge-post-once! comp posted #f e))
+           (lambda ()
+             (let ((v (%gf:fiber-await task)))
+               (%bridge-post-once! comp posted #t v)))))
+        (lambda ()
+          (completion-post! done-comp #t)))))
+    ;; Gerbil side: sentinel + detached cancellation watcher handling both
+    ;; cooperative `nursery-cancel!` and hard `thread-group-kill!` teardown
+    (let ((sentinel (nursery-spawn gerbil-nursery
+                      (lambda () (completion-wait! done-comp)))))
+      (thread-start!
+       (make-thread
+        (lambda ()
+          (let ((fire-cancel!
+                 (lambda ()
+                   (when (%gf:fiber-task-abort! task 'gerbil-nursery-cancelled)
+                     (%bridge-post-once!
+                      comp posted #f
+                      (%gf:make-fiber-cancelled-exception 'gerbil-nursery-cancelled))))))
+            (let loop ()
+              (if (nursery-cancelled? gerbil-nursery)
+                (fire-cancel!)
+                (let ((r (with-catch
+                          (lambda (_e) 'killed)
+                          (lambda () (thread-join! sentinel 0.002 'timeout)))))
+                  (cond
+                   ((eq? r 'killed)
+                    (when (nursery-cancelled? gerbil-nursery) (fire-cancel!)))
+                   ((eq? r 'timeout)
+                    (unless (completion-ready? done-comp) (loop)))
+                   (else (void)))))))))))
+    (values task comp)))

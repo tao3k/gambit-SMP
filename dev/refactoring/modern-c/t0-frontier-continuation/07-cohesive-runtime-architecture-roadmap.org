@@ -331,3 +331,111 @@ wait-free observability, and inherited fiber-local context propagation across th
     *6.40 us* average end-to-end abort-to-cleanup (*156.29 Kops/s* at =w=4=).
   - *Graceful =fiber-semaphore-close!= 16-waiter fan-out drain*:
     *57.88 us/round* (*276.43 Kwakes/s* at =w=4=, zero orphaned waiters).
+
+* 113. Program P4 / Stage M52 (Phase C105): 12-Core End-to-End Tokio Parity Suite & Downstream Gerbil-SMP / Kontinuum Bridge
+
+Program P4 completes the 4-Phase Cohesive Runtime Advancement Program (P1--P4)
+by delivering (1) a unified 10-workload 12-core 1:1 head-to-head benchmark suite
+comparing Gambit =(gambit fiber)= directly against Rust =tokio 1.54.1= (covering
+channels, structured fanout, 4-arm =select=, async TCP echo/streaming,
+=spawn_blocking=, semaphores, and cancelable task abort + task-local/fiber-local),
+and (2) a formally verified, zero-warning bidirectional Gerbil-SMP <->
+=(gambit fiber)= bridge module with isolated Gerbil-ABI native overlay compilation.
+
+** Architecture & Implementation
+
+1. *Unified 12-Core 1:1 Gambit vs Rust Tokio 1.54.1 Parity Suite (=benchmarks/rust-smp/=)*:
+   - Enabled =net= and =io-util= features in =benchmarks/rust-smp/Cargo.toml=
+     (=tokio 1.54.1=, =mio 1.2.4=, =socket2 0.6.5=, =bytes 1.12.1=).
+   - Added 6 new 1:1 paired workloads to both =benchmarks/rust-smp/src/main.rs=
+     and =benchmarks/rust-smp/gambit_fiber_bench.scm= alongside the existing 4:
+     =ht_select_4ch_fanin=, =ht_async_tcp_echo= (32 conns x 500 64B RPCs),
+     =ht_async_tcp_stream= (8 streams x 2 MiB = 16 MiB, 16 KiB chunks),
+     =ht_spawn_blocking_4k= (64 batches x 64 jobs), =ht_sem_fast= (12 lanes x
+     200k try-acquire/release), and =ht_abort_cancel_sleep= (500 rounds of
+     =task_local!= / =with-fiber-local= + 10s sleep + =abort=).
+   - Upgraded =benchmarks/rust-smp/run_frontier_12c_report.py= with
+     =--lib-overlay= support and automated Gambit/Rust throughput ratio reporting
+     in both =report.json= and =report.md=.
+2. *Bidirectional Gerbil-SMP <-> =(gambit fiber)= Bridge (=dev/refactoring/modern-c/bridges/=)*:
+   - =build-gerbil-fiber-overlay.sh=: Automatically queries Gerbil-SMP's embedded
+     Gambit ABI (=gsc -v=), extracts ABI-matched =lib/gambit/concurrent= when
+     required, and compiles native C =.o1= modules (=srfi/230=, =srfi/226=,
+     =gambit/effect=, =gambit/concurrent=, =gambit/fiber=) into an isolated
+     overlay directory without mutating =.data/worktrees/gerbil-smp=.
+   - =gerbil-fiber-bridge.ss= (compiled via =gxc -O=, 0 runtime warnings via
+     late-bound =##global-var-ref= cache populated in =fiber-runtime-init!=):
+     - *Direction A (=fiber-task->gerbil-completion=)*: Bridges Gambit
+       =fiber-task= outcomes (value or error) to Gerbil =:std/sync/completion=
+       via single-winner =SeqCst= CAS (=%bridge-post-once!=).
+     - *Direction B (=gerbil-completion->fiber-promise= / =fiber-await-gerbil-completion!=)*:
+       Offloads blocking =completion-wait!= onto =fiber-spawn-blocking= and
+       delivers to a =fiber-promise=, guaranteeing *zero carrier stalling* even
+       at =workers: 1=.
+     - *Bidirectional Structured Cancellation (=gerbil-nursery-bridge-fiber!=)*:
+       Binds a =fiber-async-cancelable= task to an external Gerbil
+       =:std/sync/nursery= via a sentinel thread + detached watcher that handles
+       both cooperative =nursery-cancel!= and hard =thread-group-kill!= teardown,
+       immediately firing =fiber-task-abort!= and single-winner completion error
+       propagation so Kontinuum-style =with-finally= cleanup reclaims 100% of
+       off-heap resources with zero leaks.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/gerbil_fiber_bridge_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=86ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=dirAInv=, =dirBInv=, =cancelInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/GerbilFiberBridgeRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*:
+    =init_satisfies_inv=, =bridge_task_to_comp_preserves_inv=,
+    =nursery_cancel_aborts_pending_and_drains_waiters=,
+    =nursery_cancel_preserves_completed_task=, and
+    =offload_deliver_zero_carrier_stall=.
+- *CBMC PSO Harness* (=verification/cbmc/gerbil-fiber-bridge-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 12 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_BRIDGE_DOUBLE_DELIVER=, =MUTANT_CANCEL_OVERWRITES_OK=,
+    =MUTANT_CANCEL_SKIP_GERBIL_WAKE=, =MUTANT_OFFLOAD_RELAXED_PAYLOAD=.
+
+** 12-Core Head-to-Head Parity Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 16.20)
+
+| Workload (12 Cores) | Gambit =(gambit fiber)= | Gambit P99 | Rust =tokio 1.54.1= | Rust P99 | Gambit / Rust |
+|---|---:|---:|---:|---:|---:|
+| =ht_abort_cancel_sleep= (500 rounds, local+sleep+abort) | *114,364 ops/s* | *5 us* | 25,242 ops/s | 94.1 us | *4.53x* |
+| =ht_sem_fast= (12 x 200k try-acquire/release) | *134.45 Mops/s* | *1,785 us* | 93.59 Mops/s | 3,875.9 us | *1.44x* |
+| =ht_async_tcp_echo= (32 conns x 500 64B RPCs) | *57,273 req/s* | *2,435 us* | 62,342 req/s | 3,459.9 us | *0.92x* |
+| =ht_fiber_fanout_100k= (100 nurseries x 1,000 fibers) | *1.94 Mtasks/s* | 2,374 us | 2.23 Mtasks/s | 1,045.0 us | *0.87x* |
+| =ht_async_tcp_stream= (8 streams x 2 MiB = 16 MiB) | *2.46 GiB/s* | *3,956 us* | 2.96 GiB/s | 5,036.9 us | *0.83x* |
+| =ht_generator_stream_batch16= (12 lanes x 30k items) | *41.09 Mops/s* | *82 us* | 66.27 Mops/s | 102.0 us | *0.62x* |
+| =ht_select_4ch_fanin= (12 lanes x 100 x 64 selects) | *8.95 Mops/s* | 1,230 us | 20.28 Mops/s | 206.5 us | *0.44x* |
+| =ht_effect_pingpong= (12 pairs x 15k round-trips) | *6.05 Mops/s* | 1,858 us | 16.19 Mops/s | 220.8 us | *0.37x* |
+| =ht_spawn_blocking_4k= (64 x 64 offload jobs) | *8,875 jobs/s* (P50 274 us) | 95,448 us | 74,691 jobs/s | 8,420.2 us | *0.12x* |
+
+Key benchmark observations:
+- Gambit =(gambit fiber)= *outperforms Rust =tokio 1.54.1=* on cancelable task
+  abort + inherited locals (*4.53x*, *18.8x* lower P99) and uncontended
+  semaphores (*1.44x*, *2.17x* lower P99), achieves *83%--92%* of Rust Tokio
+  throughput with *21%--30% lower P99 tail latency* on concurrent async TCP echo
+  & bulk streaming, and stays at *28.6--53.7 MiB RSS* vs Rust's *63.7--66.8 MiB*.
+- =ht_spawn_blocking_4k= achieves *274 us* P50 (~233.6 Kjobs/s) but exhibits a
+  single-batch *95.4 ms* P99 spike on 12 cores due to double =mutex-lock!= per
+  job in =blocking.scm= (=busy -= 1= re-acquiring =mtx= separately from dequeue)
+  across 24 blocking threads competing with 12 carriers; this provides a clean,
+  quantified target for future blocking-pool lockless-queue optimization.
+- Compiled Gerbil-SMP =:std/control= (=gxc -O=, 12 threads): *59.63 Mops/s*
+  (=gerbil_tail_resumptive=), *70.23 Mops/s* (=gerbil_cap_tail=), *6.00 Mops/s*
+  (=gerbil_oneshot_suspend=).
+
+** Verification Summary
+
+- *Gerbil-SMP <-> =(gambit fiber)= Bridge Integration Suite*
+  (=dev/refactoring/modern-c/tests/gerbil-gambit-fiber-bridge-test.ss=):
+  *12/12 PASS* at =p=1= (=1.42s=), =p=4= (=0.84s=), and =p=12= (=0.85s=) with
+  0 warnings, 0 leaked resources, and verified zero carrier stalling at =w=1=.
+- *Targeted =(gambit fiber)= suite*: *2,955 / 2,955 PASS* at =p=1, 4, 12=.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= +
+  *Kontinuum 4/4* (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *Strategic Program Status*: All four cohesive phases (*P1 / M49*, *P2 / M50*,
+  *P3 / M51*, *P4 / M52*) are now *DONE*.

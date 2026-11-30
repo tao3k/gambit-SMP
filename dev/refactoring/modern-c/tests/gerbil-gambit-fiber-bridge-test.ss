@@ -1,0 +1,216 @@
+;;; -*- Gerbil -*-
+;;; SPDX-FileCopyrightText: 2026 tao3k team and Contributors
+;;; SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+;;;
+;;; End-to-End Integration Test for the Bidirectional Gerbil-SMP <-> (gambit fiber) Bridge:
+;;;   1. Direction A: fiber-task -> Gerbil Completion (normal value & error)
+;;;   2. Direction B: Gerbil Completion -> fiber-promise via OS offload (0 carrier stall at w=1)
+;;;   3. Bidirectional Structured Cancellation: Gerbil :std/sync/nursery cancel ->
+;;;      fiber-task-abort! -> wakes fiber-sleep-cancelable! -> with-finally zero-leak cleanup
+;;;   4. Native kqueue Async TCP Echo + Inherited with-fiber-local inside Gerbil-SMP
+;;;   5. Interop with Gerbil :std/control algebraic effects on the same SMP runtime
+
+(import :std/sync/completion
+        :std/sync/nursery
+        :std/sync/atomic
+        :std/control
+        :gerbil-fiber-bridge)
+
+(def failures 0)
+(def passed 0)
+
+(def (check label ok?)
+  (if ok?
+    (set! passed (fx+ passed 1))
+    (begin
+      (set! failures (fx+ failures 1))
+      (displayln "FAIL: " label))))
+
+;; 1. Direction A: Fiber-Task -> Gerbil Completion (normal + error)
+;;    External Gerbil `:std/sync/nursery` threads await `c1` / `c2` concurrently
+;;    while `(fiber-run ...)` executes on its own carrier threads (zero carrier blocking!).
+(let ((c1 (make-completion))
+      (c2 (make-completion))
+      (res-ok #f)
+      (res-err #f))
+  (with-nursery
+   (lambda (gn)
+     (nursery-spawn gn
+       (lambda ()
+         (fiber-run
+          (lambda ()
+            (let ((t1 (fiber-async (lambda () (fiber-yield) (+ 20 22))))
+                  (t2 (fiber-async (lambda () (fiber-yield) (error "boom-from-fiber")))))
+              (fiber-task->gerbil-completion t1 c1)
+              (fiber-task->gerbil-completion t2 c2)
+              ;; Wait cooperatively until both fiber tasks finish
+              (fiber-await t1)
+              (with-catch (lambda (_e) #f) (lambda () (fiber-await t2)))))
+          workers: 2)))
+     (nursery-spawn gn (lambda () (set! res-ok (completion-wait! c1))))
+     (nursery-spawn gn (lambda ()
+                         (set! res-err
+                           (with-catch (lambda (_e) 'caught-err)
+                                       (lambda () (completion-wait! c2))))))))
+  (check "dirA-normal-value" (equal? res-ok 42))
+  (check "dirA-error-propagation" (eq? res-err 'caught-err)))
+
+;; 2. Direction B: Gerbil Completion -> Fiber Promise (ZERO carrier stall on w=1!)
+(let ((progress-before-complete 0)
+      (got-val #f)
+      (got-err #f))
+  (fiber-run
+   (lambda ()
+     (let ((comp (make-completion))
+           (err-comp (make-completion))
+           (ticker-ticks (make-atomic-fxbox 0))
+           (stop? (make-atomic-fxbox 0)))
+       (fiber-with-nursery
+        (lambda (fn)
+          ;; Sibling fiber MUST keep making progress on single carrier w=1
+          (fiber-spawn
+           (lambda ()
+             (let lp ()
+               (when (fx= (atomic-fxbox-ref stop? (memory-order acquire)) 0)
+                 (atomic-fxbox-fetch-add! ticker-ticks 1 (memory-order relaxed))
+                 (fiber-yield)
+                 (lp))))
+           fn)
+          ;; External Gerbil thread posts completions after 20ms
+          (thread-start!
+           (make-thread
+            (lambda ()
+              (thread-sleep! 0.02)
+              (completion-post! comp 'from-gerbil-thread)
+              (completion-error! err-comp 'gerbil-boom))))
+          (set! got-val (fiber-await-gerbil-completion! comp))
+          (set! progress-before-complete (atomic-fxbox-ref ticker-ticks (memory-order acquire)))
+          (set! got-err
+            (with-catch (lambda (e) e)
+                        (lambda () (fiber-await-gerbil-completion! err-comp))))
+          (atomic-fxbox-set! stop? 1 (memory-order release))))))
+   workers: 1)
+  (check "dirB-value-delivered" (eq? got-val 'from-gerbil-thread))
+  (check "dirB-error-delivered" (eq? got-err 'gerbil-boom))
+  (check "dirB-zero-carrier-stall-w1" (> progress-before-complete 5)))
+
+;; 3. Event-Driven Bidirectional Structured Cancellation (Kontinuum zero-leak COW slab pattern)
+;;    External Gerbil `:std/sync/nursery` cancels -> instant sentinel termination ->
+;;    aborts Gambit `fiber-task` -> wakes `fiber-sleep-cancelable!` -> `with-finally`
+;;    reclaims 100% of simulated COW slabs with 0 leaks!
+(let ((live-slabs (make-atomic-fxbox 0))
+      (started-comp (make-completion))
+      (cleaned-comp (make-completion))
+      (task-box (box #f))
+      (comp-box (box #f))
+      (comp-outcome #f)
+      (elapsed 99.0))
+  (let ((fiber-thread
+         (thread-start!
+          (make-thread
+           (lambda ()
+             (with-nursery
+              (lambda (gn)
+                ;; External Gerbil thread triggers nursery-cancel! once fiber is parked
+                (nursery-spawn gn
+                  (lambda ()
+                    (completion-wait! started-comp)
+                    (let ((t0 (real-time)))
+                      (nursery-cancel! gn)
+                      (completion-wait! cleaned-comp)
+                      (set! elapsed (- (real-time) t0)))))
+                (fiber-run
+                 (lambda ()
+                   (let-values (((task comp)
+                                 (gerbil-nursery-bridge-fiber!
+                                  gn
+                                  (lambda (tok)
+                                    (atomic-fxbox-fetch-add! live-slabs 1 (memory-order release))
+                                    (fiber-with-finally
+                                     (lambda ()
+                                       (completion-post! started-comp #t)
+                                       (fiber-sleep-cancelable! 10.0)
+                                       (fiber-check-cancelled! 'stopped))
+                                     (lambda ()
+                                       (atomic-fxbox-fetch-add! live-slabs -1 (memory-order release))
+                                       (completion-post! cleaned-comp #t)))))))
+                     (set-box! task-box task)
+                     (set-box! comp-box comp)
+                     ;; Cooperatively wait until cleanup runs
+                     (fiber-await-gerbil-completion! cleaned-comp)))
+                 workers: 2))))))))
+    (thread-join! fiber-thread))
+  (set! comp-outcome
+    (with-catch
+     (lambda (e) (and (fiber-cancelled-exception? e)
+                      (fiber-cancelled-exception-reason e)))
+     (lambda () (completion-wait! (unbox comp-box)))))
+  (check "bidir-cancel-zero-leaked-slabs" (= (atomic-fxbox-ref live-slabs (memory-order acquire)) 0))
+  (check "bidir-cancel-task-aborted" (fiber-task-aborted? (unbox task-box)))
+  (check "bidir-cancel-comp-reason" (eq? comp-outcome 'gerbil-nursery-cancelled))
+  (check "bidir-cancel-immediate-wakeup" (< elapsed 2.0)))
+
+;; 4. Native Async TCP Echo + Inherited with-fiber-local inside Gerbil-SMP
+(let ((echo-ok? #f)
+      (inherited-ids '()))
+  (fiber-run
+   (lambda ()
+     (let ((k-req (make-fiber-local 'none)))
+       (with-fiber-local k-req 'gerbil-req-99
+         (lambda ()
+           (with-fiber-tcp-listener
+            "127.0.0.1" 0
+            (lambda (listener)
+              (let ((port (fiber-tcp-listener-port listener))
+                    (msg (u8vector 71 69 82 66 73 76 33))
+                    (got (make-u8vector 7 0))
+                    (ids-ch (make-fiber-channel 4)))
+                (fiber-with-nursery
+                 (lambda (fn)
+                   (fiber-spawn
+                    (lambda ()
+                      (fiber-send! ids-ch (fiber-local-ref k-req))
+                      (with-fiber-tcp-stream
+                       (fiber-tcp-accept! listener)
+                       (lambda (s)
+                         (let ((buf (make-u8vector 7 0)))
+                           (let lp ((off 0))
+                             (when (< off 7)
+                               (let ((n (fiber-tcp-read! s buf off 7)))
+                                 (when (> n 0) (lp (+ off n))))))
+                           (fiber-tcp-write-all! s buf 0 7)))))
+                    fn)
+                   (fiber-spawn
+                    (lambda ()
+                      (fiber-send! ids-ch (fiber-local-ref k-req))
+                      (with-fiber-tcp-stream
+                       (fiber-tcp-connect! "127.0.0.1" port)
+                       (lambda (s)
+                         (fiber-tcp-write-all! s msg 0 7)
+                         (let lp ((off 0))
+                           (when (< off 7)
+                             (let ((n (fiber-tcp-read! s got off 7)))
+                               (when (> n 0) (lp (+ off n)))))))))
+                    fn)))
+                (set! inherited-ids (list (fiber-recv! ids-ch) (fiber-recv! ids-ch)))
+                (set! echo-ok? (equal? msg got)))))))))
+   workers: 4)
+  (check "gerbil-async-tcp-echo" echo-ok?)
+  (check "gerbil-fiber-local-inherited" (equal? inherited-ids '(gerbil-req-99 gerbil-req-99))))
+
+;; 5. Interop with Gerbil `:std/control` algebraic effects
+(define-effect bridge-add)
+(let ((eff-res #f))
+  (set! eff-res
+    (with-handler
+      ((tail: (bridge-add x) (+ x 100)))
+      (fiber-run
+       (lambda ()
+         (let ((t (fiber-async (lambda () (fiber-yield) 23))))
+           (fiber-await t)))
+       workers: 2)))
+  (let ((direct (with-handler ((tail: (bridge-add x) (+ x 100))) (perform bridge-add eff-res))))
+    (check "gerbil-std-control-interop" (= direct 123))))
+
+(displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
+(when (> failures 0) (exit 1))

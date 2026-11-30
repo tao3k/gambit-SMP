@@ -1063,6 +1063,313 @@ fn measure_ht_fiber_fanout_100k(rt: &tokio::runtime::Runtime) -> RunSample {
     })
 }
 
+// ---------------------------------------------------------------------------
+// 14. ht_select_4ch_fanin — 12 lanes x 100 rounds x 4-arm tokio::select! (64 items/round)
+// ---------------------------------------------------------------------------
+
+fn measure_ht_select_4ch_fanin(rt: &tokio::runtime::Runtime, workers: usize) -> RunSample {
+    const ROUNDS_PER_LANE: usize = 100;
+    const PER_CH: usize = 16;
+    let lanes = workers.max(1);
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut handles = Vec::with_capacity(lanes);
+            for lane in 0..lanes {
+                handles.push(tokio::spawn(async move {
+                    let mut lats = Vec::with_capacity(ROUNDS_PER_LANE);
+                    let mut acc = 0u64;
+                    for _ in 0..ROUNDS_PER_LANE {
+                        let bt0 = Instant::now();
+                        let (tx0, mut rx0) = tokio::sync::mpsc::channel::<u64>(16);
+                        let (tx1, mut rx1) = tokio::sync::mpsc::channel::<u64>(16);
+                        let (tx2, mut rx2) = tokio::sync::mpsc::channel::<u64>(16);
+                        let (tx3, mut rx3) = tokio::sync::mpsc::channel::<u64>(16);
+                        let p0 = tokio::spawn(async move { for i in 0..PER_CH { let _ = tx0.send(i as u64).await; } });
+                        let p1 = tokio::spawn(async move { for i in 0..PER_CH { let _ = tx1.send(i as u64).await; } });
+                        let p2 = tokio::spawn(async move { for i in 0..PER_CH { let _ = tx2.send(i as u64).await; } });
+                        let p3 = tokio::spawn(async move { for i in 0..PER_CH { let _ = tx3.send(i as u64).await; } });
+                        let mut got = 0usize;
+                        let target = PER_CH * 4;
+                        while got < target {
+                            tokio::select! {
+                                Some(v) = rx0.recv() => { acc = acc.wrapping_add(v + lane as u64); got += 1; }
+                                Some(v) = rx1.recv() => { acc = acc.wrapping_add(v + lane as u64); got += 1; }
+                                Some(v) = rx2.recv() => { acc = acc.wrapping_add(v + lane as u64); got += 1; }
+                                Some(v) = rx3.recv() => { acc = acc.wrapping_add(v + lane as u64); got += 1; }
+                            }
+                        }
+                        let _ = tokio::join!(p0, p1, p2, p3);
+                        lats.push(bt0.elapsed().as_secs_f64() * 1_000_000.0);
+                    }
+                    (acc, lats)
+                }));
+            }
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(lanes * ROUNDS_PER_LANE);
+            for h in handles {
+                let (a, mut l) = h.await.expect("select fanin join failed");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let total_ops = (lanes * ROUNDS_PER_LANE * PER_CH * 4) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 15. ht_async_tcp_echo — 32 concurrent loopback TCP connections x 500 64B RPCs
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_tcp_echo(rt: &tokio::runtime::Runtime) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const CONNS: usize = 32;
+    const RPCS_PER_CONN: usize = 500;
+    const MSG_LEN: usize = 64;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("tcp bind");
+            let addr = listener.local_addr().expect("local_addr");
+
+            let srv = tokio::spawn(async move {
+                let mut srv_hs = Vec::with_capacity(CONNS);
+                for _ in 0..CONNS {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let _ = sock.set_nodelay(true);
+                    srv_hs.push(tokio::spawn(async move {
+                        let mut buf = [0u8; MSG_LEN];
+                        loop {
+                            if sock.read_exact(&mut buf).await.is_err() {
+                                break;
+                            }
+                            if sock.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for h in srv_hs {
+                    let _ = h.await;
+                }
+            });
+
+            let mut cli_hs = Vec::with_capacity(CONNS);
+            for cid in 0..CONNS {
+                cli_hs.push(tokio::spawn(async move {
+                    let mut sock = TcpStream::connect(addr).await.expect("connect");
+                    let _ = sock.set_nodelay(true);
+                    let mut tx = [0u8; MSG_LEN];
+                    let mut rx = [0u8; MSG_LEN];
+                    for i in 0..MSG_LEN {
+                        tx[i] = ((cid + i) & 0xff) as u8;
+                    }
+                    let mut lats = Vec::with_capacity(RPCS_PER_CONN);
+                    let mut acc = 0u64;
+                    for r in 0..RPCS_PER_CONN {
+                        tx[0] = (r & 0xff) as u8;
+                        let t0 = Instant::now();
+                        sock.write_all(&tx).await.expect("write_all");
+                        sock.read_exact(&mut rx).await.expect("read_exact");
+                        lats.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                        acc = acc.wrapping_add(rx[0] as u64);
+                    }
+                    (acc, lats)
+                }));
+            }
+
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(CONNS * RPCS_PER_CONN);
+            for h in cli_hs {
+                let (a, mut l) = h.await.expect("tcp echo client join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let _ = srv.await;
+            let total_ops = (CONNS * RPCS_PER_CONN) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 16. ht_async_tcp_stream — 8 concurrent loopback TCP streams x 2 MiB (16 KiB chunks)
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_tcp_stream(rt: &tokio::runtime::Runtime) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const STREAMS: usize = 8;
+    const CHUNK_LEN: usize = 16384;
+    const CHUNKS_PER_STREAM: usize = 128; // 2 MiB per stream, 16 MiB total
+    const BYTES_PER_STREAM: usize = CHUNK_LEN * CHUNKS_PER_STREAM;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("tcp stream bind");
+            let addr = listener.local_addr().expect("local_addr");
+
+            let srv = tokio::spawn(async move {
+                let mut srv_hs = Vec::with_capacity(STREAMS);
+                for _ in 0..STREAMS {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let _ = sock.set_nodelay(true);
+                    srv_hs.push(tokio::spawn(async move {
+                        let mut buf = vec![0u8; CHUNK_LEN];
+                        let mut got = 0usize;
+                        while got < BYTES_PER_STREAM {
+                            let n = sock.read(&mut buf).await.expect("read");
+                            if n == 0 {
+                                break;
+                            }
+                            got += n;
+                        }
+                        got as u64
+                    }));
+                }
+                let mut sum = 0u64;
+                for h in srv_hs {
+                    sum += h.await.expect("srv stream join");
+                }
+                sum
+            });
+
+            let mut cli_hs = Vec::with_capacity(STREAMS);
+            for sid in 0..STREAMS {
+                cli_hs.push(tokio::spawn(async move {
+                    let mut sock = TcpStream::connect(addr).await.expect("connect");
+                    let _ = sock.set_nodelay(true);
+                    let chunk = vec![(sid as u8).wrapping_add(1); CHUNK_LEN];
+                    let t0 = Instant::now();
+                    for _ in 0..CHUNKS_PER_STREAM {
+                        sock.write_all(&chunk).await.expect("write_all");
+                    }
+                    let _ = sock.shutdown().await;
+                    t0.elapsed().as_secs_f64() * 1_000_000.0
+                }));
+            }
+
+            let mut lats = Vec::with_capacity(STREAMS);
+            for h in cli_hs {
+                lats.push(h.await.expect("cli stream join"));
+            }
+            let total_bytes = srv.await.expect("srv join");
+            assert_eq!(total_bytes, (STREAMS * BYTES_PER_STREAM) as u64);
+            (total_bytes, total_bytes, lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 17. ht_spawn_blocking_4k — 64 batches x 64 tokio::task::spawn_blocking jobs
+// ---------------------------------------------------------------------------
+
+fn measure_ht_spawn_blocking_4k(rt: &tokio::runtime::Runtime) -> RunSample {
+    const BATCHES: usize = 64;
+    const PER_BATCH: usize = 64;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut lats = Vec::with_capacity(BATCHES);
+            let mut acc = 0u64;
+            for b in 0..BATCHES {
+                let bt0 = Instant::now();
+                let mut hs = Vec::with_capacity(PER_BATCH);
+                for i in 0..PER_BATCH {
+                    let x = (b * PER_BATCH + i) as u64;
+                    hs.push(tokio::task::spawn_blocking(move || x.wrapping_mul(3).wrapping_add(1)));
+                }
+                for h in hs {
+                    acc = acc.wrapping_add(h.await.expect("spawn_blocking join"));
+                }
+                lats.push(bt0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            let total_ops = (BATCHES * PER_BATCH) as u64;
+            (acc, total_ops, lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 18. ht_sem_fast — W tasks x 200,000 uncontended Semaphore try_acquire + release
+// ---------------------------------------------------------------------------
+
+fn measure_ht_sem_fast(rt: &tokio::runtime::Runtime, workers: usize) -> RunSample {
+    const BATCHES: usize = 20;
+    const PER_BATCH: usize = 10_000;
+    let lanes = workers.max(1);
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut hs = Vec::with_capacity(lanes);
+            for _ in 0..lanes {
+                hs.push(tokio::spawn(async move {
+                    let sem = tokio::sync::Semaphore::new(1);
+                    let mut lats = Vec::with_capacity(BATCHES);
+                    let mut acc = 0u64;
+                    for _ in 0..BATCHES {
+                        let bt0 = Instant::now();
+                        for _ in 0..PER_BATCH {
+                            let p = sem.try_acquire().expect("try_acquire");
+                            acc = acc.wrapping_add(1);
+                            drop(p);
+                        }
+                        lats.push(bt0.elapsed().as_secs_f64() * 1_000_000.0);
+                    }
+                    (acc, lats)
+                }));
+            }
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(lanes * BATCHES);
+            for h in hs {
+                let (a, mut l) = h.await.expect("sem join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let total_ops = (lanes * BATCHES * PER_BATCH) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 19. ht_abort_cancel_sleep — 500 rounds of task_local! + sleep(10s) + abort()
+// ---------------------------------------------------------------------------
+
+tokio::task_local! {
+    static REQ_ID: u64;
+}
+
+fn measure_ht_abort_cancel_sleep(rt: &tokio::runtime::Runtime) -> RunSample {
+    const ROUNDS: usize = 500;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut lats = Vec::with_capacity(ROUNDS);
+            let mut acc = 0u64;
+            for r in 0..ROUNDS {
+                let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+                let handle = tokio::spawn(REQ_ID.scope(r as u64, async move {
+                    let id = REQ_ID.with(|v| *v);
+                    let _ = tx.send(id);
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }));
+                let got_id = rx.await.expect("started");
+                let t0 = Instant::now();
+                handle.abort();
+                let _ = handle.await;
+                lats.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                acc = acc.wrapping_add(got_id);
+            }
+            (acc, ROUNDS as u64, lats)
+        })
+    })
+}
+
 fn main() {
     let args = parse_args();
     let ncpu = std::thread::available_parallelism()
@@ -1091,6 +1398,12 @@ fn main() {
         "ht_effect_pingpong",
         "ht_generator_stream",
         "ht_fiber_fanout_100k",
+        "ht_select_4ch_fanin",
+        "ht_async_tcp_echo",
+        "ht_async_tcp_stream",
+        "ht_spawn_blocking_4k",
+        "ht_sem_fast",
+        "ht_abort_cancel_sleep",
     ];
     if args.full_load {
         workloads.push("full_load_hybrid_tokio_rayon");
@@ -1159,6 +1472,24 @@ fn main() {
                 "ht_fiber_fanout_100k" => {
                     let _ = measure_ht_fiber_fanout_100k(&rt);
                 }
+                "ht_select_4ch_fanin" => {
+                    let _ = measure_ht_select_4ch_fanin(&rt, args.workers.min(2));
+                }
+                "ht_async_tcp_echo" => {
+                    let _ = measure_ht_async_tcp_echo(&rt);
+                }
+                "ht_async_tcp_stream" => {
+                    let _ = measure_ht_async_tcp_stream(&rt);
+                }
+                "ht_spawn_blocking_4k" => {
+                    let _ = measure_ht_spawn_blocking_4k(&rt);
+                }
+                "ht_sem_fast" => {
+                    let _ = measure_ht_sem_fast(&rt, args.workers.min(2));
+                }
+                "ht_abort_cancel_sleep" => {
+                    let _ = measure_ht_abort_cancel_sleep(&rt);
+                }
                 "full_load_hybrid_tokio_rayon" => {
                     bench_full_load_hybrid(&rt, &pool, ncpu, 26, 200);
                 }
@@ -1183,6 +1514,12 @@ fn main() {
                     "ht_effect_pingpong" => measure_ht_effect_pingpong(&rt, args.workers),
                     "ht_generator_stream" => measure_ht_generator_stream(&rt, args.workers),
                     "ht_fiber_fanout_100k" => measure_ht_fiber_fanout_100k(&rt),
+                    "ht_select_4ch_fanin" => measure_ht_select_4ch_fanin(&rt, args.workers),
+                    "ht_async_tcp_echo" => measure_ht_async_tcp_echo(&rt),
+                    "ht_async_tcp_stream" => measure_ht_async_tcp_stream(&rt),
+                    "ht_spawn_blocking_4k" => measure_ht_spawn_blocking_4k(&rt),
+                    "ht_sem_fast" => measure_ht_sem_fast(&rt, args.workers),
+                    "ht_abort_cancel_sleep" => measure_ht_abort_cancel_sleep(&rt),
                     "full_load_hybrid_tokio_rayon" => {
                         // Heavy full-machine load: 2 * ncpu tasks (24 tasks on 12-core M2 Pro)
                         measure(|| bench_full_load_hybrid(&rt, &pool, ncpu * 2, 37, 10_000))

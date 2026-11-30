@@ -135,6 +135,7 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run 12-core Gambit-SMP vs Rust Tokio frontier benchmark report")
     ap.add_argument("--runtime", default=str(REPO_ROOT / ".cache/benchmarks/modern-c-head-build"))
+    ap.add_argument("--lib-overlay", default="")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / ".cache/benchmarks/frontier-12c-report"))
     ap.add_argument("--gerbil-home", default=str(REPO_ROOT / ".data/worktrees/gerbil-smp/build"))
@@ -146,7 +147,8 @@ def main() -> int:
     rt = Path(args.runtime).resolve()
     gsc = rt / "gsc/gsc"
     gsi = rt / "gsi/gsi"
-    opts = f"~~bin={rt}/bin,~~lib={rt}/lib,~~include={rt}/include"
+    lib_dir = Path(args.lib_overlay).resolve() if args.lib_overlay else (rt / "lib")
+    opts = f"~~bin={rt}/bin,~~lib={lib_dir},~~include={rt}/include"
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -264,9 +266,9 @@ def main() -> int:
     lines = [
         f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Report",
         "",
-        "## 1. Paired Fiber & Channel Workloads",
-        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P99 | Rust RSS |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "## 1. Paired Fiber, Channel, Select, Async TCP, Blocking Offload & Cancellation Workloads",
+        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P99 | Rust RSS | Gambit/Rust |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for k, gv in report["gambit_fiber"].items():
         rust_key = "ht_generator_stream" if k == "ht_generator_stream_batch16" else k
@@ -274,8 +276,9 @@ def main() -> int:
         r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
         r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
         r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
+        ratio = f"{gv['ops_per_sec'] / rv['ops_per_sec']:.2f}x" if (rv and rv["ops_per_sec"] > 0) else "N/A"
         lines.append(
-            f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p99} | {r_rss} |"
+            f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p99} | {r_rss} | {ratio} |"
         )
 
     lines += [

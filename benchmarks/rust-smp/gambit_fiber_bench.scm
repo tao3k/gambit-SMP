@@ -315,6 +315,310 @@
           (s1 (##process-statistics)))
       (report-result "lexa_cap_tail" w (* w batches batch-size) elapsed samples s0 s1))))
 
+;;;----------------------------------------------------------------------------
+;;; 5. ht_select_4ch_fanin (1:1 match with Rust tokio::select! 4-arm fan-in)
+
+(define (bench-ht-select-4ch-fanin w)
+  (let* ((lanes (max 1 w))
+         (rounds 100)
+         (per-ch 16)
+         (target (fx* per-ch 4))
+         (samples (make-vector (fx* lanes rounds) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (let ((base (fx* lane rounds)))
+                       (let rloop ((r 0) (acc 0))
+                         (if (fx< r rounds)
+                             (let ((bt0 (now-us))
+                                   (c0 (make-fiber-channel 16))
+                                   (c1 (make-fiber-channel 16))
+                                   (c2 (make-fiber-channel 16))
+                                   (c3 (make-fiber-channel 16)))
+                               (with-nursery
+                                (lambda (rn)
+                                  (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i per-ch) (begin (fiber-send! c0 i) (lp (fx+ i 1)))))) rn)
+                                  (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i per-ch) (begin (fiber-send! c1 i) (lp (fx+ i 1)))))) rn)
+                                  (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i per-ch) (begin (fiber-send! c2 i) (lp (fx+ i 1)))))) rn)
+                                  (fiber-spawn (lambda () (let lp ((i 0)) (if (fx< i per-ch) (begin (fiber-send! c3 i) (lp (fx+ i 1)))))) rn)
+                                  (let glp ((got 0) (a acc))
+                                    (if (fx< got target)
+                                        (let ((v (fiber-select
+                                                   (recv: c0 (x) x)
+                                                   (recv: c1 (x) x)
+                                                   (recv: c2 (x) x)
+                                                   (recv: c3 (x) x))))
+                                          (glp (fx+ got 1) (fx+ a (fx+ v lane))))
+                                        (set! acc a)))))
+                               (vector-set! samples (fx+ base r) (fx- (now-us) bt0))
+                               (rloop (fx+ r 1) acc))))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_select_4ch_fanin" w (* lanes rounds target) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 6. ht_async_tcp_echo (1:1 match with Rust tokio::net 32 conns x 500 64B RPCs)
+
+(define (tcp-read-exact! stream buf len)
+  (let lp ((off 0))
+    (if (fx< off len)
+        (let ((n (fiber-tcp-read! stream buf off len)))
+          (if (fx<= n 0)
+              #f
+              (lp (fx+ off n))))
+        #t)))
+
+(define (bench-ht-async-tcp-echo w)
+  (let* ((conns 32)
+         (rpcs 500)
+         (msg-len 64)
+         (samples (make-vector (fx* conns rpcs) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "127.0.0.1" 0
+        (lambda (listener)
+          (let ((port (fiber-tcp-listener-port listener)))
+            (with-nursery
+             (lambda (n)
+               (fiber-spawn
+                (lambda ()
+                  (with-nursery
+                   (lambda (sn)
+                     (let alp ((i 0))
+                       (if (fx< i conns)
+                           (let ((conn (fiber-tcp-accept! listener)))
+                             (fiber-spawn
+                              (lambda ()
+                                (with-fiber-tcp-stream
+                                 conn
+                                 (lambda (s)
+                                   (let ((buf (make-u8vector msg-len 0)))
+                                     (let elp ()
+                                       (if (tcp-read-exact! s buf msg-len)
+                                           (begin
+                                             (fiber-tcp-write-all! s buf 0 msg-len)
+                                             (elp))))))))
+                              sn)
+                             (alp (fx+ i 1))))))))
+                n)
+               (let clp ((cid 0))
+                 (if (fx< cid conns)
+                     (begin
+                       (fiber-spawn
+                        (lambda ()
+                          (with-fiber-tcp-stream
+                           (fiber-tcp-connect! "127.0.0.1" port)
+                           (lambda (s)
+                             (let ((tx (make-u8vector msg-len 0))
+                                   (rx (make-u8vector msg-len 0))
+                                   (base (fx* cid rpcs)))
+                               (let fill ((i 0))
+                                 (if (fx< i msg-len)
+                                     (begin
+                                       (u8vector-set! tx i (fxand (fx+ cid i) 255))
+                                       (fill (fx+ i 1)))))
+                               (let rlp ((r 0))
+                                 (if (fx< r rpcs)
+                                     (begin
+                                       (u8vector-set! tx 0 (fxand r 255))
+                                       (let ((rt0 (now-us)))
+                                         (fiber-tcp-write-all! s tx 0 msg-len)
+                                         (tcp-read-exact! s rx msg-len)
+                                         (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                                       (rlp (fx+ r 1)))))))))
+                        n)
+                       (clp (fx+ cid 1)))))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_tcp_echo" w (* conns rpcs) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7. ht_async_tcp_stream (1:1 match with Rust tokio::net 8 streams x 2 MiB)
+
+(define (bench-ht-async-tcp-stream w)
+  (let* ((streams 8)
+         (chunk-len 16384)
+         (chunks 128)
+         (bytes-per-stream (fx* chunk-len chunks))
+         (samples (make-vector streams 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "127.0.0.1" 0
+        (lambda (listener)
+          (let ((port (fiber-tcp-listener-port listener)))
+            (with-nursery
+             (lambda (n)
+               (fiber-spawn
+                (lambda ()
+                  (with-nursery
+                   (lambda (sn)
+                     (let alp ((i 0))
+                       (if (fx< i streams)
+                           (let ((conn (fiber-tcp-accept! listener)))
+                             (fiber-spawn
+                              (lambda ()
+                                (with-fiber-tcp-stream
+                                 conn
+                                 (lambda (s)
+                                   (let ((buf (make-u8vector chunk-len 0)))
+                                     (let rlp ((got 0))
+                                       (if (fx< got bytes-per-stream)
+                                           (let ((k (fiber-tcp-read! s buf 0 chunk-len)))
+                                             (if (fx> k 0)
+                                                 (rlp (fx+ got k))))))))))
+                              sn)
+                             (alp (fx+ i 1))))))))
+                n)
+               (let clp ((sid 0))
+                 (if (fx< sid streams)
+                     (begin
+                       (fiber-spawn
+                        (lambda ()
+                          (with-fiber-tcp-stream
+                           (fiber-tcp-connect! "127.0.0.1" port)
+                           (lambda (s)
+                             (let ((chunk (make-u8vector chunk-len (fxand (fx+ sid 1) 255)))
+                                   (st0 (now-us)))
+                               (let wlp ((c 0))
+                                 (if (fx< c chunks)
+                                     (begin
+                                       (fiber-tcp-write-all! s chunk 0 chunk-len)
+                                       (wlp (fx+ c 1)))))
+                               (vector-set! samples sid (fx- (now-us) st0))))))
+                        n)
+                       (clp (fx+ sid 1)))))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_tcp_stream" w (* streams bytes-per-stream) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 8. ht_spawn_blocking_4k (1:1 match with Rust tokio::task::spawn_blocking 64x64)
+
+(define (bench-ht-spawn-blocking-4k w)
+  (let* ((batches 64)
+         (per-batch 64)
+         (samples (make-vector batches 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (let blp ((b 0) (acc 0))
+         (if (fx< b batches)
+             (let ((bt0 (now-us))
+                   (tasks (make-vector per-batch #f)))
+               (let slp ((i 0))
+                 (if (fx< i per-batch)
+                     (let ((x (fx+ (fx* b per-batch) i)))
+                       (vector-set! tasks i (fiber-spawn-blocking (lambda () (fx+ (fx* x 3) 1))))
+                       (slp (fx+ i 1)))))
+               (let jlp ((i 0) (a acc))
+                 (if (fx< i per-batch)
+                     (jlp (fx+ i 1) (fx+ a (fiber-await (vector-ref tasks i))))
+                     (begin
+                       (vector-set! samples b (fx- (now-us) bt0))
+                       (blp (fx+ b 1) a))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_spawn_blocking_4k" w (* batches per-batch) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 9. ht_sem_fast (1:1 match with Rust tokio::sync::Semaphore W x 200,000)
+
+(define (bench-ht-sem-fast w)
+  (let* ((lanes (max 1 w))
+         (batches 20)
+         (per-batch 10000)
+         (samples (make-vector (fx* lanes batches) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (let ((sem (make-fiber-semaphore 1))
+                           (base (fx* lane batches)))
+                       (let blp ((b 0))
+                         (if (fx< b batches)
+                             (let ((bt0 (now-us)))
+                               (let ilp ((i 0))
+                                 (if (fx< i per-batch)
+                                     (begin
+                                       (fiber-semaphore-try-acquire! sem)
+                                       (fiber-semaphore-release! sem)
+                                       (ilp (fx+ i 1)))))
+                               (vector-set! samples (fx+ base b) (fx- (now-us) bt0))
+                               (blp (fx+ b 1)))))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_sem_fast" w (* lanes batches per-batch) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 10. ht_abort_cancel_sleep (1:1 match with Rust task_local! + sleep + abort)
+
+(define (bench-ht-abort-cancel-sleep w)
+  (let* ((rounds 500)
+         (k-req (make-fiber-local 0))
+         (samples (make-vector rounds 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-fibers
+     (lambda ()
+       (let rlp ((r 0))
+         (if (fx< r rounds)
+             (let ((os (make-fiber-oneshot))
+                   (done (make-fiber-oneshot)))
+               (let ((task (fiber-async-cancelable
+                            (lambda (tok)
+                              (with-finally
+                               (lambda ()
+                                 (with-fiber-local
+                                  k-req
+                                  r
+                                  (lambda ()
+                                    (fiber-oneshot-send! os (fiber-local-ref k-req))
+                                    (fiber-sleep-cancelable! 10.0))))
+                               (lambda ()
+                                 (fiber-oneshot-send! done #t)))))))
+                 (fiber-oneshot-recv! os)
+                 (let ((at0 (now-us)))
+                   (fiber-task-abort! task 'bench)
+                   (with-exception-catcher (lambda (e) #f) (lambda () (fiber-await task)))
+                   (fiber-oneshot-recv! done)
+                   (vector-set! samples r (fx- (now-us) at0))))
+               (rlp (fx+ r 1))))))
+     workers: w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_abort_cancel_sleep" w rounds elapsed samples s0 s1))))
+
 ;; Run all paired benchmarks (GC between isolated workloads, matching Rust Runtime drop)
 (bench-ht-effect-pingpong workers)
 (##gc)
@@ -323,6 +627,18 @@
 (bench-ht-generator-stream-batch16 workers)
 (##gc)
 (bench-ht-fiber-fanout-100k workers)
+(##gc)
+(bench-ht-select-4ch-fanin workers)
+(##gc)
+(bench-ht-async-tcp-echo workers)
+(##gc)
+(bench-ht-async-tcp-stream workers)
+(##gc)
+(bench-ht-spawn-blocking-4k workers)
+(##gc)
+(bench-ht-sem-fast workers)
+(##gc)
+(bench-ht-abort-cancel-sleep workers)
 (##gc)
 (bench-lexa-cap-tail workers)
 (exit 0)
