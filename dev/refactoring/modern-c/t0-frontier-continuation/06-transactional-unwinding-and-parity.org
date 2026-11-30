@@ -2243,3 +2243,113 @@ with three Tokio-parity ergonomics and throughput upgrades:
     *15.90 vs 10.60 Mops/s* (*1.50x* at =w=1=), *17.73 vs 11.60 Mops/s* (*1.53x* at =w=12=).
   - *=fiber-pool-submit-batch!= (batch=64) vs individual =fiber-pool-submit!= (32,768 jobs, 4 workers)*:
     *3.67 vs 1.70 Mjobs/s* (*2.16x* at =w=1=), *1.50 vs 0.69 Mjobs/s* (*2.17x* at =w=12=).
+
+* 109. Stage M48 (Phase C101): Zero-Spurious-Wake Reactive Watch Updates (=send-if-modified!= / =send-replace!=) & Exception-Safe Batched =fiber-join-set= Ergonomics
+
+** Problem Statement & Tokio Parity Gap
+
+1. *Thundering-Herd Spurious Wakeups on Unchanged =fiber-watch= Telemetry*:
+   In Tokio (=watch::Sender::send_if_modified= and =send_replace=), producers publishing
+   periodic health, configuration, or telemetry snapshots suppress version bumps and
+   subscriber broadcasts whenever the state is unchanged, and can atomically swap in a
+   new state while observing the exact previous value. Previously, =(gambit fiber)= only
+   exposed unconditional =fiber-watch-send!=, which always allocated a new snapshot cell,
+   incremented the version, issued a =seq_cst= fence, and ran =fiber-condvar-broadcast!=
+   across every parked subscriber and =fiber-select= waiter even when the published value
+   was identical.
+2. *Per-Task Lock & Atomic Overhead in Dynamic =fiber-join-set= Loops*:
+   Tokio's =JoinSet= supports batch task submission, non-blocking ready drainage
+   (=try_join_next= loops), and full completion collection (=join_all=). Previously,
+   spawning =N= tasks into a =fiber-join-set= required =N= separate atomic increments on
+   =%fjs-pending=, and draining a completed batch required =N= separate =%fjs-lock=
+   acquisitions and =%fxatom-sub-acqrel!= decrements without a single exception-safe
+   batch-drain primitive or a built-in =fiber-join-set-join-all!= combinator.
+
+** Architecture & Implementation (=vendor/gambit/lib/gambit/fiber/=)
+
+1. *Zero-Spurious-Wake =fiber-watch-send-if-modified!= & Atomic =fiber-watch-send-replace!= (=pubsub.scm=, =fiber#.scm=, =fiber.sld=)*:
+   - =fiber-watch-send-if-modified! w new-val #!optional (eq-proc #f)= checks =new-val=
+     against the current snapshot under =%fwatch-mtx=:
+     - *Default =#f= (=equal?=) zero-closure fast path*: acquires and releases
+       =%fwatch-mtx= directly without allocating a =with-fiber-mutex= thunk (safe because
+       Gambit's built-in =equal?= never raises). (Note: under =(block)= +
+       =(standard-bindings)=, comparing a default parameter against first-class =equal?=
+       by =eq?= fails across module boundaries due to local eta-wrapper synthesis; using
+       =#!optional (eq-proc #f)= guarantees the zero-closure fast path for all callers.)
+     - *Custom =eq-proc= path*: executes under =with-fiber-mutex= so an exception raised
+       by a user-supplied comparator releases =%fwatch-mtx= cleanly without mutating
+       version or waking subscribers.
+     - When equal, skips snapshot allocation, version increment, =fiber-condvar-broadcast!=,
+       =%seq-cst-fence!=, and =%fwatch-wake-selects!=, returning =#f=. When modified,
+       publishes =(cons next-ver new-val)= via =%objbox-store-rel!=, advances the version
+       word, broadcasts waiters/selects, and returns =#t=.
+   - =fiber-watch-send-replace! w new-val= atomically captures the previous snapshot value
+     under =%fwatch-mtx=, publishes =(cons next-ver new-val)=, bumps the version, wakes
+     parked subscribers and =fiber-select= waiters, and returns the exact prior value.
+2. *Exception-Safe Batched =fiber-join-set= Ergonomics (=sync.scm=, =fiber#.scm=, =fiber.sld=)*:
+   - =fiber-join-set-spawn-batch! js thunks= validates a proper list or vector of
+     procedures, reserves =%fjs-pending += count= in a single =%fxatom-add-acqrel!=, and
+     spawns all tasks into =js=, returning =count=.
+   - =fiber-join-set-drain-ready! js #!optional (max-count #f)= drains currently completed
+     results in completion order under a single =%fjs-lock= acquisition and a single
+     =%fxatom-sub-acqrel!= decrement:
+     - Leading ='ok= nodes are collected up to =max-count=. If an ='err= node is
+       encountered after one or more ='ok= results have already been popped, drainage
+       stops *before* the ='err= node so zero ='ok= results are lost and the error remains
+       at the queue head for the next call.
+     - If an ='err= node is already at the queue head (=popped = 0=), it is popped,
+       =%fjs-pending= is decremented by 1, any zero-transition waiters/selects are woken
+       outside =%fjs-lock=, and the captured exception is re-raised while preserving all
+       subsequent ready items.
+     - Whenever the batch decrement drops =%fjs-pending= to 0, all parked waiters and
+       =fiber-select= receivers are drained and woken after releasing =%fjs-lock=.
+   - =fiber-join-set-join-all! js #!optional (timeout-secs #f) (timeout-val #f)= collects
+     all remaining tasks in completion order via =fiber-join-set-drain-ready!= plus
+     blocking/timed =fiber-join-set-join-next!= / =join-next-timeout!=, preserving =#f=
+     values via private sentinels, propagating task exceptions, and returning =timeout-val=
+     on deadline expiry.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_watch_send_if_modified_and_joinset_batch_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=108ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=watchInv=, =joinSetBatchInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberWatchSendIfModifiedAndJoinSetBatchRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: zero-wake unchanged invariant
+    (=watch_send_if_modified_unchanged_zero_wakes=), exact single bump on modification,
+    atomic old-value return for =watchSendReplace=, and exact item conservation across
+    =jsSpawnBatch= and exception-safe =jsDrainReady= (=take_leading_ok_length_conservation=).
+- *CBMC PSO Harness* (=verification/cbmc/fiber-watch-send-if-modified-and-joinset-batch-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 5 --unwinding-assertions=): *0 of 60 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_WATCH_WAKE_ON_UNCHANGED=, =MUTANT_WATCH_REPLACE_WRONG_OLD=,
+    =MUTANT_JS_DRAIN_SWALLOW_ERR_OR_DROP_OK=, =MUTANT_JS_DRAIN_SKIP_ZERO_WAKE=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64)
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.9 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.8 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,435 / 2,435* passed at =p=1=, =p=4=, and =p=12=
+  (+50 new assertions covering default/custom comparator =send-if-modified!=, exception
+  cleanup, =send-replace!= chaining, select wakeups, batch list/vector spawning,
+  exception-safe =drain-ready!= with mixed =ok=/=err= ordering, zero-pending wakeup, and
+  =join-all!= with =#f= values, exceptions, and timeouts).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=,
+  =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4*
+  (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *Native =.o1= Throughput*:
+  - *=fiber-watch-send-if-modified!= vs =fiber-watch-send!= (400K uncontended unchanged,
+    Host Load 39.07)*: *26.06 vs 26.62 Mops/s* (=w=1=), *26.08 vs 25.05 Mops/s* (*1.04x* at
+    =w=12=, avoiding snapshot allocation and =seq_cst= fence).
+  - *=fiber-watch-send-if-modified!= vs =fiber-watch-send!= (4 parked subscribers, 20K
+    unchanged telemetry storm, Host Load 39.07)*: *28.53 vs 18.00 Mops/s* (*1.59x* at
+    =w=1=), *28.82 vs 0.203 Mops/s* (*141.71x speedup* at =w=12=, eliminating cross-core
+    thundering-herd broadcasts).
+  - *Latch-synchronized =fiber-join-set-drain-ready!= vs per-item =try-join-next!=
+    (500 batches x 64 = 32,000 ready items, Host Load 21.54)*: *5.59 vs 1.62 Mitems/s*
+    (*3.44x speedup* at =w=12= by amortizing 64 spinlock/atomic operations into 1).
