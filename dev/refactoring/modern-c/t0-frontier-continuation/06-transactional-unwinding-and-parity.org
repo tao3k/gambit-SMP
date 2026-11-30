@@ -2112,3 +2112,70 @@ Stage M45 (Phase C98) delivers three Tokio-parity and throughput primitives acro
     *195.92 vs 31.37 Mdeliv/s* (*6.25x* at =w=1=), *444.97 vs 41.43 Mdeliv/s* (*10.74x* at =w=12=).
   - *Wait-free =fiber-watch-wait-for!= fast-match*: *7.76 Mops/s* (=w=1=) / *6.67 Mops/s* (=w=12=).
   - *Wait-free committed =fiber-once-call-timeout!=*: *7.26 Mops/s* (=w=1=) / *5.81 Mops/s* (=w=12=).
+
+
+
+* Section 107 (Stage M46 / Phase C99): Generation-Safe Timed Barrier (=fiber-barrier-wait-timeout!=), Cancel-Safe Native =fiber-notify= Select (12/12 Unified Endpoints) & Capacity Introspection
+
+** Summary
+
+Stage M46 (Phase C99) completes full *12/12* selectable endpoint unification in =(gambit fiber)=
+and adds generation-safe timed reusable barrier synchronization plus wait-free capacity queries:
+
+1. *Generation-Safe Timed Reusable Barrier* (=barriers.scm=, =timer.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-barrier-wait-timeout!= (default =timeout-val= ='timeout=, strictly unambiguous
+     with leader =#t= and follower =#f=), =fiber-barrier-parties=, and =fiber-barrier-generation=.
+   - Uses a dedicated ='barrier-timeout= leaf-lock timer callback (=%bar-timeout-entry!=) that
+     acquires =%fbar-lock=, unlinks the timed entry from =timed-q=, refunds =remaining += 1=,
+     and claims =est -> 4= strictly iff the entry is still linked.
+   - Guarantees exact participant conservation (=remaining + |wait-q| + |timed-q| == parties=),
+     zero double-refund, and atomic generation advancement (=gen -> gen + 1=) strictly when
+     =parties= live participants arrive (supporting arbitrary concurrent timed waiters
+     =k = 1..parties-1= and preserving zero overhead on untimed =fiber-barrier-wait!=).
+
+2. *Wait-Free =fiber-notify-try-wait!= & Cancel-Safe Native =fiber-notify= in =fiber-select= (12/12 Unified Endpoints)* (=oneshot.scm=, =select.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds wait-free =fiber-notify-try-wait!= (single =CAS(1 -> 0)= permit consume, zero lock).
+   - Adds =sel-rx= to =fiber-notify= (field 5, preserving =state= at slot 1 for C inline CAS fast paths)
+     and integrates =fiber-notify?= natively into =%select-try-recv!=, =%select-reg-ready?=,
+     =%select-register-all!=, =%select-unregister-all!=, and =fiber-select-ops=.
+   - =fiber-notify-one!= wakes parked select waiters by storing a permit (=state = 1=), ensuring
+     strict cancel-safety: if another arm of =fiber-select= wins, the stored permit is never lost.
+   - Completes a *12/12* selectable endpoint matrix: =fiber-channel= (=recv:= & =send:=),
+     =fiber-unbounded-channel=, =fiber-oneshot=, =fiber-watch-receiver=,
+     =fiber-broadcast-receiver=, =fiber-cancel-token=, =fiber-task=, =fiber-promise=,
+     =fiber-latch=, =fiber-join-set=, =fiber-ticker=, and =fiber-notify=.
+
+3. *Wait-Free Capacity Introspection* (=channel.scm=, =pubsub.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-channel-capacity= (=0= for unbuffered, =cap= for bounded/SPSC) and
+     =fiber-broadcast-capacity=.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_barrier_timeout_and_notify_select_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=935ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=barrierInv=, =notifySelectInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberBarrierTimeoutAndNotifySelectRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: exact barrier participant conservation,
+    zero double-refund on post-timeout cleanup, and cancel-safe permit conservation on
+    =fiber-notify= select cancellation.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-barrier-timeout-and-notify-select-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 8 --unwinding-assertions=): *0 of 56 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_BARRIER_DOUBLE_REFUND=, =MUTANT_BARRIER_COUNT_TIMED_OUT_ENTRY=,
+    =MUTANT_NOTIFY_SKIP_SEL_WAKE=, =MUTANT_NOTIFY_DROP_PERMIT_ON_SELECT_CANCEL=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 36.48)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.8 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.7 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,196 / 2,196* passed at =p=1=, =p=4=, and =p=12= (+38 new assertions including 60-round timed barrier conservation races, 40-round notify-select races, and a 12-endpoint unified =fiber-select= test).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 36.48)*:
+  - *Wait-free =fiber-notify-one!= + =fiber-notify-try-wait!=*: *33.22 Mops/s* (=w=1=) / *30.25 Mops/s* (=w=12=).
+  - *Native =fiber-notify= 2-arm =fiber-select= fast-poll*: *10.61 Mops/s* (=w=1=) -> *10.76 Mops/s* (=w=12=).
+  - *Fast-path =fiber-barrier-wait-timeout!=*: *30.39 Mops/s* (=w=1=) / *29.96 Mops/s* (=w=12=).
+  - *4-party concurrent timed barrier*: *0.26 Mgen/s* (=w=1=) / *0.13 Mgen/s* (=w=12=).
