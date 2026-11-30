@@ -1817,3 +1817,84 @@ concurrency primitives backed by full 3-layer formal verification (Quint, Lean 4
   - *Timed =fiber-unbounded-recv-batch-timeout!= (=B=64=, 256K items)*: *50.63 Mitems/s* (=w=1=, *2.76x*) -> *44.93 Mitems/s* (=w=12=, *2.64x*).
   - *Saturated =fiber-pool-try-submit!= fast-reject*: *4.18 Mops/s* (=w=1=) -> *4.16 Mops/s* (=w=12=).
   - *Zero-nursery =with-fiber-cancel-timeout= early-exit*: *0.94 Mops/s* (=w=1=) -> *1.05 Mops/s* (=w=12=, *1.21x* vs =with-nursery-timeout= =0.86 Mops/s=); parent-linked child scope with leak-free detach: *0.75 Mops/s* (=w=1=) -> *0.81 Mops/s* (=w=12=).
+
+
+* Section 103 (Stage M42 / Phase C95): Native Reactive & Cancellation Select Integration (=fiber-watch-receiver=, =fiber-broadcast-receiver=, Zero-Channel =fiber-cancel-token=) and ='early= Timed-Handoff Linearization Hardening
+
+** Summary
+
+Stage M42 (Phase C95) unifies all six Tokio-parity messaging, reactive state, pub/sub, and
+cooperative cancellation endpoints inside =(gambit fiber)='s fair multi-arm =fiber-select= /
+=fiber-select-ops=, and closes a rare 1-in-1000 SMP ='early= timed-handoff linearization race
+caught by 20x =p=12= adversarial stress testing:
+
+1. *Native =fiber-watch-receiver= in =fiber-select= / =fiber-select-ops=* (=pubsub.scm=, =select.scm=):
+   - Adds non-blocking Dekker select registration (=sel-lock=, =sel-cnt=, =sel-rx=) on
+     =fiber-watch= without ever blocking inside continuation capture.
+   - Wait-free =%fwatch-try-recv!= fast poll refreshes =fiber-watch-borrow=, advances =rx.seen=,
+     returns the latest payload (including =#f=), and returns =#!eof= strictly when closed with
+     no unseen update (re-reading =snap= after observing close so the final send is never lost).
+   - Cancel-safe: if another =fiber-select= arm wins, =rx.seen= is untouched.
+   - =fiber-watch-send!=, =fiber-watch-modify!=, and =fiber-watch-close!= execute a full
+     Dekker =%seq-cst-fence!= after updating =state= and broadcast-wake all parked select entries
+     only when =sel-cnt > 0= (zero spinlock cost when no =fiber-select= is watching).
+
+2. *Native =fiber-broadcast-receiver= in =fiber-select= / =fiber-select-ops=* (=pubsub.scm=, =select.scm=):
+   - Adds identical Dekker select registration (=sel-lock=, =sel-cnt=, =sel-rx=) on
+     =fiber-broadcast= woken by =fiber-broadcast-send!= and =fiber-broadcast-close!=.
+   - Preserves wait-free fast-poll empty detection, exact cumulative lag clamping on ring
+     overflow, =#!eof= on close after drain, and strict cancel-safety (other winning arm
+     never mutates =sub.next= or =sub.lagged=).
+
+3. *Zero-Channel Hierarchical =fiber-cancel-token= in =fiber-select= / =fiber-select-ops=* (=pubsub.scm=, =select.scm=):
+   - Adds =sel-rx= directly onto =fiber-cancel-token= guarded by its existing =tok.lock=
+     spinlock; =fiber-cancel-token-cancel!= iteratively cascades to all descendant tokens and
+     wakes every registered select entry with *zero =fiber-channel= allocation*.
+   - Composes directly with =with-fiber-cancel-timeout= and multi-arm server loops combining
+     bounded channels, unbounded channels, oneshots, watches, broadcasts, and cancel tokens in
+     one =fiber-select=.
+
+4. *6-Site ='early= Timed-Handoff Happens-Before Hardening* (=locks.scm=, =select.scm=):
+   - Adversarial 20x =p=12= stress exposed a sub-microsecond SMP race where a timed waiter
+     claimed with ='early= (=CAS(est: 0 -> 3)= under the lock before the releaser wrote the new
+     lock =state= word) returned =#t= and called =fiber-rwlock-write-unlock!= before the releaser
+     committed =(%fxatom-set-seq! state 1)=.
+   - Added a strict happens-before spinlock acquire/release barrier (=(%spin-lock! lock) (%spin-unlock! lock)=)
+     exclusively on the rare =prev == 3= ='early= branch across all 6 timed-handoff sites
+     (=%sem-park-timeout-cont!=, =%mtx-park-timeout-cont!=, =%rw-read-park-timeout-cont!=,
+     =%rw-write-park-timeout-cont!=, =%ch-unbuf-park-send-timeout-cont!=,
+     =%ch-unbuf-park-recv-timeout-cont!=), guaranteeing zero fast-path overhead and strict
+     handoff-before-return visibility. Also hardened two timing-dependent tests in
+     =test/locks.scm= and =test/sync.scm= to use explicit oneshot/exception synchronization.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_select_watch_broadcast_cancel_token_smp.qnt=):
+  - *6/6* deterministic =run *Test= traces passing (=305ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=watchSelectInv=, =bcSelectInv=, =tokSelectInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberSelectWatchBroadcastCancelTokenRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: 4-state select single-wake uniqueness,
+    watch cancel-safety & no-dropped-final-update on close, broadcast lag-clamping & cancel-safety,
+    and zero-channel parent-to-child cascade wake.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-select-watch-broadcast-cancel-token-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 21 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_WATCH_SKIP_DEKKER_FENCE=, =MUTANT_BCAST_SKIP_WAKE=,
+    =MUTANT_BCAST_CANCEL_UNSAFE=, =MUTANT_TOK_SKIP_SEL_WAKE=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 13.34)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.71 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.47 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,021 / 2,021* passed at =p=1=, =p=4=, and =p=12= (+23 multi-scenario & 40-round SMP race assertions).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 13.34)*:
+  - *Watch =send! + fiber-select= (2-arm)*: *3.22 Mops/s* (=w=1=) -> *8.95 Mops/s* (=w=12=).
+  - *Broadcast =send! + fiber-select= (2-arm)*: *4.77 Mops/s* (=w=1=) -> *9.28 Mops/s* (=w=12=).
+  - *Zero-channel direct =fiber-cancel-token= in =fiber-select=* vs legacy =fiber-cancel-token-channel=:
+    *3.72 vs 2.80 Mops/s* (*1.33x* at =w=1=), *7.61 vs 4.13 Mops/s* (*1.84x* at =w=12=).
+  - *Already-cancelled =fiber-cancel-token= 2-arm fast-poll*: *11.08 Mops/s* (=w=1=) -> *11.68 Mops/s* (=w=12=).
