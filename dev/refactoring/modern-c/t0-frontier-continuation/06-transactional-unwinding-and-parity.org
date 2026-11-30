@@ -1494,3 +1494,40 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Dekker lock-free =fiber-oneshot-recv-timeout!= (ready fast path)*: *9.53 Mops/s* (*104.9 ns/op*) single-core; *47.41 Mops/s* (*21.1 ns/op* aggregate, *4.97x* scaling) across 12 cores.
   - *Dekker lock-free =fiber-oneshot-recv-timeout!= (parked + woken + live compaction)*: *451.9 Kops/s* single-core; *470.0 Kops/s* across 12 cores (zero heap bloat across 120,000 cancelled 10.0s timers; single global =tw.mtx= identified as Stage M35 sharded-timer-wheel target).
   - *Wait-free shared =fiber-promise-try-await=*: *33.33 Mops/s* single-core; *239.45 Mops/s* (*4.18 ns/op* aggregate, *7.18x* scaling) across 12 cores reading one shared promise.
+
+* Section 96: Stage M35 (Phase C88) — Sharded Multi-Core Spin-Inbox Timer Wheels, Timed FIFO Multi-Permit =fiber-semaphore-acquire-timeout!= (Head-of-Line Cascade) & Wait-Free Clamped =fiber-channel-len= / =fiber-channel-empty?=
+:PROPERTIES:
+:CUSTOM_ID: sec-96-stage-m35-sharded-timers-timed-sem-channel-len
+:END:
+
+** 96.1 Architecture & Implementation
+
+1. *Sharded Multi-Core Spin-Inbox Lazy Timer Wheels* (=timer.scm=, =fiber.scm=, =_internal#.scm=):
+   - Replaced the single scheduler-global mutex timer wheel with a lazy per-worker sharded timer bank (=%sched-init-timer-shard!= / =%sched-ensure-timer-shard!= indexed by =%wctx-wid=; 0 threads when timers are unused).
+   - Replaced blocking Gambit =mutex-lock!= on the worker scheduling path with a worker-local atomic spinlock inbox (=in-lock= + =inbox= + =wake-dl=) paired with coalesced buffered =thread-send= / =thread-receive= wakeups. This permanently eliminates =##mutex-wait!= re-entrant continuation captures inside fiber park receivers (fixing the compiled =Stack overflow= discovered by =m35_repro=), lets fast-cancelled timers bypass the min-heap completely, yields VM processors cleanly at 0% idle CPU, and joins every materialized shard cleanly during =%timer-shutdown!=.
+2. *Timed FIFO Multi-Permit =fiber-semaphore-acquire-timeout!= with Head-of-Line Timeout Cascade* (=locks.scm=, =timer.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Added =(fiber-semaphore-acquire-timeout! sem timeout-secs #!optional (count 1) (timeout-val #f))= preserving the zero-overhead uncontended fast path and zero-extra-allocation untimed waiters while supporting mixed untimed (=%fiber-k=) and timed (5-state =#(est need fk)=) entries in strict FIFO order.
+   - Added =%fsem-drain-locked!= and =%fsem-unlink-and-cascade!= so that when a timed head-of-line multi-permit waiter expires and unlinks, banked permits immediately cascade to queued successors (and flush back to exposed =perm= with bit 0 cleared when the queue empties), eliminating head-of-line timeout deadlock with exact permit conservation.
+3. *Wait-Free Clamped =fiber-channel-len= & =fiber-channel-empty?=* (=channel.scm=, =fiber#.scm=, =fiber.sld=):
+   - Added wait-free clamped occupancy queries =(fiber-channel-len ch)= and =(fiber-channel-empty? ch)= for MPMC, SPSC, and unbuffered (=cap=0=) channels.
+
+** 96.2 3-Layer Formal Verification
+
+- *Quint* (=dev/refactoring/modern-c/models/quint/fiber_sharded_timer_and_timed_sem_smp.qnt=): *5/5* tests passing + *10,000* random traces / 12 steps (*0 violations*, =266ms=, =seed=0xc60f4db7018fe40b=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean4/FiberShardedTimerAndTimedSemRefinement.lean=): *5* theorems verified with *0 =sorry=*, *0 warnings* (complete sharded timer shutdown, semaphore cascade permit conservation, successor unblocking after head-of-line timeout, unique 5-state entry claim, and clamped channel length bounds).
+- *CBMC =--mm pso=* (=verification/cbmc/fiber-sharded-timer-and-timed-sem-smp/harness.c=): *0 of 51 failed* + *4/4 negative mutants caught* (=MUTANT_SEM_SKIP_TIMEOUT_CASCADE=, =MUTANT_SEM_DOUBLE_GRANT_ON_TIMEOUT=, =MUTANT_SHARD_SHUTDOWN_SKIPS_SHARD=, =MUTANT_CH_LEN_UNCLAMPED=).
+
+** 96.3 Verification Gates & Benchmark Results
+
+- *Upstream hygiene*: *0* forbidden labels across =vendor/gambit/lib/gambit/fiber/=.
+- *Official Gambit =module-common.mk= dual-target builds*: =C= + =js= compiled cleanly with *0 errors, 0 warnings*.
+- *Compiled 10-round timed-park stress (=m35_repro=, 2.6M timed parks+wakes across =w=1= & =w=12=)*: *10/10* passing (*0* stack overflows, *0* segfaults, *0* hangs).
+- *Targeted =p=1, 4, 12= suites*: =gambit/fiber= (*975/975*, +42 new assertions covering head-of-line timeout cascade, 80-round tight timed-semaphore SMP conservation race, 12-worker sharded timer wheel stress, and =fiber-channel-len= / =empty?= across MPMC/SPSC/cap=0; plus deterministic =ready=/=oneshot= hardening on legacy =fiber-notify= and =fiber-await-timeout= tests).
+- *Full 6-suite SMP matrix*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
+- *Stage M35 Microbenchmarks (Apple M2 Pro, compiled native =.o1=, captured under extreme host load average ~106.8)*:
+  - *Sharded spin-inbox =fiber-oneshot-recv-timeout!= (parked + woken)*: *762.1 Kops/s* single-core (*+1.69x* vs Stage M34 =451.9 Kops/s= even at 10x heavier host load!); *666.4 Kops/s* at load 106.8 (*1.038 Mops/s* at moderate load).
+  - *Timed multi-permit =fiber-semaphore-acquire-timeout!= fast path*: *9.60 Mops/s* single-core; *42.85 Mops/s* (*4.46x* scaling) at load 106.8 (*95.79 Mops/s* at moderate load).
+  - *Contended sharded =fiber-semaphore-acquire-timeout!= (parked + woken)*: *162.4 Kops/s* -> *393.4 Kops/s* (*2.42x* scaling at load 106.8; *1.028 Mops/s* at moderate load).
+  - *Wait-free shared =fiber-channel-len=*: *21.40 Mops/s* single-core; *128.41 Mops/s* (*7.79 ns/op*, *6.00x* scaling across 12 cores on one shared channel at load 106.8).
