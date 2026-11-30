@@ -31,6 +31,7 @@ LEAN_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave26Hysteresis
 LEAN_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave27WorkAwareYieldLeafAtomicsPrimCleanGloAndKeyRestRefinement.lean"
 LEAN_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave28GcChunkBitmaskMatureCacheLeanLfqAndAdaptiveStealRefinement.lean"
 LEAN_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave29RadixMarkDirectScanAdaptiveYieldFusedCtAndUnrolledRestRefinement.lean"
+LEAN_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave30InlineRadixLeanYieldZeroDmbAndFastAllocRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -57,6 +58,7 @@ CBMC_WAVE26_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave26_hysteresi
 CBMC_WAVE27_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave27_work_aware_yield_leaf_atomics_prim_clean_glo_and_key_rest_pso.c"
 CBMC_WAVE28_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave28_gc_chunk_bitmask_mature_cache_lean_lfq_and_adaptive_steal_pso.c"
 CBMC_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave29_radix_mark_direct_scan_adaptive_yield_fused_ct_and_unrolled_rest_pso.c"
+CBMC_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave30_inline_radix_lean_yield_zero_dmb_and_fast_alloc_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1618,7 +1620,86 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w29["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w29["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w29["unifiedMulticoreMatrixAndStress"]["passed"], 200)
-        self.assertEqual(len(receipt["artifactSha256"]), 68)
+
+        # Wave 30 zero-hardcode unbounded-N Lean 4 proof + dynamic-thread CBMC PSO sweep
+        # + 1-register mature front-cache & single-compare leaf scan_ex,
+        # outlined lean ##thread-yield! (oversubscription fix) & atomic SATB ___CURRENTTHREADSET,
+        # zero-dmb C23 SC Chase-Lev & outlined cold concurrent.scm helpers,
+        # and zero-save fast-bump vector allocation + bit-exact zero-check
+        lean_w30 = LEAN_WAVE30_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w30))
+        for thm in (
+            "hybrid_radix_front_hit_sound",
+            "hybrid_radix_evacuating_never_cached",
+            "hybrid_radix_epoch_bump_invalidates_front",
+            "census_minor_mature_skip_preserves_young_claims",
+            "leaf_subtype_ge_foreign_exact",
+            "scan_ex_hoisted_equiv",
+            "yield_oversub_thr32_triggers_os_hint_at_32",
+            "yield_dedup_ramp_equiv_wave29",
+            "yield_dedup_total_spin_263",
+            "yield_outlined_local_switch_preserves_runq_liveness",
+            "yield_hi_overflow_unbounded_coverage",
+            "chase_lev_stlr_ldar_dekker_exclusion",
+            "chase_lev_batch_stlr_ldar_disjoint",
+            "lfq_outlined_await_preserves_ticket_conservation",
+            "lfq_outlined_await_cancel_or_deliver",
+            "ct_outlined_nonnursery_preserves_wb_soundness",
+            "fast_bump_no_gc_preserves_unsaved_fill",
+            "slow_alloc_saves_and_restores_fill",
+            "small_vec_inline_fill_equiv_memset",
+            "small_vec_threshold_128_exact",
+            "ieee754_f64_pos_zero_bits_exact",
+            "ieee754_f64_neg_zero_preserved",
+            "ieee754_f32_pos_zero_bits_exact",
+            "ieee754_f32_neg_zero_preserved",
+        ):
+            self.assertRegex(lean_w30, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w30 = CBMC_WAVE30_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w30)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w30)
+            self.assertIn(macro, blueprint)
+
+        cdecls_scm = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
+        alloc_scm = (ROOT / "vendor/gambit/lib/_kernel/alloc-c.scm").read_text()
+        gvm_ops_h = (ROOT / "vendor/gambit/include/_gambit/gvm_operations.h.in").read_text()
+        for sym in ("locate_object_scan_cell_ex", "init_mskip_lo", "mskip_lo"):
+            self.assertIn(sym, cr_src)
+        for sym in ("subtype >= ___sFOREIGN", "scan_ex", "locate_object_scan_cell_ex"):
+            self.assertIn(sym, obj_scan_src)
+        for sym in ("##thread-yield-local-switch!", "##thread-yield-steal-hi!"):
+            self.assertIn(sym, thread_scm)
+        for sym in ("___CURRENTTHREADSET", "___gc_satb_barrier_slot", "___WORD_STORE_RELAXED(___ct_s, ___ct_v)"):
+            self.assertIn(sym, gvm_ops_h)
+        for sym in (
+            "lfq_deq_await_slot_slow",
+            "ct_fixnum_fill_nonnursery",
+            "___atomic_word_store(bp, ___FIX(b), 4)",
+        ):
+            self.assertIn(sym, conc_src)
+        for sym in ("___ALLOC_SCMOBJ_INLINE_SAVE1", "___f64_is_pos_zero", "___f32_is_pos_zero"):
+            self.assertIn(sym, cdecls_scm)
+        self.assertIn("___ALLOC_SCMOBJ_INLINE_SAVE1", alloc_scm)
+
+        w30 = receipt["verificationResults"]["wave30HybridFrontCacheLeanYieldZeroDmbAndFastAlloc"]
+        self.assertEqual(w30["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w30["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w30["lean4UnboundedNProof"]["theoremsProved"], 24)
+        self.assertEqual(w30["cbmcWave30ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w30["cbmcWave30ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w30["cbmcWave30ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w30["cbmcWave30PsoMutants"]["killed"], 5)
+        self.assertEqual(w30["runtimeTsanQualification"]["passed"], 50)
+        self.assertEqual(w30["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w30["runtimeAsanUbsanQualification"]["passed"], 50)
+        self.assertEqual(w30["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w30["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w30["unifiedMulticoreMatrixAndStress"]["passed"], 204)
+        self.assertEqual(len(receipt["artifactSha256"]), 70)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 

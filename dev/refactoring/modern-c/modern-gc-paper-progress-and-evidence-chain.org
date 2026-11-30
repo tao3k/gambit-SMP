@@ -517,12 +517,77 @@ on =ht_atomic_hot_counter= / =ht_cas_bank_transfers= / =ht_actor_pingpong= /
        *0.70x*, =par_sync_mailbox_cas= *0.41x*, =ht_concurrent_kv_ycsb= *0.74x*, =ht_graph_bfs_churn= *0.88x*), and *4/10* at =p12=
        (=par_compute_fib= *0.62x*, =par_gc_pause_live_heap= *0.56x*, =ht_concurrent_kv_ycsb= *0.79x*, =ht_graph_bfs_churn= *0.84x*,
        plus =par_sync_mailbox_cas= near-tie *1.12x*).
-8. *Root Cause 8 (Wave 30 — Planned): Forced-Inline Radix + 1-Slot Register Front-Cache in =mark_array=, Lock-Free Recycled MPMC Segment Pool, & Futex-Parked Adaptive Work-Stealing Thieves*
-   - Post-Wave-29 v2 3s =sample= flamegraphs pinpoint the next three architectural bottlenecks:
-     (a) =mature_radix_lookup_ro= was outlined by GCC (=0 -> 121= samples in =par_sync_mailbox_cas [p12]=) and performs a 2-level
-     L1/L2 memory load even on consecutive same-section mature pointers: force-inlining =mature_radix_lookup_ro= behind a
-     single register-resident =last_mature_lo= range guard eliminates both the call and repeated L1/L2 loads;
-     (b) =ht_workstealing_dag [p12]= still burns =5,190= =swtch_pri= + =6,944= driver spin samples across 11 empty-deque
-     thieves: futex-parked adaptive thief wakeup with an atomic work-available epoch bitmask + half-batch steal eliminates idle spin;
-     (c) =ht_mpmc_pipeline [p12]= still allocates 496-word segments at high churn (=mark_array.part.0= =674=, =__ulock_wait2= =11,510=):
-     lock-free epoch-recycled segment pooling eliminates segment allocation & GC pressure.
+8. *Root Cause 8 (Wave 30 — Completed): 1-Register Mature Front-Cache + Single-Compare =scan_ex=, Outlined Lean =##thread-yield!= (Oversubscription Fix), Zero-=dmb= SC Chase-Lev & Outlined Cold =concurrent.scm= Helpers, Zero-Save Fast-Bump Allocation, & Atomic SATB-Safe =___CURRENTTHREADSET=*
+   - *Architectural root causes solved (7 clean =vendor/gambit= source files, zero =memory_state.h.in= ABI changes)*:
+     - *Protocol P0 (Ablated) — 1-Register Mature Front-Cache in =mark_array=, Single-Compare Leaf Classify, & Hoisted =scan_ex=*
+       (=lib/_mem/copy-reservations.inc=, =lib/_mem/object-scanning.inc=):
+       Adds an epoch-validated 1-register =mskip_lo= front-cache (=work->mature_skip_bases_[0]=) ahead of =mature_radix_lookup_ro=
+       in =mark_array= so consecutive pointers into the same non-evacuating mature section skip in 2 register ops with zero memory loads;
+       replaces the 14-branch leaf check in =scan()= with single unsigned compare =subtype >= ___sFOREIGN= guarded by
+       =_Static_assert(___sFOREIGN == 18 && ___sBIGNUM == 31 && ___sRETURN < ___sFOREIGN)=; hoists =(single_worker, epoch)= across
+       chunk scanning via =scan_ex= and =locate_object_scan_cell_ex= (shrinking =_scan_complete_heap_chunk= =728 -> 180 B [-75.3%]=).
+       Controlled 4-file GCC-16 =-O3= ablation proved that force-inlining =mature_radix_lookup_ro= bloated
+       =___gc_write_barrier_slow_val.part.0= (+141%) and =_try_local_movable_nursery_gc_ext.part.0= (+73%), and an 8-load radix
+       prologue in =census_array= added =+1.05ms= on 2-word pairs; reverting those two negative changes converted a =+12%= GC
+       regression into a clean =-2.7%= speedup (=8.46 -> 8.23ms= at =p1=, and =1.31x= wall / =-36.8%= GC at =p8=).
+     - *Protocol P1 — Lean Outlined =##thread-yield!=, Oversubscription Ordering Fix, & Atomic SATB-Safe =___CURRENTTHREADSET=*
+       (=lib/_thread/smp-thread-ops.scm=, =include/_gambit/gvm_operations.h.in=):
+       Outlines cold =##thread-yield-local-switch!= and =##thread-yield-steal-hi!= with =(##declare (not inline))= and deduplicates
+       the 4-tier relax ramp while checking =if (___s >= ___thr)= *first* (fixing a CBMC-caught Wave 29 oversubscription bug where
+       =thr = 32= spun to =48=; now exact =sumRelax 32 32 = 71=, dedicated =sumRelax 64 64 = 263=). ARM64 disassembly confirms
+       =____H__23__23_thread_2d_yield_21_= shrank =4,340 -> 1,504 B (-65.3%)=, =isb: 18 -> 1 (-94.4%)=, =ldapr: 8 -> 2 (-75%)=,
+       =ldar: 3 -> 0=, =ldadd: 7 -> 0=, =bl: 22 -> 4 (-81.8%)=. Track C TSan additionally caught a real cross-core C23 data race +
+       SATB gap on =___CURRENTTHREADSET(thread)= in =___THREAD_RESTORE= (racing with =___WORD_LOAD_RELAXED= in
+       =##thread-intr-propagate-locked!= on =t3-blocking-ffi-park[p4]= & =c8[p4]=); upgrading =___CURRENTTHREADSET= to an
+       SATB-guarded =___WORD_STORE_RELAXED= emits the identical zero-overhead ARM64 =str= while achieving 0 TSan warnings.
+     - *Protocol P2 — Zero-=dmb= C23 SC Chase-Lev & Outlined Cold =concurrent.scm= Helpers*
+       (=lib/gambit/concurrent/concurrent.scm=):
+       Replaces =___THREAD_MEM_SYNC()= (=dmb ish=) in =%ws-pop-raw!= and =ws-deque-try-steal-batch!= with C11/C23 SC
+       =___atomic_word_store(bp, val, 4)= + =___atomic_word_load(tp, 4)= (ARM64 =stlur= + =ldar=), cutting total =dmb ish= across
+       the entire =concurrent.o1= module from *3 -> 0 (-100%)*; outlines =lfq_deq_await_slot_slow= and =ct_fixnum_fill_nonnursery=
+       as =static __attribute__((noinline))= helpers via =(macro-if-c-compiled (c-declare "...") (begin))=, shrinking
+       =concurrent-table-set!= =2,676 -> 2,072 B (-22.6%)=, =lf-queue-try-dequeue!= =1,448 -> 1,220 B (-15.7%, cas 2->1, isb 1->0)=,
+       =lf-queue-try-dequeue-or!= =1,092 -> 860 B (-21.2%)=, and =lf-queue-try-dequeue-batch!= =2,456 -> 2,228 B (-9.3%)=.
+     - *Protocol P3 — Zero-Save Fast-Bump Vector Allocation, Small-Vector Inline Fill, & Bit-Exact Zero-Check*
+       (=lib/_kernel/c-decls.scm=, =lib/_kernel/alloc-c.scm=):
+       Wraps =___GC_SAVE1=/=___GC_RESTORE1= strictly inside slow branches in =___ALLOC_SCMOBJ_INLINE_SAVE1= across
+       =##make-vector=, =##make-f64vector=, =##make-f32vector=, and =##make-values=; uses inline zero-fill below =128 B= before
+       =memset=; and replaces =1.0 / f= FP divisions with bit-exact =memcpy= =___f64_is_pos_zero= / =___f32_is_pos_zero=
+       (preserving IEEE-754 =-0.0= and cutting =____H___kernel= =fdiv: 2 -> 0 [-100%]=).
+   - *Formal verification (Zero Hardcoding)*: Lean 4 unbounded-=N=
+     (=Wave30InlineRadixLeanYieldZeroDmbAndFastAllocRefinement.lean=, 24 theorems, =0 errors, 0 warnings, 0 sorry=, including
+     =yield_oversub_thr32_triggers_os_hint_at_32=) + dynamic-thread CBMC =--mm pso=
+     (=wave30_inline_radix_lean_yield_zero_dmb_and_fast_alloc_pso.c=, =N ∈ {4, HOST_CPUS=12, 16}=, 17/17 jobs green:
+     12/12 safe =0 failed= + 5/5 killed mutants).
+   - *Measured Wave 30 impact (4/4 native qualification tracks 100% green on final 7-file build)*:
+     - Track A (Release): *204/204 PASS* (=100/100= official multicore + =104/104= adversarial =amp4..wave30=) +
+       *50/50 PASS* stress + *8/8 PASS* official stdlib (=srfi/230= 121/121 × 4, =gambit/concurrent= 79/79 × 4).
+     - Track B (Full-RTS + =.o1= ASan+UBSan, with explicit =-fsanitize=address,undefined= on =mem.o=/=_thread.o=/=_kernel.o=):
+       *50/50 PASS* (=0= ASan, =0= UBSan) + *4/4* official stdlib (=0/0=).
+     - Track C (TSan): *50/50 PASS* (=0= TSan warnings) + *4/4* official stdlib (=0=) + =c8[p4]= (=0=).
+     - Track D (Gerbil v0.19 =1cfb032c=): clean =prepare/boot-gxi/stage0= (=[*] Done=) + =boot-gxi -:p4/p12=
+       =GERBIL_W30_SMP_PASS= (=1599920000=), =GERBIL_AUDIT_DIRTY=0=.
+     - Apples-to-apples 5-pair interleaved A/B LBO (=HEAD 8eda490c= vs Wave 30, both synced with upstream =b61d8522=/=9f249081=):
+       =par_sync_mailbox_cas= *1.13x [p4] / 1.08x [p8] / 1.32x [p12]* (=20.41 -> 15.40ms=, =sys 10.0 -> 0.0ms=, =cpuRatio=0.611=);
+       =par_oldgen_churn_live= wins 4/4 topologies (*1.31x [p8]*, =13.94 -> 10.62ms=, GC =10.03 -> 6.34ms [-36.8%]=);
+       =ht_concurrent_kv_ycsb= wins 4/4 (*1.25x [p12]*, =15.06 -> 12.05ms=, =p999 3989 -> 1826us [-54.2%]=);
+       =ht_mpmc_pipeline= *1.13x [p4] / 1.04x [p12]*; =ht_workstealing_dag= *1.08x [p8]* (=p999 -27.8%=);
+       =par_alloc_gc_m65536= *1.08x [p8] / 1.09x [p12]* (=rss 83.3 -> 65.6 MiB=, =cpuRatio=0.857=);
+       =par_rest_alloc_m65536= *1.07x [p12]* (=rss 65.4 -> 44.5 MiB=); =ht_graph_bfs_churn= *1.05x [p4]*.
+     - Paired 10-workload Rust vs Wave 30 Gambit (=w12=, =r5=): beats Rust on *3/10* workloads across =p4/p8/p12= —
+       =ht_graph_bfs_churn= (*0.55x [p8] / 0.59x [p12]*, =208.3M ops/s=), =par_sync_mailbox_cas= (*0.57x [p8] / 0.66x [p12]*),
+       =ht_concurrent_kv_ycsb= (*0.72x [p12]*, =41.5M ops/s= new record) — matches Rust on =par_gc_pause_live_heap=
+       (*1.02x [p8] / 1.05x [p12]*), and beats Rust on =par_oldgen_churn_live [p1]= (*0.98x*).
+9. *Root Cause 9 (Wave 31 — Planned): Validated Raw-Continuation Fast Parallel GC Admission / Parallel Census, Zero-Values =ws-deque-try-steal-or!=, & Lock-Free Recycled MPMC Segment Pool*
+   - Post-Wave-30 3s =sample= flamegraphs and our =b61d8522= root-cause analysis pinpoint the exact top-3 bottlenecks:
+     (a) Upstream safety commit =b61d8522= sets =fast_ok = 0= whenever any section has =cl->raw_marks != 0= (true on every multicore
+     benchmark once any green thread yields/switches), forcing single-threaded =census_array= while 11 workers sleep in
+     =__ulock_wait2= (=13,112= samples on =par_oldgen_churn_live [p12]=, =gc=70.4%=; =4,121= on =ht_mpmc_pipeline [p12]=;
+     =3,425= on =ht_concurrent_kv_ycsb [p12]=). Formally verifying either *bounded raw-continuation fast admission* or
+     *parallel multi-worker census* unlocks an estimated *~1.8x–2.0x* wall speedup on =par_oldgen_churn_live [p12]= (=16.5 -> ~9ms=)
+     and significant GC reductions on =ht_mpmc_pipeline= / =ht_concurrent_kv_ycsb= / =ht_graph_bfs_churn=;
+     (b) =ht_workstealing_dag [p12]= burns =5,316= =ws-deque-try-steal!= + =2,479= =___gc_cas_contention_backoff= + =1,477=
+     =swtch_pri= + =297= =%values-ok= samples: adding a zero-values-allocation =ws-deque-try-steal-or!= + futex-parked adaptive
+     thief wakeup eliminates empty-steal spin and multi-value allocation overhead;
+     (c) =ht_mpmc_pipeline [p12]= still allocates 496-word segments at high churn (=lf-queue-try-dequeue!= =2,124=,
+     =lf-queue-enqueue!= =2,009=, =mark_array.part.0= =665=): lock-free epoch-recycled segment pooling eliminates segment GC churn.
