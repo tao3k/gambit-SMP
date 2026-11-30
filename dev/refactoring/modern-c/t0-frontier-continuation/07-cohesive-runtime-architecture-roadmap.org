@@ -144,3 +144,90 @@ would yield diminishing returns while leaving four foundational gaps open:
     *7.44 vs 0.559 Mitems/s* (*13.31x* under heavy contention, confirming zero
     inlining overhead from splitting =sync.scm= into =task.scm= / =combinators.scm= /
     =pool.scm= / =joinset.scm=).
+
+* 111. Program P2 / Stage M50 (Phase C103): Native Non-Blocking Async I/O Reactor (=io.scm=, =kqueue=/=epoll=/=poll=), OS Blocking-Offload Pool (=blocking.scm=) & 14/14 =fiber-select= TCP Endpoints
+
+** Architecture & Implementation (=lib/gambit/fiber/=)
+
+1. *Pure-C =pthread= One-Shot Async I/O Reactor (=io.scm=, =context.scm=, =scheduler.scm=, =waiter.scm=)*:
+   - Closes the #1 missing runtime subsystem in =(gambit fiber)= without ever blocking
+     an M:N fiber carrier thread — even under single-processor =-:p1= execution:
+     - Lazily spawns *one pure-C OS =pthread=* (=fiber_io_pthread_main=) per scheduler on
+       first async I/O call (0 threads, 0 file descriptors, 1 branch-predicted =#f= check
+       when unused; cleanly woken via self-pipe and joined via =pthread_join= during
+       =%io-shutdown!= on =run-fibers= exit).
+     - Drives =EV_ONESHOT= (=kqueue= on macOS/BSD), =EPOLLONESHOT= (=epoll= on Linux), or
+       portable =poll= fallback strictly on off-heap C storage (zero Gambit heap accesses
+       from the reactor =pthread=, 100% immune to parallel GC object movement and =-:p1=
+       processor starvation).
+     - Delivers ready =(fd, mask)= events into an off-heap 4096-slot C ring buffer and
+       wakes idle fiber carriers via =fiber_parker_wake_all_ptr= with full =seq_cst=
+       Dekker symmetry in =%sched-any-work-visible?= and cooperative draining in
+       =%worker-poll-task= (every 32 ticks for fairness + on local queue empty).
+     - All timed/untimed I/O waits and close-drains reuse Program P1's unified 5-state
+       waiter kernel (=waiter.scm=, hardened with =(pair? node)= in
+       =%drain-mixed-waiters!= so both =#f=-terminated and ='()=-terminated queues drain
+       safely). Close checks =closed-atom= and =arm-rc < 0= under =ior.lock= before
+       closing the OS fd, guaranteeing zero orphaned waiters and zero OS FD-reuse ABA.
+   - *Public Async Networking & FD API (21 symbols, dual C + JS compilable)*:
+     =fiber-io-fd-wait-readable!=, =fiber-io-fd-wait-writable!=, =fiber-pipe=,
+     =fiber-fd-read!=, =fiber-fd-write!=, =fiber-fd-close!=, =fiber-tcp-listener?=,
+     =fiber-tcp-stream?=, =fiber-tcp-listen= (supports ephemeral port =0=),
+     =fiber-tcp-listener-port=, =fiber-tcp-listener-closed?=,
+     =fiber-tcp-listener-close!=, =fiber-tcp-accept!=, =fiber-tcp-connect!= (async
+     =EINPROGRESS= + =SO_ERROR= verification), =fiber-tcp-stream-closed?=,
+     =fiber-tcp-read!=, =fiber-tcp-write!=, =fiber-tcp-write-all!= (zero-copy direct
+     =u8vector= I/O with =SO_NOSIGPIPE=/=MSG_NOSIGNAL= and =TCP_NODELAY=),
+     =fiber-tcp-close!=, =with-fiber-tcp-listener=, =with-fiber-tcp-stream=.
+   - *Native =fiber-select= Integration (=select.scm=, 14/14 Unified Endpoints)*:
+     - =(recv: tcp-listener (conn) ...)= performs non-blocking =accept= (returning a
+       =fiber-tcp-stream= or =#!eof= on listener close).
+     - =(recv: tcp-stream (chunk) ...)= performs non-blocking chunk read up to 4096 bytes
+       (returning a =u8vector= or =#!eof= on peer EOF / local close).
+2. *Dedicated Lazy Bounded OS Blocking-Offload Pool (=blocking.scm=)*:
+   - Exports =fiber-spawn-blocking=, =fiber-blocking-call=, and
+     =fiber-blocking-call-timeout= (Tokio =tokio::task::spawn_blocking= parity).
+   - Lazily spawns bounded Gambit worker threads (capped at =max(4, min(32, 2*W))=) only
+     on demand, tracks optional =nursery= structured-concurrency ownership, completes
+     standard =fiber-task= handles (compatible with =fiber-await=, =fiber-await-timeout=,
+     and =fiber-select=), and drains all queued/in-flight jobs cleanly in
+     =%blocking-shutdown!= on =run-fibers= exit.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_async_io_reactor_and_blocking_pool_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=135ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=ioReactorInv=, =blockingPoolInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberAsyncIoReactorAndBlockingPoolRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*:
+    =io_close_drains_all_waiters_zero_orphans=, =io_register_on_open_arms_reactor=,
+    =io_dispatch_conserves_waiters=, and blocking-pool worker cap & exact job
+    conservation (=bp_submit/take/complete_preserves_conservation=).
+- *CBMC PSO Harness* (=verification/cbmc/fiber-async-io-reactor-and-blocking-pool-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 14 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_IO_CLOSE_SKIP_DRAIN=, =MUTANT_IO_NO_ARM_ON_REGISTER=,
+    =MUTANT_BLOCKING_NO_RELEASE_BEFORE_STATE=, =MUTANT_BLOCKING_SHUTDOWN_DROPS_QUEUED=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 25.01)
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 2.1 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 3.1 MB) built cleanly with 0 warnings.
+- *Targeted =(gambit fiber)= suite*: *2,700--2,701 / 2,700--2,701* passed at =p=1=,
+  =p=4=, and =p=12= (+255 new assertions in =test/io.scm= covering non-starvation on
+  =w=1=, pipes/fds, 24 concurrent 16 KiB TCP echo clients on =w=1= & =w=4=, timeouts,
+  close-while-blocked wakeups, and native =fiber-select= on TCP listeners & streams).
+- *6-suite SMP matrix* (=96/96=): *96/96 PASS* (=194.8s=, external =SIGKILL= watchdogs).
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS* (=83.0s=).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4*
+  (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *Native =.o1= Async TCP & Blocking Pool Throughput (Host Load 25.01)*:
+  - *Zero-copy Async TCP bulk streaming (8 concurrent streams x 2 MiB = 16 MiB)*:
+    *2,363.07 MiB/s* at =w=1=, *5,333.30 MiB/s (5.21 GiB/s)* at =w=12= (*2.26x* SMP scaling).
+  - *32-connection concurrent Async TCP Echo RPC (16,000 64-byte round-trips)*:
+    *67.55 Kreq/s* at =w=1=, *62.35 Kreq/s* at =w=12=.
+  - *OS Blocking-Offload Pool (=fiber-spawn-blocking=, 4,096 tasks)*:
+    *235.86 Kjobs/s* at =w=1=, *92.87 Kjobs/s* at =w=12=.
