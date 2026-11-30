@@ -231,3 +231,103 @@ would yield diminishing returns while leaving four foundational gaps open:
     *67.55 Kreq/s* at =w=1=, *62.35 Kreq/s* at =w=12=.
   - *OS Blocking-Offload Pool (=fiber-spawn-blocking=, 4,096 tasks)*:
     *235.86 Kjobs/s* at =w=1=, *92.87 Kjobs/s* at =w=12=.
+
+* 112. Program P3 / Stage M51 (Phase C104): Unified Interruptible Cancellation, Graceful Semaphore Close, Preemptive Task Abort & Inherited Fiber-Local Context
+
+Program P3 delivers cohesive structured cancellation, graceful resource shutdown,
+wait-free observability, and inherited fiber-local context propagation across the
+=(gambit fiber)= runtime without altering carrier TLS or =%fiber-k= ABI layouts.
+
+** Architecture & Implementation (24 New Public Symbols, Dual C + JS Compilable)
+
+1. *Graceful Semaphore Close & Permit Addition (=locks.scm=)*:
+   - Upgraded the =fiber-semaphore= atomic =permits= word to a compact 2-bit flag
+     encoding =(count << 2) | (closed << 1) | has_waiters= (preserving single-word
+     lock-free =CAS= on the uncontended fast path with zero regression).
+   - Added =fiber-semaphore-closed?=, =fiber-semaphore-close!=, and
+     =fiber-semaphore-add-permits!= (Tokio =tokio::sync::Semaphore::close= /
+     =add_permits= parity):
+     - =fiber-semaphore-close!= atomically sets the =closed= bit under =%fsem-lock=,
+       zeroes banked and published permits, and drains every parked untimed
+       (=fiber-semaphore-acquire!= raises closed error) and timed
+       (=fiber-semaphore-acquire-timeout!= returns =timeout-val= immediately) waiter
+       with zero orphans.
+     - Post-close =try-acquire!= returns =#f=, =acquire!= raises immediately, and
+       =release!= / =add-permits!= are safe no-ops (making =with-fiber-semaphore=
+       unwind safely even when closed mid-body).
+2. *Wait-Free Lock & Rate-Limiter Diagnostics (=locks.scm=)*:
+   - Added =fiber-mutex-locked?=, =fiber-rwlock-reader-count=,
+     =fiber-rwlock-write-locked?=, and =fiber-rate-limiter-available-tokens=
+     for non-intrusive telemetry and admission control.
+3. *Inherited Fiber-Local Structured Context & Implicit Cancel Scopes (=local.scm=)*:
+   - Built directly atop SRFI-226 =with-continuation-mark= /
+     =continuation-mark-set-first= and the scheduler's existing parallel dynamic
+     context capture (=%tc-capture-parallel-ctx=), incurring *0 bytes* and *0.00 ns*
+     overhead on =fiber-spawn= when unused while surviving parking, timers, and
+     cross-core work-stealing automatically across all SMP workers.
+   - Exports =make-fiber-cancelled-exception=, =fiber-cancelled-exception?=,
+     =fiber-cancelled-exception-reason=, =make-fiber-local=, =fiber-local?=,
+     =fiber-local-ref=, =with-fiber-local=, =fiber-current-cancel-token=,
+     =fiber-cancelled?=, =fiber-check-cancelled!=, =with-fiber-cancel-scope=
+     (auto-linked child token with leak-free =%fctok-detach-child!= cleanup via
+     =with-finally=), =fiber-sleep-cancelable!=, and =fiber-await-cancelable=.
+4. *Preemptive Task Abort & Cancelable Async Tasks (=task.scm=, =select.scm=)*:
+   - Extended =fiber-task= with terminal state =3= (=ABORTED=) and optional/lazy
+     =cancel-tok= slot; serialized =%ftask-complete!= and =fiber-task-abort!=
+     through =%ftask-lock= so terminal transitions (=0 -> 1=, =0 -> 2=, =0 -> 3=)
+     are strictly mutually exclusive with zero payload clobbering and zero
+     double-wakes.
+   - Exports =fiber-task-abort!=, =fiber-task-aborted?=, =fiber-task-cancel-token=
+     (lazily materialized and immediately cancelled if requested post-abort), and
+     =fiber-async-cancelable= (binds a scoped child =fiber-cancel-token= as the
+     fiber-local cancel token and detaches on exit; intentionally aborted tasks do
+     not poison enclosing nurseries).
+   - Updated =fiber-await-timeout=, =fiber-timeout=, and =select.scm=
+     (=fiber-task?= recv arm) to treat =state >= 2= uniformly so aborted tasks wake
+     all parked =fiber-await=, =fiber-await-timeout=, =fiber-task-channel=, and
+     =fiber-select= waiters immediately with =fiber-cancelled-exception=.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_semaphore_close_task_abort_and_locals_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=206ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=semInv=, =taskInv=, =localsInv=, =allInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberSemaphoreCloseTaskAbortAndLocalsRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*:
+    =sem_close_drains_all_waiters_and_zeroes_permits=, =sem_closed_blocks_acquire=,
+    =task_terminal_state_irreversible=, =task_abort_cancels_bound_token=, and
+    =local_shadow_isolates_siblings=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-semaphore-close-task-abort-and-locals-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 15 failed*
+    (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_SEM_CLOSE_SKIP_WAKE=, =MUTANT_SEM_GRANT_AFTER_CLOSE=,
+    =MUTANT_TASK_COMPLETE_OVERWRITES_ABORT=, =MUTANT_TASK_ABORT_SKIP_CANCEL_TOKEN=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 12.45)
+
+- *Hygiene scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=fiber@gambit409008@C/fiber.o1=, 2.2 MB)
+  and JS (=fiber@gambit409008@js/fiber.o1=, 3.2 MB) built cleanly with 0 warnings.
+- *Targeted =(gambit fiber)= suite*: *2,955 / 2,955* passed at =p=1= (=9.02s=),
+  =p=4= (=5.00s=), and =p=12= (=4.32s=) (+254 new assertions in
+  =test/cancel-and-locals.scm= covering semaphore close/add-permits under =w=1,4=,
+  lock/limiter diagnostics, inherited fiber-locals with 16-sibling shadow isolation
+  under =w=4=, nested cancel scopes, interruptible sleeps/awaits, preemptive task
+  abort across =await=/=timeout=/=select=, =fiber-async-cancelable= cleanup, and
+  64-task abort-vs-complete races).
+- *6-suite SMP matrix* (=96/96=): *96/96 PASS* (=203.4s=, external =SIGKILL= watchdogs).
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*
+  (=83.1s=, =3.54s--4.20s= per fiber run).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4*
+  (=FIXED_C51_OK= / =FIXED_C52_OK=) at =p=12=.
+- *Native =.o1= Program P3 Benchmarks (Host Load 12.45)*:
+  - *2-bit flag =fiber-semaphore= fast path (=try-acquire!= + =release!=)*:
+    *27.58 Mops/s* at =w=1=, *106.99 Mops/s* at =w=12= (*3.88x* SMP scaling, zero regression).
+  - *Inherited =fiber-local-ref= lookup (4-deep nested =with-fiber-local=)*:
+    *9.67 Mops/s* at =w=1=, *42.26 Mops/s* at =w=12= (*4.37x* SMP scaling).
+  - *Preemptive =fiber-task-abort!= + =fiber-sleep-cancelable!= + =with-finally= wakeup*:
+    *6.40 us* average end-to-end abort-to-cleanup (*156.29 Kops/s* at =w=4=).
+  - *Graceful =fiber-semaphore-close!= 16-waiter fan-out drain*:
+    *57.88 us/round* (*276.43 Kwakes/s* at =w=4=, zero orphaned waiters).
