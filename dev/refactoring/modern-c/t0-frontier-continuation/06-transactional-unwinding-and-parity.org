@@ -1748,3 +1748,72 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *=fiber-send-timeout!= + =fiber-recv-timeout!= fast path*: *4.77 Mops/s* (=w=1=) -> *34.31 Mops/s* (=w=12=, moderate load; *17.58 Mops/s* at host load ~42.6).
   - *Direct parked =fiber-recv-timeout!= vs =fiber-select= baseline (under concurrent load ~42.6)*: *0.48 vs 0.12 Mops/s* (*4.00x* speedup at =w=1=); *0.39 vs 0.21 Mops/s* (*1.86x* speedup at =w=12=).
   - *Cancel-safe 9-state =fiber-oneshot= inside multi-arm =fiber-select= (parked + woken)*: *0.30 Mops/s* (=w=1=) -> *0.27 Mops/s* (=w=12=).
+
+
+* Section 102 (Stage M41 / Phase C94): Blocking & Timed Batched Unbounded Receive, Bounded Worker Pool Admission Control, and Scoped Cooperative Cancellation Deadlines
+
+** Summary
+
+Stage M41 (Phase C94) extends =(gambit fiber)= with three production-grade Tokio-parity
+concurrency primitives backed by full 3-layer formal verification (Quint, Lean 4, CBMC PSO):
+
+1. *Blocking & Timed Batched Unbounded Receive (=fiber-unbounded-recv-batch!=, =fiber-unbounded-recv-batch-timeout!=)* in =vendor/gambit/lib/gambit/fiber/unbounded.scm=:
+   - Counterpart to =fiber-recv-batch!= and Tokio's =UnboundedReceiver::recv_many=.
+   - Fast path performs a single amortized =lf-queue-try-dequeue-batch!= + single atomic
+     =sub_seq(4 * got)= with zero clock syscalls (reading =real-time= only on the blocking
+     timed path).
+   - Dedicated Dekker park continuations (=%uch-park-recv-batch-cont!= and
+     =%uch-park-recv-batch-timeout-cont!=) perform the batch dequeue recheck directly into
+     =vec[start..start+lim-1]= under =rx-lock=, eliminating any payload ambiguity when user
+     items include =#f= or =#!eof= and preserving exact no-premature-EOF semantics
+     (=closed == 1 && len == 0= required).
+
+2. *Bounded Worker Pool Admission Control (=fiber-pool-closed?=, =fiber-pool-try-submit!=, =fiber-pool-submit-timeout!=)* in =vendor/gambit/lib/gambit/fiber/sync.scm=:
+   - Adds wait-free =fiber-pool-closed?=, non-blocking =fiber-pool-try-submit!= (returning
+     =full-val= when =qch= is saturated), and timed =fiber-pool-submit-timeout!= (backed by
+     zero-select =fiber-send-timeout!=).
+   - Both admission paths increment =pending= under =pool.lock= while =closed == 0= and
+     unconditionally decrement =pending= via =with-finally= across admission success, full
+     rejection, timeout expiration, or exception unwinding, guaranteeing =fiber-pool-close!='s
+     =pending == 0= barrier never deadlocks or leaks orphan tasks.
+
+3. *Scoped Cooperative Cancellation Deadlines (=with-fiber-cancel-timeout=)* in =vendor/gambit/lib/gambit/fiber/pubsub.scm= and =timer.scm=:
+   - Zero-nursery scoped deadline primitive =(with-fiber-cancel-timeout seconds proc #!optional (parent #f))=
+     powered by a new ='cancel-token= timer wheel dispatch kind in =%timer-fire-node!=.
+   - Zero-timer fast paths when =seconds == 0= or =parent= is already cancelled; when armed,
+     =with-finally= cancels the sharded timer in O(1) and detaches the scoped child token from
+     =parent.children= via =%fctok-detach-child!= on normal or exceptional exit so long-lived
+     root tokens incur O(live scopes) memory with zero accumulation leak.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_unbounded_recv_batch_pool_timeout_cancel_scope_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=306ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=uchConservationInv=, =uchNoPrematureEofInv=, =uchSingleWakeInv=,
+    =poolPendingAndCloseBarrierInv=, =scopeCleanExitAndCascadeInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberUnboundedRecvBatchPoolTimeoutCancelScopeRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: 5-state timed entry single-wake
+    theorems, batched unbounded conservation & no-premature-EOF theorems, worker pool
+    admission/reject/timeout/close-barrier/zero-orphan theorems, and cancellation scope
+    timer-isolation & leak-free exit theorems.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-unbounded-recv-batch-pool-timeout-cancel-scope-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 40 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_SKIP_DEKKER_FENCE=, =MUTANT_SKIP_PREMATURE_EOF_GUARD=,
+    =MUTANT_POOL_LEAK_PENDING_ON_TIMEOUT=, =MUTANT_SKIP_PARENT_DETACH=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 39.02)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.69 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.43 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *1,998 / 1,998* passed at =p=1=, =p=4=, and =p=12= (+266 tests).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 39.02)*:
+  - *Unbounded =fiber-unbounded-recv-batch!= (=B=64=, 256K items)*: *49.75 Mitems/s* (=w=1=, *2.71x* vs single-item =18.36 Mitems/s=) -> *60.27 Mitems/s* (=w=12=, *3.55x* vs single-item =17.00 Mitems/s=).
+  - *Timed =fiber-unbounded-recv-batch-timeout!= (=B=64=, 256K items)*: *50.63 Mitems/s* (=w=1=, *2.76x*) -> *44.93 Mitems/s* (=w=12=, *2.64x*).
+  - *Saturated =fiber-pool-try-submit!= fast-reject*: *4.18 Mops/s* (=w=1=) -> *4.16 Mops/s* (=w=12=).
+  - *Zero-nursery =with-fiber-cancel-timeout= early-exit*: *0.94 Mops/s* (=w=1=) -> *1.05 Mops/s* (=w=12=, *1.21x* vs =with-nursery-timeout= =0.86 Mops/s=); parent-linked child scope with leak-free detach: *0.75 Mops/s* (=w=1=) -> *0.81 Mops/s* (=w=12=).
