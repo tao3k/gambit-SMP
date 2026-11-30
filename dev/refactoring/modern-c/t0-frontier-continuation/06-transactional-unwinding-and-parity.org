@@ -1531,3 +1531,35 @@ To surpass Rust Tokio on paired fiber/channel workloads without compromising for
   - *Timed multi-permit =fiber-semaphore-acquire-timeout!= fast path*: *9.60 Mops/s* single-core; *42.85 Mops/s* (*4.46x* scaling) at load 106.8 (*95.79 Mops/s* at moderate load).
   - *Contended sharded =fiber-semaphore-acquire-timeout!= (parked + woken)*: *162.4 Kops/s* -> *393.4 Kops/s* (*2.42x* scaling at load 106.8; *1.028 Mops/s* at moderate load).
   - *Wait-free shared =fiber-channel-len=*: *21.40 Mops/s* single-core; *128.41 Mops/s* (*7.79 ns/op*, *6.00x* scaling across 12 cores on one shared channel at load 106.8).
+
+* Section 97: Stage M36 (Phase C89) — Lossless 10-File =lib/_kernel.scm= -> =lib/_kernel/*.scm= Modularization (Bit-for-Bit 0-Line C Equivalence) & Full Runtime Rebuild Verification
+:PROPERTIES:
+:CUSTOM_ID: sec-97-stage-m36-kernel-scm-modularization
+:END:
+
+** 97.1 Architecture & Modular Layout
+
+- Modularized the monolithic 6,299-line =lib/_kernel.scm= into a 39-line =(macro-case-target ...)= dispatcher + 10 cohesive thematic modules under =lib/_kernel/*.scm= (companion =lib/_kernel#.scm= is already 368 lines and requires no split):
+  1. =lib/_kernel/c-decls.scm= (234 body lines): C headers, allocator & typed-vector fill macros (C target).
+  2. =lib/_kernel/handlers.scm= (1,909 body lines): =##kernel-handlers= C/GVM dispatch core (C target).
+  3. =lib/_kernel/interrupts-exceptions.scm= (605 body lines): dynamic environment binding, list/vector utilities, interrupts, exceptions, promises & jobs.
+  4. =lib/_kernel/gc-and-vm.scm= (542 body lines): garbage collection, runtime settings, CPU topology & VM resizing (C target).
+  5. =lib/_kernel/alloc-c.scm= (475 body lines): C-target memory, vector, string, structure & values allocators.
+  6. =lib/_kernel/alloc-univ.scm= (48 body lines): universal-backend (JS/Java/Python/Go/PHP/Ruby) allocators.
+  7. =lib/_kernel/closures-and-cont.scm= (801 body lines): machine code blocks, =apply=, closures/subprocedures & continuation objects / one-shot rewind (C target).
+  8. =lib/_kernel/symbols-foreign-env.scm= (518 body lines): symbols, keywords, global variables, foreign objects, C compilation env, process info, activity log & paths (C target).
+  9. =lib/_kernel/io-primitives.scm= (451 body lines): low-level =os.c= I/O & dynamic loading bindings (C target).
+  10. =lib/_kernel/runtime-structures.scm= (681 body lines): program startup/exit, version info, structure descriptors & =##load-vm=.
+- Wired =KERNEL_SOURCES= into =lib/makefile.in= across =RCFILES=, universal-backend library targets, and =_kernel.c: $(KERNEL_SOURCES)= (mirroring =THREAD_SOURCES=).
+- Synchronized the local =vendor/gambit= working tree cleanly to =origin/modern-c= (=660ad793=) so all 23 =lib/_thread/*.scm= modules and all 10 =lib/_kernel/*.scm= modules coexist live in =vendor/gambit/lib/=.
+
+** 97.2 Bit-for-Bit Codegen Equivalence & Full Runtime Verification Gates
+
+- *Upstream hygiene*: *0* forbidden labels across =lib/_kernel.scm=, =lib/_kernel/*.scm=, and =lib/makefile.in=.
+- *Exact bit-for-bit C codegen equivalence proof* (compiled via =gsc= against =HEAD:lib/_kernel.scm= baseline):
+  - *SMP =_kernel.c=*: *0 lines diff* out of *38,287* generated C lines.
+  - *Non-SMP =_kernel.c=*: *0 lines diff* out of *38,287* generated C lines.
+- *Full runtime & dual-target rebuild*: Regenerated =lib/makefile= via =config.status= and =include/gambit.h=; cleanly rebuilt =libgambit.a=, =gsi=, =gsc=, and all 7 C + JS dual-target modules (=_test=, =gambit/concurrent=, =gambit/fiber=, =gambit/effect=, =gambit/parallel=, =srfi/226=, =srfi/230=) directly from modular =lib/_kernel/*.scm= + =lib/_thread/*.scm=.
+- *Full 6-suite SMP matrix (on newly rebuilt modular =gsi=)*: *96/96* passing (=6 suites x p={1,2,4,12} x 4 rounds=, 30s timeout guard, 0 hangs).
+- *Adversarial =p=12= stress*: *40/40* passing (=20x gambit/fiber= + =20x srfi/226=, 0 hangs).
+- *Gerbil Kontinuum gates*: =gxtest src/std/control-test.ss= (*p=1, 4, 12*) + Kontinuum *4/4* witness (*p=12*) all passing.
