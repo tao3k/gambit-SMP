@@ -1973,3 +1973,73 @@ final four asynchronous task, promise, countdown-latch, and dynamic join-set han
     *0.82 vs 0.73 Mops/s* (*1.13x* at =w=1=), *0.55 Mops/s* (=w=12=).
   - *Native =fiber-join-set= streaming via =fiber-select=* (20K dynamic tasks):
     *0.55 Mops/s* (=w=1=) -> *0.38 Mops/s* (=w=12=).
+
+
+
+* Section 105 (Stage M44 / Phase C97): Deadline-Bounded Batched Channels (=fiber-send-batch-timeout!= / =fiber-recv-batch-timeout!=) & Native Lexical =fiber-ticker= Select (11/11 Unified Endpoints)
+
+** Summary
+
+Stage M44 (Phase C97) closes the two remaining Tokio-parity gaps in batched bounded/SPSC/unbuffered
+channel transfer and periodic ticker multiplexing inside =(gambit fiber)=:
+
+1. *Deadline-Bounded Batched Channels* (=channel-batch.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-send-batch-timeout!= and =fiber-recv-batch-timeout!= across all three
+     channel topologies (bounded MPMC, zero-=seq[]= SPSC, and unbuffered rendezvous), sharing
+     a single absolute monotonic deadline across partial-progress retries and guaranteeing
+     *strict partial-transfer conservation*:
+     - =fiber-send-batch-timeout!= returns the exact count of items actually pushed
+       (=0 <= sent <= len=), raising =closed= *only* when =sent == 0= and the channel is closed.
+     - =fiber-recv-batch-timeout!= returns the exact count of items actually popped
+       (=0 <= got <= len=), returning =#!eof= *only* when =got == 0= and the channel is
+       closed-and-empty; otherwise returns =got= (including =0= on deadline expiry).
+   - Preserves the zero-allocation lock-free Vyukov/SPSC batch fast path (single =try-send-batch!= /
+     =try-recv-batch!= probe before computing any deadline) and parks on the existing sharded
+     timer wheel via =%ch-unbuf-send-timeout!= / =%ch-unbuf-recv-timeout!= or
+     =%ch-park-wait-timeout!= with =%CH-BATCH-TO=.
+
+2. *Direct =fiber-ticker= Ergonomics & Lexical Scope* (=sync.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-ticker-stopped?=, =fiber-ticker-tick!= (direct tick wait without exposing
+     the backing channel), and =with-fiber-ticker= (=dynamic-wind= lexical cleanup guard that
+     unconditionally invokes =fiber-ticker-stop!= on normal return, exception unwind, or
+     continuation abort).
+
+3. *Native =fiber-ticker= in =fiber-select= / =fiber-select-ops= (11/11 Unified Endpoints)* (=select.scm=):
+   - Integrates =fiber-ticker?= directly into =%select-try-recv!=, =%select-reg-ready?=,
+     =%select-register-all!=, =%select-unregister-all!=, and =fiber-select-ops=, delegating
+     to the ticker's bounded-1 channel without requiring callers to unwrap =fiber-ticker-channel=.
+   - Completes an *11/11* selectable endpoint matrix: =fiber-channel= (=recv:= & =send:=),
+     =fiber-unbounded-channel=, =fiber-oneshot=, =fiber-watch-receiver=,
+     =fiber-broadcast-receiver=, =fiber-cancel-token=, =fiber-task=, =fiber-promise=,
+     =fiber-latch=, =fiber-join-set=, and =fiber-ticker=.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_batch_channel_timeout_and_ticker_scope_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing.
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=batchSendInv=, =batchRecvInv=, =tickerScopeInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberBatchChannelTimeoutAndTickerScopeRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: partial-batch send/recv conservation,
+    exact =sent == 0= closed-error / =got == 0= EOF boundaries, and lexical =with-fiber-ticker=
+    unconditional stop on normal exit, exception, or continuation abort.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-batch-channel-timeout-and-ticker-scope-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 8 --unwinding-assertions=): *0 of 18 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_BATCH_SEND_DROP_PARTIAL=, =MUTANT_BATCH_SEND_IGNORE_CLOSE=,
+    =MUTANT_BATCH_RECV_PREMATURE_EOF=, =MUTANT_TICKER_SKIP_STOP_ON_EXIT=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 26.72)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.78 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.59 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,084 / 2,084* passed at =p=1=, =p=4=, and =p=12= (+46 new assertions across bounded/SPSC/unbuffered timed batches, partial-transfer conservation, lexical =with-fiber-ticker=, and native =fiber-ticker= in =fiber-select=).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 26.72, batch=64)*:
+  - *MPMC batched timed (=fiber-send/recv-batch-timeout!=) vs single-item timed (=fiber-send/recv-timeout!=)*:
+    *54.69 vs 7.25 Mitems/s* (*7.54x* at =w=1=), *63.47 vs 7.76 Mitems/s* (*8.18x* at =w=12=).
+  - *SPSC concurrent batched timed*: *44.90 Mitems/s* (=w=1=) -> *68.54 Mitems/s* (=w=12=, *8.83x* vs single-item MPMC timed).
+  - *SPSC fast-path batched timed (pre-filled burst)*: *247.08 Mitems/s* (=w=1=) -> *250.12 Mitems/s* (=w=12=).
