@@ -2043,3 +2043,72 @@ channel transfer and periodic ticker multiplexing inside =(gambit fiber)=:
     *54.69 vs 7.25 Mitems/s* (*7.54x* at =w=1=), *63.47 vs 7.76 Mitems/s* (*8.18x* at =w=12=).
   - *SPSC concurrent batched timed*: *44.90 Mitems/s* (=w=1=) -> *68.54 Mitems/s* (=w=12=, *8.83x* vs single-item MPMC timed).
   - *SPSC fast-path batched timed (pre-filled burst)*: *247.08 Mitems/s* (=w=1=) -> *250.12 Mitems/s* (=w=12=).
+
+
+
+* Section 106 (Stage M45 / Phase C98): Reactive Watch Predicate Await (=fiber-watch-wait-for!=), Batched Broadcast Pub/Sub (=fiber-broadcast-send/try-recv/recv-batch!=) & Timed Poison-Free Once (=fiber-once-call-timeout!=)
+
+** Summary
+
+Stage M45 (Phase C98) delivers three Tokio-parity and throughput primitives across
+=(gambit fiber)='s reactive pub/sub and single-initialization subsystems:
+
+1. *Reactive Watch Predicate Await & Wait-Free Refresh* (=pubsub.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-watch-borrow-and-update= (wait-free atomic snapshot refresh returning the
+     latest value while advancing =rx= =seen= without locking).
+   - Adds =fiber-watch-wait-for!= (matching Tokio =watch::Receiver::wait_for=, plus optional
+     relative monotonic deadline =timeout-secs= and =timeout-val=):
+     - Immediately evaluates =(pred val)= on the latest wait-free snapshot without taking
+       =%fwatch-mtx=.
+     - Strictly invokes user =pred= *outside* =%fwatch-mtx= across version transitions so
+       re-entrant watch reads, fiber yields, or exceptions never deadlock or poison the watch.
+     - Re-checks the final snapshot on close before returning =#!eof=, guaranteeing no
+       final matching publish right before =fiber-watch-close!= is ever missed.
+
+2. *Batched Multi-Subscriber Broadcast Pub/Sub* (=pubsub.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds =fiber-broadcast-send-batch!=, =fiber-broadcast-try-recv-batch!=, and
+     =fiber-broadcast-recv-batch!= amortizing a single =%fbc-mtx= acquisition and single
+     broadcast wakeup across up to =len= consecutive ring-buffer messages.
+   - Preserves wait-free empty fast-poll on =try-recv-batch!=, exact lag clamping
+     (=consumed + lagged == next=), oversized-batch tail retention (writing only the last
+     =min(len, cap)= slots while advancing =tail= by =len=), and strict =#!eof= only when
+     closed and drained.
+
+3. *Timed Poison-Free Waiter-Bit =fiber-once-call-timeout!=* (=barriers.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=):
+   - Adds a dedicated =timed-q= waiter list on =fiber-once= (field 5, preserving =state= at
+     slot 1 for C inline CAS fast paths) using the shared 5-state =%timed-entry= protocol.
+   - Zero overhead on uncontended =DONE= (wait-free return) and =UNINIT= (direct execution);
+     shares a single absolute monotonic deadline across poison-free exception-rollback retries
+     so timed waiters either observe the committed value, cleanly time out without poisoning
+     the cell, or take over initialization if a prior initializer raises.
+
+** Formal Verification (3-Layer Proof Stack)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_watch_waitfor_broadcast_batch_and_once_timeout_smp.qnt=):
+  - *6/6* deterministic =run *Test= scenarios passing (=291ms=).
+  - *10,000* random simulation traces (=max-steps=40=): *0 invariant violations*
+    (=watchInv=, =broadcastBatchInv=, =onceTimeoutInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberWatchWaitforBroadcastBatchAndOnceTimeoutRefinement.lean=):
+  - Machine-checked with *0 warnings* and *0 =sorry=*: lock-free fast-match & exact EOF
+    boundary for =fiber-watch-wait-for!=, exact lag/consumption conservation for batched
+    broadcast, and single-wake exclusivity + poison-free rollback for =fiber-once-call-timeout!=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-watch-waitfor-broadcast-batch-and-once-timeout-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 8 --unwinding-assertions=): *0 of 61 failed* (=VERIFICATION SUCCESSFUL=).
+  - Negative mutant suite (*4/4 caught*, =rc=10=, =VERIFICATION FAILED=):
+    =MUTANT_WATCH_HOLD_LOCK_IN_PRED=, =MUTANT_WATCH_EOF_BEFORE_FINAL_SNAP=,
+    =MUTANT_BROADCAST_BATCH_SKIP_LAG_CLAMP=, =MUTANT_ONCE_SKIP_TIMED_WAKE=.
+
+** Verification & Native =.o1= Benchmarks (Apple M2 Pro, Darwin arm64, Host Load 18.56)
+
+- *Hygiene scan* on =vendor/gambit/lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official C (=fiber@gambit409008@C/fiber.o1=, 1.8 MB) and JS
+  (=fiber@gambit409008@js/fiber.js=, 2.6 MB) built cleanly.
+- *Targeted =(gambit fiber)= suite*: *2,158 / 2,158* passed at =p=1=, =p=4=, and =p=12= (+74 new assertions across reactive watch wait-for, re-entrant predicates, 4-subscriber x 4,000-item batched broadcast fan-out, and 60-round timed/rollback once SMP stress).
+- *6-suite SMP matrix* (=srfi/226=, =srfi/230=, =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, =gambit/parallel= x =p=1,2,4,8= x 4 reps): *96/96 PASS*.
+- *Adversarial =p=12= stress* (=20x gambit/fiber + 20x gambit/concurrent=): *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1, 4, 12= + *Kontinuum 4/4* (= (#t #t #t #t) =) at =p=12=.
+- *Native =.o1= Throughput (Host Load 18.56)*:
+  - *4-subscriber batched broadcast (=send/recv-batch!=, batch=64) vs single-item (=send/recv!=)*:
+    *195.92 vs 31.37 Mdeliv/s* (*6.25x* at =w=1=), *444.97 vs 41.43 Mdeliv/s* (*10.74x* at =w=12=).
+  - *Wait-free =fiber-watch-wait-for!= fast-match*: *7.76 Mops/s* (=w=1=) / *6.67 Mops/s* (=w=12=).
+  - *Wait-free committed =fiber-once-call-timeout!=*: *7.26 Mops/s* (=w=1=) / *5.81 Mops/s* (=w=12=).
