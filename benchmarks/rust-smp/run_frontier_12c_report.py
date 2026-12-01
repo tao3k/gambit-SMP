@@ -263,24 +263,94 @@ def main() -> int:
 
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
-    lines = [
-        f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Report",
-        "",
-        "## 1. Paired Fiber, Channel, Select, Async I/O (TCP/UDP/Unix/Pipe/Select), Blocking Offload & Cancellation Workloads",
-        "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    PARITY_CATEGORIES = [
+        (
+            "1A. Scheduler, Channels & Select Parity (`tokio::sync`/`spawn`/`select!` vs `(gambit fiber)`)",
+            [
+                ("ht_effect_pingpong", "make-fiber-channel ping-pong", "tokio::sync::mpsc(16)"),
+                ("ht_generator_stream", "fiber-channel stream", "tokio::sync::mpsc(32)"),
+                ("ht_generator_stream_batch16", "fiber-channel batch16", "tokio::sync::mpsc(32)"),
+                ("ht_fiber_fanout_100k", "with-nursery + fiber-spawn", "tokio::spawn + yield_now"),
+                ("ht_select_4ch_fanin", "fiber-select (4ch)", "tokio::select! (4ch)"),
+                ("lexa_cap_tail", "effect tail handler", "N/A"),
+            ],
+        ),
+        (
+            "1B. Native Async I/O Parity Matrix (`tokio::{net,io}` vs `lib/gambit/fiber/io/*`)",
+            [
+                ("ht_async_tcp_echo", "io/tcp.scm read-exact!/write-all!", "tokio::net::TcpStream RPC"),
+                ("ht_async_tcp_stream", "io/tcp.scm 16KiB stream", "tokio::net::TcpStream 16KiB"),
+                ("ht_async_tcp_fanout_128", "io/tcp.scm 128-conn fanout", "tokio::net::TcpListener 128"),
+                ("ht_async_tcp_select_mux", "fiber-select (4x TCP)", "tokio::select! (4x TCP)"),
+                ("ht_async_udp_echo", "io/udp.scm recv-from!/send-to!", "tokio::net::UdpSocket"),
+                ("ht_async_unix_echo", "io/unix.scm AF_UNIX RPC", "tokio::net::UnixStream"),
+                ("ht_async_pipe_pingpong", "io/fd.scm OS pipe", "tokio::net::unix::pipe"),
+                ("ht_async_buf_lines", "io/buf.scm BufReader/Writer + split", "tokio::io::BufReader/Writer + into_split"),
+                ("ht_async_bidir_copy", "io/buf.scm copy-bidirectional!", "tokio::io::copy_bidirectional"),
+            ],
+        ),
+        (
+            "1C. Sync, Blocking Offload & Structured Cancellation Parity",
+            [
+                ("ht_spawn_blocking_4k", "blocking.scm spawn-blocking", "tokio::task::spawn_blocking"),
+                ("ht_sem_fast", "locks.scm semaphore try-acquire!", "tokio::sync::Semaphore"),
+                ("ht_abort_cancel_sleep", "fiber-local + sleep + abort!", "task_local! + sleep + abort"),
+            ],
+        ),
     ]
+
+    lines = [
+        f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Semantic Parity Matrix Report",
+        "",
+    ]
+    seen_keys: set[str] = set()
+    for heading, specs in PARITY_CATEGORIES:
+        rows = []
+        for k, g_api, r_api in specs:
+            gv = report["gambit_fiber"].get(k)
+            if not gv:
+                continue
+            seen_keys.add(k)
+            rust_key = "ht_generator_stream" if k == "ht_generator_stream_batch16" else k
+            rv = report["rust"].get(rust_key)
+            r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
+            r_p50 = f"{rv['p50_us']:.1f}us" if rv else "N/A"
+            r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
+            r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
+            ratio = f"{gv['ops_per_sec'] / rv['ops_per_sec']:.2f}x" if (rv and rv["ops_per_sec"] > 0) else "N/A"
+            rows.append(
+                f"| `{k}` | {g_api} | {r_api} | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p50} | {r_p99} | {r_rss} | {ratio} |"
+            )
+        if rows:
+            lines += [
+                f"## {heading}",
+                "| Workload | Gambit API | Rust Tokio API | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
+                "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                *rows,
+                "",
+            ]
+    # Emit any remaining uncategorized workloads transparently
+    extra_rows = []
     for k, gv in report["gambit_fiber"].items():
-        rust_key = "ht_generator_stream" if k == "ht_generator_stream_batch16" else k
-        rv = report["rust"].get(rust_key)
+        if k in seen_keys:
+            continue
+        rv = report["rust"].get(k)
         r_ops = f"{rv['ops_per_sec']:,}" if rv else "N/A"
         r_p50 = f"{rv['p50_us']:.1f}us" if rv else "N/A"
         r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
         r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
         ratio = f"{gv['ops_per_sec'] / rv['ops_per_sec']:.2f}x" if (rv and rv["ops_per_sec"] > 0) else "N/A"
-        lines.append(
+        extra_rows.append(
             f"| `{k}` | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p50} | {r_p99} | {r_rss} | {ratio} |"
         )
+    if extra_rows:
+        lines += [
+            "## 1D. Additional Workloads",
+            "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            *extra_rows,
+            "",
+        ]
 
     lines += [
         "",

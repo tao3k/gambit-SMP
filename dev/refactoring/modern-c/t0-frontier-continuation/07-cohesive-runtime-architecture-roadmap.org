@@ -1046,6 +1046,51 @@ Program P14 closes the remaining Tokio ergonomic & multi-core server gaps with *
   - *=ht_spawn_blocking_4k=*: *296,790 ops/s* (*3.88x FASTER*); *=ht_abort_cancel_sleep=*: *97,752 ops/s* (*22.77x FASTER*, P50 =2us=, P99 =7us= vs Rust =1800us=); *=lexa_cap_tail=*: *161.26 Mops/s*; *=effect_tail_resumptive=*: *83.51 Mops/s*.
   - *Next-Milestone Leverage Point (Program P15)*: High-throughput buffered async I/O (=fiber-buf-reader= / =fiber-buf-writer= + =read-line!= / =read-until!=, matching Tokio =tokio::io::BufReader=/=BufWriter=) & zero-copy caller-buffer =fiber-io-copy!= (matching =tokio::io::copy= / =copy_bidirectional=) built cleanly as a new =io/buf.scm= module inside the 10-file =lib/gambit/fiber/io/= directory!
 
+* Section 124: Program P15 / Stage M63 / Phase C116 — 10-File =io/buf.scm= Buffered Async I/O (=fiber-buf-reader= / =fiber-buf-writer= / =fiber-io-copy!= / =fiber-io-copy-bidirectional!=), Standard Modular Rust Semantic Parity Matrix & 24/24 Gerbil Bridge
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Program P15 completes Tokio =tokio::io= ergonomic & throughput parity inside a new 10th module (=lib/gambit/fiber/io/buf.scm=) while modularizing =benchmarks/rust-smp/src/= into a standard 12-module Rust crate structured as a 1:1 Semantic Parity Matrix:
+1. *Cancel/Timeout-Safe Contiguous =fiber-buf-reader= with SIMD =memchr(3)= / =memmove(3)= & Zero-Intermediate-Alloc =read-line!= (G1/G3/G7)*: Storing a single contiguous buffer (=0 <= pos <= end <= cap=) that compacts =[pos..end) -> [0..avail)= via libc =memmove(3)= and doubles dynamically up to optional =max-bytes= (OOM guard) guarantees that a timeout or exception mid-=read-until!= / =read-line!= leaves all buffered bytes =[0..avail)= completely intact with *zero lost or duplicated bytes*. Sharing one unified =%fbr-read-delim!= engine eliminates duplicate scanner logic and constructs pure-ASCII strings directly in C (=%io-c-u8-slice->string=, falling back to R7RS =utf8->string= for multi-byte UTF-8) with *zero throwaway =subu8vector= allocation*. Large reads (=want >= cap=) on an empty buffer bypass directly into the caller's =u8vector=.
+2. *Zero-Alloc Fast-Path =fiber-buf-writer= & Partial-Flush Preservation*: =fiber-buf-write-string!= copies ASCII strings directly into =bw='s buffer in C (=%io-c-string-ascii-into-u8!=) with *zero heap allocation and zero syscalls*, falling back to R7RS =string->utf8= for non-ASCII. On partial flush timeout, =fiber-buf-flush!= compacts unwritten tail bytes =[pos..len) -> [0..rem)= so zero bytes are lost or duplicated; large writes on an empty buffer bypass directly to the inner stream.
+3. *Borrowed-Semantics =fiber-io-copy!= & =fiber-io-copy-bidirectional!=*: Works polymorphically across ALL async byte-stream types (=fiber-tcp-stream=, =fiber-unix-stream=, =fiber-fd-stream=, =fiber-stream-reader/writer=, =fiber-buf-reader/writer=). =fiber-io-copy-bidirectional!= spawns two concurrent =with-nursery= copy fibers that propagate asymmetric EOF via =shutdown(..., 'write)= without closing the caller's borrowed streams (1:1 matching Rust =tokio::io::copy_bidirectional=).
+4. *Eliminating Flaky Wall-Clock Timing in =test/sync.scm= (G7)*: During 40-run =p=12= adversarial stress (run 19/40), a pre-existing wall-clock race in =test/sync.scm= (=fiber-sleep! 0.035= racing =0.02s= pool submit timeout under heavy host load) was caught and replaced with an explicit =sub-done= oneshot synchronization edge -> subsequent *40/40* =p=12= stress passed cleanly with 0 failures.
+5. *Standard Modular Rust Benchmark Crate & 1:1 Semantic Parity Matrix*: Refactored the 2,133-line monolith =benchmarks/rust-smp/src/main.rs= into a 155-line entrypoint + 12 idiomatic Rust modules (=cli.rs=, =matrix.rs=, =metrics.rs=, =workloads/{mod,compute,sync}.rs=, =workloads/io/{mod,tcp,udp,unix,pipe,buf}.rs=) mirroring =lib/gambit/fiber/io/*= 1:1, with =--list-matrix= / =--category= flags, 0 warnings, and two new paired Tokio =tokio::io= workloads (=ht_async_buf_lines= & =ht_async_bidir_copy=).
+
+** Runtime Implementation (8 Files in =lib/gambit/fiber/= + 12-Module Rust Parity Matrix + 24/24 Gerbil Bridge)
+
+1. *=io/c-ffi.scm=*: Added =%io-c-u8-memchr= (libc =memchr(3)= + JS fallback), =%io-c-u8-memmove!= (libc =memmove(3)= + JS fallback), =%io-c-u8-slice->string= (C ASCII fast path + R7RS =utf8->string=), and =%io-c-string-ascii-into-u8!= (zero-alloc C ASCII copy).
+2. *=io/buf.scm= (NEW — 10th module in =io/=)*: Added polymorphic =%io-any-read!/write!/write-all!/shutdown-write!= plus all 18 public APIs (=make-fiber-buf-reader=, =fiber-buf-reader?=, =fiber-buf-reader-inner=, =fiber-buf-reader-buffered=, =fiber-buf-read!=, =fiber-buf-read-exact!=, =fiber-buf-read-until!=, =fiber-buf-read-line!=, =make-fiber-buf-writer=, =fiber-buf-writer?=, =fiber-buf-writer-inner=, =fiber-buf-writer-buffered=, =fiber-buf-write!=, =fiber-buf-write-string!=, =fiber-buf-flush!=, =with-fiber-buf-writer=, =fiber-io-copy!=, =fiber-io-copy-bidirectional!=).
+3. *=fiber.scm=, =makefile=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=, =test/io.scm=, =test/sync.scm=*: Wired =io/buf.scm=, exported all 18 APIs, added Section 12 unit tests (compaction, growth, =\r\n=/=\n=/UTF-8, mid-line timeout zero-loss, =max-bytes= OOM guard, zero-copy bypass, pre-buffered =fiber-io-copy!=, asymmetric =SHUT_WR= borrowed =fiber-io-copy-bidirectional!=), and hardened =test/sync.scm= with =sub-done= oneshot synchronization.
+4. *Gerbil-SMP Bridge*: Exported all 18 APIs in =dev/refactoring/modern-c/bridges/gerbil-fiber-bridge.ss= and expanded =dev/refactoring/modern-c/tests/gerbil-gambit-fiber-bridge-test.ss= from *22 -> 24 tests*.
+5. *Standard Modular Rust Benchmark Crate*: Refactored =benchmarks/rust-smp/src/= into 12 clean modules (=src/main.rs=, =cli.rs=, =matrix.rs=, =metrics.rs=, =workloads/{mod,compute,sync}.rs=, =workloads/io/{mod,tcp,udp,unix,pipe,buf}.rs=), paired =ht_async_buf_lines= + =ht_async_bidir_copy= in =gambit_fiber_bench.scm=, and upgraded =run_frontier_12c_report.py= to render the categorized 1:1 Semantic Parity Matrix.
+
+** Formal Verification (3-Layer Proof Stack — Buffered Reader/Writer Conservation & Borrowed Bidirectional Copy)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_buf_and_bidir_copy_smp.qnt=):
+  - *3/3* deterministic tests passing (=719ms=): =bufReaderCompactGrowTimeoutTest=, =bufWriterPartialFlushTest=, and =bidirAsymmetricHalfCloseTest=.
+  - *10,000* random traces (=1073ms=, =9,320 traces/s=): *0 invariant violations* on =allInv=.
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoBufAndBidirCopyRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =br_init_inv=, =br_compact_preserves_inv=, =br_grow_preserves_inv=, =br_fill_preserves_inv=, =br_consume_preserves_inv=, =br_timeout_zero_loss=, =bw_write_preserves_inv=, =bw_flush_partial_preserves_inv=, =bidir_halfclose_preserves_borrow=, and =bidir_asymmetric_completes=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-buf-and-bidir-copy-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 75 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_COMPACT_DROPS_TAIL=, =MUTANT_TIMEOUT_RESETS_POS=, =MUTANT_FLUSH_CLEARS_ON_PARTIAL=, =MUTANT_BIDIR_FORGETS_SHUT_WR=, and =MUTANT_BIDIR_CLOSES_STREAMS=.
+
+** Verification & 18-Workload 12-Core Semantic Parity Matrix vs Official Rust =tokio 1.54.1=
+
+- *Hygiene & paren audits*: *0 hits* / *0 errors*; *Rust crate*: =cargo build --release --offline --locked= *0 warnings*.
+- *Dual-target builds*: Official =##build-module= C and JS built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (Section 12 buffered I/O + bidirectional copy): *3,673 / 3,673 PASS* at =p=1= (=12.29s=), *3,671 / 3,671 PASS* at =p=4= (=4.47s=), *3,672 / 3,672 PASS* at =p=12= (=4.36s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=204.3s=); *Adversarial =p=12= stress*: *40/40 PASS* (=227.5s=, post =test/sync.scm= fix).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=8.46s=), =p=4= (=7.14s=), =p=12= (=6.39s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=0.89s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *24/24 PASS* at =p=1= (=9.78s=), =p=4= (=1.30s=), =p=12= (=0.85s=).
+- *Full 18-Workload 12-Core Semantic Parity Matrix vs Rust =tokio 1.54.1= (Host Load 33.91 -> 21.74)*:
+  - *=ht_async_buf_lines= (NEW — 16 split TCP conns x 500 64B lines)*: *87,791 lines/s* vs Tokio *95,626 lines/s* (*0.92x* parity!), with *P99 = 386us BEATING Rust Tokio's 636.1us (-39.3%)* and *53.3 MiB* vs Rust *63.5 MiB* RSS (*-16.1%*).
+  - *=ht_async_bidir_copy= (NEW — 8 full-duplex TCP proxies x 512 KiB)*: *1.17 GB/s* (=1,174,546,066 B/s=) vs Tokio *1.50 GB/s* (*0.78x* parity!, *53.3 MiB* vs *64.0 MiB* RSS).
+  - *=ht_async_tcp_fanout_128=*: *0.87x* (*105,361* vs *121,177* RPC/s, P50 =916us= *beating* Rust =957.1us=); *=ht_async_tcp_echo=*: *0.85x* (*114,673* vs *135,224* RPC/s, P50 =213us= *beating* Rust =225.5us=); *=ht_async_tcp_stream=*: *2.86 GB/s* (*0.60x*); *=ht_async_tcp_select_mux=*: *212.9K ops/s* (*0.71x*); *=ht_async_unix_echo=*: *139.1K RPC/s* (*0.63x*); *=ht_async_udp_echo=*: *71.6K dgrams/s* (*0.63x*).
+  - *=ht_spawn_blocking_4k=*: *5.25x FASTER* (*553,963* vs *105,555* jobs/s, P50 =99us= vs =592.8us=); *=ht_abort_cancel_sleep=*: *2.66x FASTER* (*136,949* vs *51,434* aborts/s, P50 =2us= vs =8.0us=); *=ht_sem_fast=*: *199.3 Mops/s* (*0.89x*); *=ht_fiber_fanout_100k=*: *2.03 Mtasks/s* (*0.81x*); *=lexa_cap_tail=*: *196.6 Mops/s*; *=effect_tail_resumptive=*: *81.8 Mops/s*; *=gerbil_cap_tail=*: *132.5 Mops/s*.
+  - *Next-Milestone Leverage Point (Program P16)*: Native IPv6 (AF_INET6 / dual-stack) + non-blocking DNS resolution (=fiber-resolve-host!= offloaded via =fiber-spawn-blocking=) + async OS signal & subprocess stdio piping (=fiber-signal-channel= / =fiber-process-spawn= backed by =fiber-fd-stream=), plus zero-copy =fiber-buf-reader= / =fiber-tcp-stream= optimizations closing the remaining =ht_async_tcp_stream= & =ht_async_pipe_pingpong= gaps toward 1.0x Tokio!
+
+
 
 
 

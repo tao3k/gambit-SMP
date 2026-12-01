@@ -899,6 +899,203 @@
       (report-result "ht_async_unix_echo" w (* conns rpcs) elapsed samples s0 s1))))
 
 ;;;----------------------------------------------------------------------------
+;;; 7g. ht_async_buf_lines (1:1 match with Rust tokio::io::BufReader::read_line + BufWriter)
+;;;     16 concurrent loopback TCP connections x 500 64-byte \n-terminated lines
+
+(define (bench-ht-async-buf-lines w)
+  (let* ((conns 16)
+         (lines 500)
+         (samples (make-vector (fx* conns lines) 0))
+         (payload (string-append (make-string 63 #\a) "\n"))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-bench-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "127.0.0.1" 0
+        (lambda (listener)
+          (let ((port (fiber-tcp-listener-port listener)))
+            (with-nursery
+             (lambda (n)
+               (fiber-spawn
+                (lambda ()
+                  (with-nursery
+                   (lambda (sn)
+                     (let alp ((i 0))
+                       (if (fx< i conns)
+                           (let ((conn (fiber-tcp-accept! listener)))
+                             (fiber-spawn
+                              (lambda ()
+                                (call-with-values
+                                 (lambda () (fiber-tcp-split conn))
+                                 (lambda (rd wr)
+                                   (with-fiber-stream-reader
+                                    rd
+                                    (lambda (r)
+                                      (with-fiber-stream-writer
+                                       wr
+                                       (lambda (w2)
+                                         (let ((br (make-fiber-buf-reader r 8192))
+                                               (bw (make-fiber-buf-writer w2 8192)))
+                                           (let elp ()
+                                             (let ((line (fiber-buf-read-line! br)))
+                                               (if (not (eof-object? line))
+                                                   (begin
+                                                     (fiber-buf-write-string! bw line)
+                                                     (fiber-buf-write-string! bw "\n")
+                                                     (fiber-buf-flush! bw)
+                                                     (elp)))))))))))))
+                              sn)
+                             (alp (fx+ i 1))))))))
+                n)
+               (let clp ((cid 0))
+                 (if (fx< cid conns)
+                     (begin
+                       (fiber-spawn
+                        (lambda ()
+                          (call-with-values
+                           (lambda () (fiber-tcp-split (fiber-tcp-connect! "127.0.0.1" port)))
+                           (lambda (rd wr)
+                             (with-fiber-stream-reader
+                              rd
+                              (lambda (r)
+                                (with-fiber-stream-writer
+                                 wr
+                                 (lambda (w2)
+                                   (let ((br (make-fiber-buf-reader r 8192))
+                                         (bw (make-fiber-buf-writer w2 8192))
+                                         (base (fx* cid lines)))
+                                     (let rlp ((i 0))
+                                       (if (fx< i lines)
+                                           (let ((rt0 (now-us)))
+                                             (fiber-buf-write-string! bw payload)
+                                             (fiber-buf-flush! bw)
+                                             (let ((got (fiber-buf-read-line! br)))
+                                               (if (or (eof-object? got) (not (fx= (string-length got) 63)))
+                                                   (error "buf-lines mismatch" got)))
+                                             (vector-set! samples (fx+ base i) (fx- (now-us) rt0))
+                                             (rlp (fx+ i 1)))))))))))))
+                        n)
+                       (clp (fx+ cid 1)))))))))
+        128))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_buf_lines" w (* conns lines) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7h. ht_async_bidir_copy (1:1 match with Rust tokio::io::copy_bidirectional)
+;;;     8 concurrent full-duplex TCP proxy lanes x 256 KiB each direction (4 MiB total)
+
+(define (bench-ht-async-bidir-copy w)
+  (let* ((lanes 8)
+         (half-bytes (* 256 1024))
+         (chunk 16384)
+         (samples (make-vector lanes 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-bench-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "127.0.0.1" 0
+        (lambda (backend-ln)
+          (with-fiber-tcp-listener
+           "127.0.0.1" 0
+           (lambda (proxy-ln)
+             (let ((bport (fiber-tcp-listener-port backend-ln))
+                   (pport (fiber-tcp-listener-port proxy-ln)))
+               (with-nursery
+                (lambda (n)
+                  ;; Backend accept loop
+                  (fiber-spawn
+                   (lambda ()
+                     (with-nursery
+                      (lambda (bn)
+                        (let alp ((i 0))
+                          (if (fx< i lanes)
+                              (let ((conn (fiber-tcp-accept! backend-ln)))
+                                (fiber-spawn
+                                 (lambda ()
+                                   (with-fiber-tcp-stream
+                                    conn
+                                    (lambda (s)
+                                      (let ((buf (make-u8vector chunk 0))
+                                            (rep (make-u8vector chunk 90)))
+                                        (let rlp ((got 0))
+                                          (let ((k (fiber-tcp-read! s buf 0 chunk)))
+                                            (if (fx> k 0)
+                                                (rlp (fx+ got k))
+                                                (if (not (fx= got half-bytes))
+                                                    (error "bidir backend bytes mismatch" got)))))
+                                        (let wlp ((sent 0))
+                                          (if (fx< sent half-bytes)
+                                              (let ((k (min chunk (fx- half-bytes sent))))
+                                                (fiber-tcp-write-all! s rep 0 k)
+                                                (wlp (fx+ sent k)))))
+                                        (fiber-tcp-shutdown! s 'write)))))
+                                 bn)
+                                (alp (fx+ i 1))))))))
+                   n)
+                  ;; Proxy accept loop running fiber-io-copy-bidirectional!
+                  (fiber-spawn
+                   (lambda ()
+                     (with-nursery
+                      (lambda (pn)
+                        (let alp ((i 0))
+                          (if (fx< i lanes)
+                              (let ((cli-s (fiber-tcp-accept! proxy-ln)))
+                                (fiber-spawn
+                                 (lambda ()
+                                   (with-fiber-tcp-stream
+                                    cli-s
+                                    (lambda (cs)
+                                      (with-fiber-tcp-stream
+                                       (fiber-tcp-connect! "127.0.0.1" bport)
+                                       (lambda (bs)
+                                         (call-with-values
+                                          (lambda () (fiber-io-copy-bidirectional! cs bs chunk))
+                                          (lambda (nab nba)
+                                            (if (or (not (fx= nab half-bytes))
+                                                    (not (fx= nba half-bytes)))
+                                                (error "bidir proxy mismatch" nab nba)))))))))
+                                 pn)
+                                (alp (fx+ i 1))))))))
+                   n)
+                  ;; Client lanes
+                  (let clp ((lane 0))
+                    (if (fx< lane lanes)
+                        (begin
+                          (fiber-spawn
+                           (lambda ()
+                             (with-fiber-tcp-stream
+                              (fiber-tcp-connect! "127.0.0.1" pport)
+                              (lambda (s)
+                                (let ((req (make-u8vector chunk (fxand (fx+ lane 1) 255)))
+                                      (rx (make-u8vector chunk 0))
+                                      (lt0 (now-us)))
+                                  (let wlp ((sent 0))
+                                    (if (fx< sent half-bytes)
+                                        (let ((k (min chunk (fx- half-bytes sent))))
+                                          (fiber-tcp-write-all! s req 0 k)
+                                          (wlp (fx+ sent k)))))
+                                  (fiber-tcp-shutdown! s 'write)
+                                  (let rlp ((got 0))
+                                    (if (fx< got half-bytes)
+                                        (let ((k (fiber-tcp-read! s rx 0 chunk)))
+                                          (if (fx> k 0)
+                                              (rlp (fx+ got k))
+                                              (error "bidir cli short read" got)))))
+                                  (vector-set! samples lane (fx- (now-us) lt0))))))
+                           n)
+                          (clp (fx+ lane 1)))))))))
+           128))
+        128))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_bidir_copy" w (* lanes 2 half-bytes) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
 ;;; 8. ht_spawn_blocking_4k (1:1 match with Rust tokio::task::spawn_blocking 64x64)
 
 (define (bench-ht-spawn-blocking-4k w)
@@ -1032,6 +1229,10 @@
   (bench-ht-async-udp-echo workers)
   (##gc)
   (bench-ht-async-unix-echo workers)
+  (##gc)
+  (bench-ht-async-buf-lines workers)
+  (##gc)
+  (bench-ht-async-bidir-copy workers)
   (##gc)
   (bench-ht-spawn-blocking-4k workers)
   (##gc)

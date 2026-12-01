@@ -145,6 +145,25 @@
   fiber-unix-split
   with-fiber-unix-listener
   with-fiber-unix-stream
+  ;; Buffered Async I/O & Bidirectional Stream Copy
+  make-fiber-buf-reader
+  fiber-buf-reader?
+  fiber-buf-reader-inner
+  fiber-buf-reader-buffered
+  fiber-buf-read!
+  fiber-buf-read-exact!
+  fiber-buf-read-until!
+  fiber-buf-read-line!
+  make-fiber-buf-writer
+  fiber-buf-writer?
+  fiber-buf-writer-inner
+  fiber-buf-writer-buffered
+  fiber-buf-write!
+  fiber-buf-write-string!
+  fiber-buf-flush!
+  with-fiber-buf-writer
+  fiber-io-copy!
+  fiber-io-copy-bidirectional!
   ;; Verified Bidirectional Gerbil-SMP <-> Fiber Bridge Primitives
   fiber-task->gerbil-completion
   gerbil-completion->fiber-promise
@@ -280,6 +299,24 @@
 (def %gf:fiber-unix-shutdown! #f)
 (def %gf:with-fiber-unix-listener #f)
 (def %gf:with-fiber-unix-stream #f)
+(def %gf:make-fiber-buf-reader #f)
+(def %gf:fiber-buf-reader? #f)
+(def %gf:fiber-buf-reader-inner #f)
+(def %gf:fiber-buf-reader-buffered #f)
+(def %gf:fiber-buf-read! #f)
+(def %gf:fiber-buf-read-exact! #f)
+(def %gf:fiber-buf-read-until! #f)
+(def %gf:fiber-buf-read-line! #f)
+(def %gf:make-fiber-buf-writer #f)
+(def %gf:fiber-buf-writer? #f)
+(def %gf:fiber-buf-writer-inner #f)
+(def %gf:fiber-buf-writer-buffered #f)
+(def %gf:fiber-buf-write! #f)
+(def %gf:fiber-buf-write-string! #f)
+(def %gf:fiber-buf-flush! #f)
+(def %gf:with-fiber-buf-writer #f)
+(def %gf:fiber-io-copy! #f)
+(def %gf:fiber-io-copy-bidirectional! #f)
 
 (def (%gf-resolve sym)
   (##global-var-ref (##make-global-var sym)))
@@ -413,6 +450,24 @@
     (set! %gf:fiber-unix-shutdown! (%gf-resolve 'gambit/fiber#fiber-unix-shutdown!))
     (set! %gf:with-fiber-unix-listener (%gf-resolve 'gambit/fiber#with-fiber-unix-listener))
     (set! %gf:with-fiber-unix-stream (%gf-resolve 'gambit/fiber#with-fiber-unix-stream))
+    (set! %gf:make-fiber-buf-reader (%gf-resolve 'gambit/fiber#make-fiber-buf-reader))
+    (set! %gf:fiber-buf-reader? (%gf-resolve 'gambit/fiber#fiber-buf-reader?))
+    (set! %gf:fiber-buf-reader-inner (%gf-resolve 'gambit/fiber#fiber-buf-reader-inner))
+    (set! %gf:fiber-buf-reader-buffered (%gf-resolve 'gambit/fiber#fiber-buf-reader-buffered))
+    (set! %gf:fiber-buf-read! (%gf-resolve 'gambit/fiber#fiber-buf-read!))
+    (set! %gf:fiber-buf-read-exact! (%gf-resolve 'gambit/fiber#fiber-buf-read-exact!))
+    (set! %gf:fiber-buf-read-until! (%gf-resolve 'gambit/fiber#fiber-buf-read-until!))
+    (set! %gf:fiber-buf-read-line! (%gf-resolve 'gambit/fiber#fiber-buf-read-line!))
+    (set! %gf:make-fiber-buf-writer (%gf-resolve 'gambit/fiber#make-fiber-buf-writer))
+    (set! %gf:fiber-buf-writer? (%gf-resolve 'gambit/fiber#fiber-buf-writer?))
+    (set! %gf:fiber-buf-writer-inner (%gf-resolve 'gambit/fiber#fiber-buf-writer-inner))
+    (set! %gf:fiber-buf-writer-buffered (%gf-resolve 'gambit/fiber#fiber-buf-writer-buffered))
+    (set! %gf:fiber-buf-write! (%gf-resolve 'gambit/fiber#fiber-buf-write!))
+    (set! %gf:fiber-buf-write-string! (%gf-resolve 'gambit/fiber#fiber-buf-write-string!))
+    (set! %gf:fiber-buf-flush! (%gf-resolve 'gambit/fiber#fiber-buf-flush!))
+    (set! %gf:with-fiber-buf-writer (%gf-resolve 'gambit/fiber#with-fiber-buf-writer))
+    (set! %gf:fiber-io-copy! (%gf-resolve 'gambit/fiber#fiber-io-copy!))
+    (set! %gf:fiber-io-copy-bidirectional! (%gf-resolve 'gambit/fiber#fiber-io-copy-bidirectional!))
     (set! %fiber-loaded? #t))
   (void))
 
@@ -592,6 +647,32 @@
 (def (with-fiber-unix-listener path proc (backlog 128))
   (%gf:with-fiber-unix-listener path proc backlog))
 (def (with-fiber-unix-stream s proc) (%gf:with-fiber-unix-stream s proc))
+(def (make-fiber-buf-reader s (cap 8192)) (%gf:make-fiber-buf-reader s cap))
+(def (fiber-buf-reader? x) (and %fiber-loaded? (%gf:fiber-buf-reader? x)))
+(def (fiber-buf-reader-inner br) (%gf:fiber-buf-reader-inner br))
+(def (fiber-buf-reader-buffered br) (%gf:fiber-buf-reader-buffered br))
+(def (fiber-buf-read! br u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-read! br u8 start end timeout-secs timeout-val))
+(def (fiber-buf-read-exact! br u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-read-exact! br u8 start end timeout-secs timeout-val))
+(def (fiber-buf-read-until! br delim (max-bytes #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-read-until! br delim max-bytes timeout-secs timeout-val))
+(def (fiber-buf-read-line! br (max-bytes #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-read-line! br max-bytes timeout-secs timeout-val))
+(def (make-fiber-buf-writer s (cap 8192)) (%gf:make-fiber-buf-writer s cap))
+(def (fiber-buf-writer? x) (and %fiber-loaded? (%gf:fiber-buf-writer? x)))
+(def (fiber-buf-writer-inner bw) (%gf:fiber-buf-writer-inner bw))
+(def (fiber-buf-writer-buffered bw) (%gf:fiber-buf-writer-buffered bw))
+(def (fiber-buf-write! bw u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-write! bw u8 start end timeout-secs timeout-val))
+(def (fiber-buf-write-string! bw str (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-write-string! bw str timeout-secs timeout-val))
+(def (fiber-buf-flush! bw (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-buf-flush! bw timeout-secs timeout-val))
+(def (with-fiber-buf-writer s proc (cap 8192)) (%gf:with-fiber-buf-writer s proc cap))
+(def (fiber-io-copy! src dst (buf-size 16384)) (%gf:fiber-io-copy! src dst buf-size))
+(def (fiber-io-copy-bidirectional! a b (buf-size 16384))
+  (%gf:fiber-io-copy-bidirectional! a b buf-size))
 
 ;;;----------------------------------------------------------------------------
 ;;; Verified Bidirectional Gerbil-SMP <-> (gambit fiber) Bridge Protocol

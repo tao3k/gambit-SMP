@@ -489,5 +489,92 @@
   (check "gerbil-managed-pipe-streams-readv" pipe-ok?)
   (check "gerbil-tcp-split-and-reuseport" split-ok?))
 
+;; 10. Buffered Async I/O (`fiber-buf-reader`/`fiber-buf-writer` + `read-line!`)
+;;     and Bidirectional Stream Copy (`fiber-io-copy-bidirectional!`) inside Gerbil-SMP
+(let ((buf-ok? #f)
+      (bidir-ok? #f))
+  (fiber-run
+   (lambda ()
+     ;; Buffered line protocol over TCP
+     (with-fiber-tcp-listener
+      "127.0.0.1" 0
+      (lambda (ln)
+        (let ((port (fiber-tcp-listener-port ln)))
+          (fiber-with-nursery
+           (lambda (fn)
+             (let ((srv (fiber-async
+                         (lambda ()
+                           (with-fiber-tcp-stream
+                            (fiber-tcp-accept! ln)
+                            (lambda (s)
+                              (let ((br (make-fiber-buf-reader s 16)))
+                                (let* ((l1 (fiber-buf-read-line! br #f 5.0 'to))
+                                       (l2 (fiber-buf-read-line! br #f 5.0 'to))
+                                       (eof (fiber-buf-read-line! br #f 5.0 'to)))
+                                  (and (equal? l1 "gerbil-line-1")
+                                       (equal? l2 "gerbil-line-2-longer-than-16")
+                                       (eof-object? eof)))))))
+                         fn)))
+               (with-fiber-tcp-stream
+                (fiber-tcp-connect! "127.0.0.1" port)
+                (lambda (c)
+                  (with-fiber-buf-writer
+                   c
+                   (lambda (bw)
+                     (fiber-buf-write-string! bw "gerbil-line-1\r\n")
+                     (fiber-buf-write-string! bw "gerbil-line-2-longer-than-16\n"))
+                   16)))
+               (set! buf-ok? (fiber-await srv)))))))
+      128)
+     ;; Bidirectional TCP proxy copy with asymmetric SHUT_WR propagation
+     (with-fiber-tcp-listener
+      "127.0.0.1" 0
+      (lambda (be-ln)
+        (with-fiber-tcp-listener
+         "127.0.0.1" 0
+         (lambda (px-ln)
+           (let ((bport (fiber-tcp-listener-port be-ln))
+                 (pport (fiber-tcp-listener-port px-ln))
+                 (req (u8vector 1 2 3 4 5))
+                 (rep (u8vector 9 8 7 6)))
+             (fiber-with-nursery
+              (lambda (fn)
+                (let ((be (fiber-async
+                           (lambda ()
+                             (with-fiber-tcp-stream
+                              (fiber-tcp-accept! be-ln)
+                              (lambda (bs)
+                                (let ((in (make-u8vector 5 0)))
+                                  (fiber-tcp-read-exact! bs in 0 5 5.0 'to)
+                                  (let ((eof (fiber-tcp-read! bs (make-u8vector 4) 0 4)))
+                                    (fiber-tcp-write-all! bs rep 0 4 5.0 'to)
+                                    (and (equal? in req) (= eof 0)))))))
+                           fn))
+                      (px (fiber-async
+                           (lambda ()
+                             (with-fiber-tcp-stream
+                              (fiber-tcp-accept! px-ln)
+                              (lambda (cs)
+                                (with-fiber-tcp-stream
+                                 (fiber-tcp-connect! "127.0.0.1" bport)
+                                 (lambda (bs)
+                                   (let-values (((nab nba) (fiber-io-copy-bidirectional! cs bs 1024)))
+                                     (and (= nab 5) (= nba 4))))))))
+                           fn)))
+                  (with-fiber-tcp-stream
+                   (fiber-tcp-connect! "127.0.0.1" pport)
+                   (lambda (c)
+                     (fiber-tcp-write-all! c req 0 5 5.0 'to)
+                     (fiber-tcp-shutdown! c 'write)
+                     (let ((got (make-u8vector 4 0)))
+                       (fiber-tcp-read-exact! c got 0 4 5.0 'to)
+                       (set! bidir-ok?
+                         (and (equal? got rep) (fiber-await be) (fiber-await px)))))))))))
+         128))
+      128))
+   workers: 4)
+  (check "gerbil-buf-reader-writer-lines" buf-ok?)
+  (check "gerbil-io-copy-bidirectional" bidir-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))
