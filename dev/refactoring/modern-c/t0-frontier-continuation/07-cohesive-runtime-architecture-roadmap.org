@@ -1373,6 +1373,49 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
     - =100k rps=: achieved *=79,229 rps=* (vs =60,694=), G P99 =189ms= vs =369ms=.
 - *Next-Milestone Priority (Program P24)*: Sync build tree to latest =origin/modern-c= (=f08697eb+= runtime/GC improvements), then eliminate the remaining 4.5x–10x user-space CPU gap on =ht_async_pipe_pingpong=, =ht_async_unix_echo=, =ht_async_tcp_echo=, and =ht_async_buf_lines= (direct C-side read/write+park fusion & per-carrier I/O poll overhead), plus =ht_effect_pingpong= / =ht_select_4ch_fanin= =p=12= tail latency.
 
+* 133. Program P24 / Stage M72 / Phase C125 — Single-Word Atomic =(waiters, waking)= Wake Coalescing, macOS =ENOTSOCK= Double-Syscall Fix & 8-FD Colocated Shard Harvest
+
+** Implementation & Causal Ablation (P24.0 -> P24.1 -> P24.2 -> P24.3)
+
+- *Runtime Sync*: Synced build tree to latest =origin/modern-c= (=7cec7dca=, absorbing Wave 37 =0a4b34a0= cached-context host exit, zero-bounce chunk handoff, inline SATB filter, and modular =_system.scm=).
+- *Single-Word Atomic =(waiters, waking)= In-Flight Wake Coalescing* (=atomics.scm=, =channel-recv.scm=, =channel-send.scm=):
+  - Hardware =sample(1)= profiling revealed =__ulock_wake= was the #5 hottest function in the process (=396= samples on pipe, =378= on TCP), amplifying =p=1 -> p=12= CPU/op by =6.7x= as idle carriers were repeatedly woken while previously-woken carriers were still inside =___END_BLOCKING_FFI=.
+  - Replaced =uint32_t waiters= with a single cache-line-padded =uint64_t park_state = ((uint64_t)waiters << 32) | waking= in =fiber_os_parker_t=: =wake_one= coalesces to 0 syscalls while =waking > 0=; =wake_n(n)= wakes only =delta = max(0, min(n, waiters) - waking)=; both =finish_wait= and =abort_wait= atomically decrement =waiters= and consume 1 in-flight =waking= token (=seq_cst=).
+- *macOS/BSD Pipe =ENOTSOCK= Double-Syscall Fix & Colocated Sharded I/O Harvest* (=io/c-ffi.scm=, =io/c-driver.scm=, =io/reactor.scm=, =scheduler.scm=):
+  - Hardware =sample(1)= caught =__sendto= firing on every pipe write (=219= samples) because macOS defines =MSG_NOSIGNAL=, causing =send(..., MSG_NOSIGNAL)= to fail with =ENOTSOCK= before falling back to =write()=. Guarded all 6 generic FD/stream write paths with =#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)= and ensured one-time =SO_NOSIGPIPE= in =fiber_io_reactor_arm_edge=.
+  - Changed =fiber_io_fd_shard= from =(fd >> 1) % ns= (which split 100% of 4-FD pipe-pair lanes and odd-aligned socket pairs across opposite shards) to 8-FD blocks =((unsigned int)fd >> 3) % ns=.
+  - Updated =%worker-dispatch= to pass =poll-mode = 2= (all free shards, 1ns relaxed check on locked shards) immediately on =idle-spins = 0=, and guarded =___GC_WRITE_BARRIER= on =___prev_n != ___FAL= in =%io-dispatch-fast-c!=.
+- *Causal Ablation (P24.0 -> P24.1 -> P24.2 -> P24.3)*:
+  - Controlled cross-validation caught two exact bugs: (1) =P24.0='s =abort_wait= only clamped =waking <= nw= without decrementing =waking=, allowing a 3-thread race to leave =waking == 1= wedged for 2ms (=MUTANT=7= added to CBMC PSO + =invWakingSound= added to Quint); fixing =abort_wait= in =P24.1= recovered =ht_spawn_blocking_4k= (=3.97x= Tokio) and boosted =ht_async_pipe_pingpong= to =1.86x=; (2) isolating I/O changes without parker changes (=P24.2=) proved that removing =(thread-yield!)= before =%parker-begin-wait!= in =scheduler.scm= was the sole cause of the =0.31x tcp_stream= / =0.39x select_4ch= burst-fanout regression (carriers plunged straight into =___BEGIN_BLOCKING_FFI; __ulock_wait= before Carrier 0 finished spawning the burst). Restoring =(thread-yield!)= in =P24.3= produced a clean sweep across all 11 crossval workloads with zero regressions.
+
+** Formal Verification (3-Layer Proof Stack — In-Flight Wake Coalescing Parker)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_parker_inflight_wake_coalescing_smp.qnt=): *10,000 samples / 25 steps: 0 violations* on =invAll= (=invBounds=, =invWaitersExact=, =invNoOvershoot=, =invWakingSound=, =invNoDeadlockWithPendingWork=, =invShutdownNoStrandedSleeper=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberParkerInflightWakeCoalescingProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* (5 theorems covering 64-bit bit-pack injectivity, validity preservation across all lifecycle ops, in-flight coalescing, =wake_n= exact delta bound, and Dekker zero-lost-wakeup).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_parker_inflight_wake_coalescing_pso.c=): *VERIFICATION SUCCESSFUL (0 of 157 failed)* + *7/7 targeted bug-injection mutants caught (rc=10)* (=MUTANT=1..7=, including =MUTANT=7= catching the 3-thread =abort_wait= stuck-waking wedge).
+
+** Verification & Scientific v2 Evidence (Host Load 12.69 -> 13.89, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: =HYGIENE_ERRORS=0=; Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *=UNBOUND_COUNT=0=*; *18/18 PASS* with hard =SIGKILL= watchdogs (=p24_targeted= =p=1,4,12= in =0.21-0.22s=, =fiber/test.scm= =p=1,4,12= + 5x =p=12= stress in =3.80-4.02s=, =srfi/226=, =gambit/concurrent=, =gambit/effect=, =srfi/230=, Gerbil =control-test.ss= =p=1,4,12=).
+- *Controlled Same-Load Round-Robin Cross-Validation (=P23@7cec7dca vs P24.3 vs Tokio=, =N=3=, =p=12=, load =20.99 -> 16.24=)*:
+  - *5 statistically significant (=CI > 1.00=) speedups, 0 regressions*:
+    - *=ht_select_4ch_fanin=*: =13.81M -> 18.56M ops/s= (*1.47x [1.18, 1.54]*), P99 *=714 -> 564us (-21.0%)*, $C_{\mathrm{op}}$ *=0.4 -> 0.3 us/op (-25%)*.
+    - *=ht_async_pipe_pingpong=*: =125.3k -> 165.9k ops/s= (*1.32x [1.27, 1.36]*), P99 *=183 -> 148us (-19.1%)*, $C_{\mathrm{op}}$ *=44.9 -> 35.0 us/op (-22.0%)*.
+    - *=ht_async_bidir_copy=*: =803.8 -> 883.4 MB/s= (*1.17x [1.10, 1.68]*), P99 *=0.97x Tokio (2,784 vs 2,859us)*, $C_{\mathrm{op}}$ *=2,393.6 -> 1,644.1 ms/GiB (-31.3%)*.
+    - *=ht_async_buf_lines=*: =101.2k -> 112.5k ops/s= (*1.13x [1.11, 1.18]*), P99 *=424 -> 337us (-20.5%)*.
+    - *=ht_async_udp_echo=*: =89.0k -> 99.4k ops/s= (*1.12x [1.06, 1.16]*), P99 *=278 -> 243us (-12.6%)*, $C_{\mathrm{op}}$ *=55.1 -> 45.0 us/op (-18.3%)*.
+  - Additional gains: *=ht_async_tcp_stream=* =3,269 -> 5,258 MB/s= (*1.61x*, $C_{\mathrm{op}}$ *-15.9%* =753.5 -> 633.6 ms/GiB=); *=ht_async_tcp_echo=* *1.06x* ($C_{\mathrm{op}}$ *-17.1%* =38.1 -> 31.6 us=); *=ht_async_unix_echo=* *1.01x* ($C_{\mathrm{op}}$ *-23.7%* =34.6 -> 26.4 us=); *=ht_async_tcp_fanout_128=* P99 *=5,856 -> 3,146us (-46.3%)*; *=ht_spawn_blocking_4k=* *3.39x Tokio* (=P99 532 vs 763us=).
+- *Full 18-Workload + 4TS + =Q_SLO= Matrix (=/tmp/p24_postopt_final.json=, load =12.69 -> 13.89=)*:
+  - *HISTORIC MILESTONE — Overall Geomean = =1.013x= (> 1.00x vs Rust Tokio!)*; *Scheduler Geomean = =0.894x=*; *Async I/O Geomean = =0.819x=*; *Sync Geomean = =2.605x=*.
+  - *Worst-Case Floor*: =min G/R = 0.567x= (=ht_effect_pingpong=, up from =0.164x= in P23); =max G_P99/R_P99 = 3.92x= (down from =85.5x= in P23!).
+  - *Win Share*: *7/18 (38.9%)*; *P99 <= 1.00x / 1.25x*: *8/18 (44.4%) / 9/18 (50.0%)*; *Strict Dual-Compliance (=G >= R= and =G_P99 <= 1.00x=)*: *6/18 (33.3% — DOUBLED from 3/18!)* (=ht_async_ipv6_tcp_echo 1.00x/0.61x=, =ht_async_tcp_stream 1.18x/0.86x=, =ht_async_dns_resolve 1.07x/0.80x=, =ht_spawn_blocking_4k 3.23x/0.23x=, =ht_sem_fast 1.22x/0.61x=, =ht_abort_cancel_sleep 4.50x/0.05x=).
+  - *Open-Loop =Q_SLO= (Beats Tokio at 20k rps on BOTH P50 & P99!)*:
+    - =20k rps=: achieved =19,739 rps=, *G P50 =57.0us= vs R =1,041.3us= (18.3x lower!)*, *G P99 =1,929us= vs R =2,908us= (0.66x — BEATS TOKIO P99!)*, G Max =3,252us= vs R =4,231us=.
+    - =50k rps=: achieved *=49,531 rps=* (beats R =49,424=), *G P50 =82.0us= vs R =996.8us= (12.2x lower!)*, *G P99 =3,419us= vs R =2,757us= (1.24x — within 1.25x parity!)*.
+    - =100k rps=: achieved *=98,831 rps=*, *G P50 =305us= vs R =820us= (2.69x lower!)*, *G P99 =11.84ms= vs P23 =189.1ms= (16.0x lower!)*.
+  - *Core-Scaling & 4TS*: =ht_spawn_blocking_4k= strict dual-compliance at every core count =p=1..12= (=19.97x, 3.55x, 3.61x, 3.72x, 3.15x=); =ht_fiber_fanout_100k= beats Tokio at every core count =p=1..12= (=2.96x, 1.14x, 1.73x, 1.46x, 1.26x=); =ht_spawn_blocking= weight sweep =0us: 2.78x, 10us: 0.73x, 100us: 1.02x, 500us: 0.85x=; =ht_abort_stages= =2.37x [1.12, 5.34]= (=cleanup P99 4.0 vs 18.2us=).
+- *Next-Milestone Priority (Program P25)*: Push Async I/O Geomean past =1.00x= and double strict dual-compliance toward =10+/18= by attacking the remaining =p=1 -> p=12= multi-core I/O & channel gap: (1) =ht_async_pipe_pingpong= (=0.62x=, =14.2 vs 4.4 us/op=) and =ht_async_unix_echo= (=0.64x=, =26.4 vs 8.5 us/op=), (2) =ht_effect_pingpong= (=0.57x=, worst ops ratio floor) and =ht_async_tcp_echo= / =ht_async_buf_lines= (=0.84x / 0.90x=, right on the threshold of strict dual-compliance!).
+
 
 
 
