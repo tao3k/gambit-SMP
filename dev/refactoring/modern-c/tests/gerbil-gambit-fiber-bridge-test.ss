@@ -359,5 +359,67 @@
   (check "gerbil-async-udp-echo-and-zero-dgram" udp-ok?)
   (check "gerbil-async-unix-socket-echo-and-cleanup" unix-ok?))
 
+;; 8. Connected UDP + TCP/Unix Half-Close ('write EOF -> reply) inside Gerbil-SMP
+(let ((conn-udp-ok? #f)
+      (halfclose-ok? #f))
+  (fiber-run
+   (lambda ()
+     ;; Connected UDP send!/recv!
+     (with-fiber-udp-socket
+      "127.0.0.1" 0
+      (lambda (a)
+        (with-fiber-udp-socket
+         "127.0.0.1" 0
+         (lambda (b)
+           (fiber-udp-connect! a "127.0.0.1" (fiber-udp-socket-port b))
+           (fiber-udp-connect! b "127.0.0.1" (fiber-udp-socket-port a))
+           (fiber-with-nursery
+            (lambda (fn)
+              (let ((st (fiber-async
+                         (lambda ()
+                           (let ((buf (make-u8vector 8 0)))
+                             (let ((n (fiber-udp-recv! b buf 0 8 5.0 'to)))
+                               (fiber-udp-send! b buf 0 n 5.0 'to))))
+                         fn)))
+                (let ((rb (make-u8vector 8 0)))
+                  (fiber-udp-send! a (u8vector 9 8 7) 0 3 5.0 'to)
+                  (let ((n (fiber-udp-recv! a rb 0 8 5.0 'to)))
+                    (fiber-await st)
+                    (set! conn-udp-ok? (and (= n 3) (equal? (u8vector 9 8 7) (subu8vector rb 0 3)))))))))))))
+     ;; TCP half-close ('write -> peer sees EOF, local still reads reply) + nodelay
+     (with-fiber-tcp-listener
+      "127.0.0.1" 0
+      (lambda (ln)
+        (let ((port (fiber-tcp-listener-port ln)))
+          (fiber-with-nursery
+           (lambda (fn)
+             (let ((srv (fiber-async
+                         (lambda ()
+                           (with-fiber-tcp-stream
+                            (fiber-tcp-accept! ln)
+                            (lambda (s)
+                              (fiber-tcp-set-nodelay! s #t)
+                              (let ((b (make-u8vector 8 0)))
+                                (let lp ((tot 0))
+                                  (let ((n (fiber-tcp-read! s b tot 8)))
+                                    (if (> n 0)
+                                      (lp (+ tot n))
+                                      (begin
+                                        (fiber-tcp-write-all! s (u8vector 79 75) 0 2 5.0 'to)
+                                        (= tot 3)))))))))
+                         fn)))
+               (with-fiber-tcp-stream
+                (fiber-tcp-connect! "127.0.0.1" port)
+                (lambda (c)
+                  (fiber-tcp-write-all! c (u8vector 1 2 3) 0 3 5.0 'to)
+                  (fiber-tcp-shutdown! c 'write)
+                  (let ((rep (make-u8vector 2 0)))
+                    (let ((n (fiber-tcp-read-exact! c rep 0 2 5.0 'to)))
+                      (set! halfclose-ok?
+                        (and (= n 2) (equal? rep (u8vector 79 75)) (fiber-await srv))))))))))))))
+   workers: 4)
+  (check "gerbil-connected-udp-send-recv" conn-udp-ok?)
+  (check "gerbil-tcp-halfclose-and-nodelay" halfclose-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))

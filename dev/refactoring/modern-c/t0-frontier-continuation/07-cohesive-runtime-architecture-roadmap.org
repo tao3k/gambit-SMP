@@ -959,6 +959,51 @@ Completing Tokio =tokio::net= parity (TCP + UDP + Unix Domain Sockets) exposed *
   - *RSS footprint*: Gambit =27.9--52.3 MiB= vs Rust Tokio =67.2--71.3 MiB= (*24%--58% lower RSS*).
   - *Next-Milestone Leverage Point (Program P13)*: The head-to-head Tokio UDP benchmark pinpointed per-packet =inet_pton=/=inet_ntop= string allocation in =fiber-udp-send-to!= / =fiber-udp-recv-from!= as the #1 gap vs Rust's stack =SocketAddr=. Next milestone: connected UDP (=fiber-udp-connect!= / =send!= / =recv!=) + zero-alloc numeric IPv4 fast path + TCP/Unix half-close (=fiber-tcp-shutdown!= / =fiber-unix-shutdown!=) & socket options (=nodelay=, =reuseport=), plus zero-alloc FD/pipe select endpoints (=fiber-fd-reader=).
 
+* Section 122: Program P13 / Stage M61 / Phase C114 — Zero-Alloc UDP Peer Cache & Stack IPv4 Path, Connected UDP, ABA-Immune TCP/Unix Half-Close (=shutdown!=) & =TCP_NODELAY=
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Guided directly by the Program P12 16-workload Tokio benchmark hotspot analysis, Program P13 resolved *3 critical performance and concurrency-safety gaps*:
+1. *Zero-Alloc UDP Hot Path & Lock-Free Single-Pointer Immutable Peer Cache (G1/G3)*: Eliminated ALL per-datagram Scheme heap allocations from both =fiber-udp-send-to!= (direct Scheme-string -> stack =char[64]= loopback/IPv4 parser in C, zero =u8vector= copy) and =fiber-udp-recv-from!= (per-worker =%ior-peer-bufs= =s32vector(2)= + 1-slot atomic =objbox= =peer-cache= storing immutable =(ip-s32 . host-str)= published via =%objbox-store-rel!= / =%objbox-load-acq=). Adversarial reflection ruled out a 2-field mutable =(last-ip, last-host)= cache due to ARM64/PSO torn-pair races across concurrent receivers; single-pointer immutable publication is mathematically tear-free.
+2. *Connected UDP Parity (=fiber-udp-connect!= / =send!= / =recv!=)*: Added full Tokio =UdpSocket::connect/send/recv= parity with zero-sockaddr non-blocking =send(2)= / =recv(2)=, stripe-locked ABA-safe =connect(2)=, and strict 0-byte datagram non-EOF preservation.
+3. *Stripe-Locked Half-Close (=fiber-tcp-shutdown!= / =fiber-unix-shutdown!=) & =fiber-tcp-set-nodelay!= (G1/G2/G3)*: Naive =shutdown(fd, how)= racing concurrent =close(fd)= + OS FD recycle suffers a fatal FD-reuse ABA hazard (shutting down an unrelated newly accepted socket!). By acquiring the exact same per-FD stripe lock =%io-stripe-lock= held by =%io-close-fd!= across =%io-c-fd-close!= and re-checking =closed == 0= under the lock before calling =shutdown(2)= (and draining ONLY the shut direction's waiters while keeping the opposite half active), half-close is provably immune to FD-reuse ABA while supporting full HTTP/RPC write-EOF -> read-reply flows.
+
+** Runtime Implementation (10 Files in =lib/gambit/fiber/= + Upgraded 20/20 Gerbil-SMP Bridge)
+
+1. *=io/reactor.scm= & =io/park.scm=*: Added per-worker =%ior-peer-bufs= (=s32vector(2)=), stripe-locked ABA-safe =%io-shutdown-fd!= (supports ='read=, ='write=, ='both= with per-direction waiter drain) and =%io-set-nodelay-fd!=.
+2. *=io/c-ffi.scm=*: Added =%io-c-fd-shutdown!=, =%io-c-tcp-set-nodelay!=, zero-alloc stack-buffer =%io-c-udp-send-to-nb=, zero-alloc raw-IPv4 =%io-c-udp-recv-from-nb=, cold-path =%io-c-ipv4-s32->string=, and connected UDP =%io-c-udp-connect!= / =send-nb= / =recv-nb=.
+3. *=io/udp.scm=, =io/tcp.scm=, =io/unix.scm=*: Added =peer-cache= box + =%fudp-resolve-peer-host!=, =fiber-udp-connect!=, =fiber-udp-send!=, =fiber-udp-recv!=, =fiber-tcp-shutdown!=, =fiber-tcp-set-nodelay!=, and =fiber-unix-shutdown!=.
+4. *=_internal#.scm=, =fiber#.scm=, =fiber.sld=, =test/io.scm=*: Exported all 6 new public APIs and added Section 10 unit tests (connected UDP + 0-byte non-EOF + close drain, TCP half-close write-EOF -> reply + =nodelay= + concurrent =shutdown!/close!=, Unix half-close write-EOF -> reply + concurrent =shutdown!/close!=).
+5. *Gerbil-SMP Bridge*: Exposed all 6 new APIs in =dev/refactoring/modern-c/bridges/gerbil-fiber-bridge.ss= and expanded =dev/refactoring/modern-c/tests/gerbil-gambit-fiber-bridge-test.ss= from *18 -> 20 tests*.
+
+** Formal Verification (3-Layer Proof Stack — Half-Close FD-Recycle ABA & Zero-Tear UDP Cache)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_halfclose_and_udp_cache_smp.qnt=):
+  - *3/3* deterministic tests passing (=198ms=): =shutdownVsCloseRecycleAbaImmuneTest=, =halfCloseReadWakesReaderTest=, and =udpPeerCacheZeroTearTest=.
+  - *10,000* random traces (=552ms=, =18,116 traces/s=): *0 invariant violations* on =allInv= (=noStaleShutdownAbaInv=, =recycledFdCleanInv=, =halfCloseWritePreservesOpenInv=, =closeDrainsAllInv=, =udpCacheNoTearInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoHalfcloseAndUdpCacheRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =init_stream_inv=, =close_cas_preserves_inv=, =close_drain_preserves_inv=, =close_recycle_preserves_inv=, =shutdown_never_touches_recycled_fd=, =halfclose_write_preserves_read_waiter=, =halfclose_read_wakes_reader_preserves_writer=, =udp_peer_cache_publish_no_tear=, and =udp_peer_cache_lookup_exact=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-halfclose-and-udp-cache-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 31 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_SHUTDOWN_WITHOUT_LOCK=, =MUTANT_SHUTDOWN_IGNORES_CLOSED=, =MUTANT_CLOSE_BEFORE_LOCK=, =MUTANT_SHUTDOWN_CLOSES_FD=, and =MUTANT_CACHE_TORN_TWO_FIELDS=.
+
+** Verification & 16-Workload 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene & paren audits*: *0 hits* / *0 errors*.
+- *Dual-target builds*: Official =##build-module= C and JS built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (Section 10 connected UDP + TCP/Unix half-close + =nodelay=): *3,537 / 3,537 PASS* at =p=1= (=11.64s=), *3,534 / 3,534 PASS* at =p=4= (=4.24s=), *3,536 / 3,536 PASS* at =p=12= (=4.08s=).
+- *6-suite SMP matrix*: *96/96 PASS*; *Adversarial =p=12= stress*: *40/40 PASS*.
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=3.72s=), =p=4= (=3.28s=), =p=12= (=3.27s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=0.65s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *20/20 PASS* at =p=1= (=5.44s=), =p=4= (=0.81s=), =p=12= (=0.87s=).
+- *Full 16-Workload 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Host Load 21.63 -> 21.71)*:
+  - *=ht_async_udp_echo=*: Gambit P50 plummeted *151us -> 96us (-36.4%)*, *BEATING* Rust Tokio's =105.7us= P50 (*55,570 RPC/s* = *0.61x* Tokio, *51.4 MiB* vs Rust *66.8 MiB* = *23% lower RSS*)!
+  - *=ht_async_tcp_echo=*: *93,464 RPC/s* (P50 =230us=) *BEATING* Rust Tokio (*83,810 RPC/s*, P50 =302.6us=) = *1.12x FASTER*!
+  - *=ht_async_unix_echo=*: *151,534 RPC/s* (P50 =168us=, P99 =921us=) = *0.68x* Rust Tokio!
+  - *=ht_async_tcp_select_mux=*: P50 =4131us= & P99 =4677us= *BOTH BEATING* Rust Tokio (=4491.5us= / =5637.2us=); *=ht_async_tcp_fanout_128=*: P50 =917us= *BEATING* Rust =976.8us= (*0.79x*).
+  - *=ht_fiber_fanout_100k=*: *1.05x FASTER*; *=ht_sem_fast=*: *147.05 Mops/s* (*1.29x FASTER*); *=ht_abort_cancel_sleep=*: *1.38x FASTER*.
+  - *Algebraic Effects*: *=effect_tail_resumptive=* *87.52 Mops/s*, *=lexa_cap_tail=* *156.38 Mops/s*, *=gerbil_tail_resumptive=* *55.82 Mops/s*, *=gerbil_cap_tail=* *129.72 Mops/s*.
+  - *Next-Milestone Leverage Point (Program P14)*: Zero-allocation FD/pipe =fiber-select= endpoint (=fiber-pipe-reader= / =fiber-fd-stream=), =SO_REUSEPORT= multi-listener scaling + =fiber-tcp-split= / =fiber-unix-split= ergonomic full-duplex reader/writer halves, and in-place caller-buffer async =fiber-tcp-read-select!= eliminating =subu8vector= copy on high-rate select muxing.
+
+
 
 
 

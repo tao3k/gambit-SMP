@@ -80,6 +80,8 @@
   fiber-tcp-write-all!
   fiber-tcp-writev!
   fiber-tcp-close!
+  fiber-tcp-shutdown!
+  fiber-tcp-set-nodelay!
   fiber-tcp-listener-close!
   with-fiber-tcp-listener
   with-fiber-tcp-stream
@@ -87,8 +89,11 @@
   fiber-udp-bind
   fiber-udp-socket-port
   fiber-udp-socket-closed?
+  fiber-udp-connect!
   fiber-udp-send-to!
+  fiber-udp-send!
   fiber-udp-recv-from!
+  fiber-udp-recv!
   fiber-udp-close!
   with-fiber-udp-socket
   fiber-unix-listener?
@@ -107,6 +112,7 @@
   fiber-unix-write-all!
   fiber-unix-writev!
   fiber-unix-close!
+  fiber-unix-shutdown!
   with-fiber-unix-listener
   with-fiber-unix-stream
   ;; Verified Bidirectional Gerbil-SMP <-> Fiber Bridge Primitives
@@ -179,6 +185,8 @@
 (def %gf:fiber-tcp-write-all! #f)
 (def %gf:fiber-tcp-writev! #f)
 (def %gf:fiber-tcp-close! #f)
+(def %gf:fiber-tcp-shutdown! #f)
+(def %gf:fiber-tcp-set-nodelay! #f)
 (def %gf:fiber-tcp-listener-close! #f)
 (def %gf:with-fiber-tcp-listener #f)
 (def %gf:with-fiber-tcp-stream #f)
@@ -186,8 +194,11 @@
 (def %gf:fiber-udp-bind #f)
 (def %gf:fiber-udp-socket-port #f)
 (def %gf:fiber-udp-socket-closed? #f)
+(def %gf:fiber-udp-connect! #f)
 (def %gf:fiber-udp-send-to! #f)
+(def %gf:fiber-udp-send! #f)
 (def %gf:fiber-udp-recv-from! #f)
+(def %gf:fiber-udp-recv! #f)
 (def %gf:fiber-udp-close! #f)
 (def %gf:with-fiber-udp-socket #f)
 (def %gf:fiber-unix-listener? #f)
@@ -206,6 +217,7 @@
 (def %gf:fiber-unix-write-all! #f)
 (def %gf:fiber-unix-writev! #f)
 (def %gf:fiber-unix-close! #f)
+(def %gf:fiber-unix-shutdown! #f)
 (def %gf:with-fiber-unix-listener #f)
 (def %gf:with-fiber-unix-stream #f)
 
@@ -276,6 +288,8 @@
     (set! %gf:fiber-tcp-write-all! (%gf-resolve 'gambit/fiber#fiber-tcp-write-all!))
     (set! %gf:fiber-tcp-writev! (%gf-resolve 'gambit/fiber#fiber-tcp-writev!))
     (set! %gf:fiber-tcp-close! (%gf-resolve 'gambit/fiber#fiber-tcp-close!))
+    (set! %gf:fiber-tcp-shutdown! (%gf-resolve 'gambit/fiber#fiber-tcp-shutdown!))
+    (set! %gf:fiber-tcp-set-nodelay! (%gf-resolve 'gambit/fiber#fiber-tcp-set-nodelay!))
     (set! %gf:fiber-tcp-listener-close! (%gf-resolve 'gambit/fiber#fiber-tcp-listener-close!))
     (set! %gf:with-fiber-tcp-listener (%gf-resolve 'gambit/fiber#with-fiber-tcp-listener))
     (set! %gf:with-fiber-tcp-stream (%gf-resolve 'gambit/fiber#with-fiber-tcp-stream))
@@ -283,8 +297,11 @@
     (set! %gf:fiber-udp-bind (%gf-resolve 'gambit/fiber#fiber-udp-bind))
     (set! %gf:fiber-udp-socket-port (%gf-resolve 'gambit/fiber#fiber-udp-socket-port))
     (set! %gf:fiber-udp-socket-closed? (%gf-resolve 'gambit/fiber#fiber-udp-socket-closed?))
+    (set! %gf:fiber-udp-connect! (%gf-resolve 'gambit/fiber#fiber-udp-connect!))
     (set! %gf:fiber-udp-send-to! (%gf-resolve 'gambit/fiber#fiber-udp-send-to!))
+    (set! %gf:fiber-udp-send! (%gf-resolve 'gambit/fiber#fiber-udp-send!))
     (set! %gf:fiber-udp-recv-from! (%gf-resolve 'gambit/fiber#fiber-udp-recv-from!))
+    (set! %gf:fiber-udp-recv! (%gf-resolve 'gambit/fiber#fiber-udp-recv!))
     (set! %gf:fiber-udp-close! (%gf-resolve 'gambit/fiber#fiber-udp-close!))
     (set! %gf:with-fiber-udp-socket (%gf-resolve 'gambit/fiber#with-fiber-udp-socket))
     (set! %gf:fiber-unix-listener? (%gf-resolve 'gambit/fiber#fiber-unix-listener?))
@@ -303,6 +320,7 @@
     (set! %gf:fiber-unix-write-all! (%gf-resolve 'gambit/fiber#fiber-unix-write-all!))
     (set! %gf:fiber-unix-writev! (%gf-resolve 'gambit/fiber#fiber-unix-writev!))
     (set! %gf:fiber-unix-close! (%gf-resolve 'gambit/fiber#fiber-unix-close!))
+    (set! %gf:fiber-unix-shutdown! (%gf-resolve 'gambit/fiber#fiber-unix-shutdown!))
     (set! %gf:with-fiber-unix-listener (%gf-resolve 'gambit/fiber#with-fiber-unix-listener))
     (set! %gf:with-fiber-unix-stream (%gf-resolve 'gambit/fiber#with-fiber-unix-stream))
     (set! %fiber-loaded? #t))
@@ -391,6 +409,8 @@
 (def (fiber-tcp-writev! s bufs (timeout-secs #f) (timeout-val #f))
   (%gf:fiber-tcp-writev! s bufs timeout-secs timeout-val))
 (def (fiber-tcp-close! s) (%gf:fiber-tcp-close! s))
+(def (fiber-tcp-shutdown! s (how 'write)) (%gf:fiber-tcp-shutdown! s how))
+(def (fiber-tcp-set-nodelay! s flag) (%gf:fiber-tcp-set-nodelay! s flag))
 (def (fiber-tcp-listener-close! l) (%gf:fiber-tcp-listener-close! l))
 (def (with-fiber-tcp-listener host port proc (backlog 128))
   (%gf:with-fiber-tcp-listener host port proc backlog))
@@ -399,10 +419,15 @@
 (def (fiber-udp-bind host port) (%gf:fiber-udp-bind host port))
 (def (fiber-udp-socket-port s) (%gf:fiber-udp-socket-port s))
 (def (fiber-udp-socket-closed? s) (%gf:fiber-udp-socket-closed? s))
+(def (fiber-udp-connect! s host port) (%gf:fiber-udp-connect! s host port))
 (def (fiber-udp-send-to! s u8 host port (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
   (%gf:fiber-udp-send-to! s u8 host port start end timeout-secs timeout-val))
+(def (fiber-udp-send! s u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-udp-send! s u8 start end timeout-secs timeout-val))
 (def (fiber-udp-recv-from! s u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
   (%gf:fiber-udp-recv-from! s u8 start end timeout-secs timeout-val))
+(def (fiber-udp-recv! s u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-udp-recv! s u8 start end timeout-secs timeout-val))
 (def (fiber-udp-close! s) (%gf:fiber-udp-close! s))
 (def (with-fiber-udp-socket host port proc) (%gf:with-fiber-udp-socket host port proc))
 (def (fiber-unix-listener? x) (and %fiber-loaded? (%gf:fiber-unix-listener? x)))
@@ -429,6 +454,7 @@
 (def (fiber-unix-writev! s bufs (timeout-secs #f) (timeout-val #f))
   (%gf:fiber-unix-writev! s bufs timeout-secs timeout-val))
 (def (fiber-unix-close! s) (%gf:fiber-unix-close! s))
+(def (fiber-unix-shutdown! s (how 'write)) (%gf:fiber-unix-shutdown! s how))
 (def (with-fiber-unix-listener path proc (backlog 128))
   (%gf:with-fiber-unix-listener path proc backlog))
 (def (with-fiber-unix-stream s proc) (%gf:with-fiber-unix-stream s proc))
