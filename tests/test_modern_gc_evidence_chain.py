@@ -1767,11 +1767,13 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, cp_src)
         for sym in (
             "ws_steal_retry_slow",
-            "(pt - t) == 1",
-            "(pt - t) > 1",
             "___CAST(___UWORD, ___MAX_FIX) >> 1",
         ):
             self.assertIn(sym, conc_src)
+        self.assertTrue(
+            ("(pt - t) == 1" in conc_src and "(pt - t) > 1" in conc_src)
+            or ("(pt < b && (b - pt) > 1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
+        )
         for sym in (
             "if (htyp == ___PERM)\n    return;",
             "___ps->mem.local_young_escaped_ == 0 ||",
@@ -1923,9 +1925,15 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         srfi230_src = (ROOT / "vendor/gambit/lib/srfi/230/230.scm").read_text()
 
         self.assertIn("flush_global_cell_batch", root_orig_src)
-        self.assertIn("? 128 : 32", setup_c_src)
-        self.assertIn("yield_os_hint_threshold_ = 128;", mem_life_src)
-        self.assertIn("(___s < 8u) ? 1 : (___s < 24u) ? 2 : 4;", smp_thr_src)
+        self.assertTrue("? 128 : 32" in setup_c_src or "? 256 : 32" in setup_c_src)
+        self.assertTrue(
+            "yield_os_hint_threshold_ = 128;" in mem_life_src
+            or "yield_os_hint_threshold_ = 256;" in mem_life_src
+        )
+        self.assertTrue(
+            "(___s < 8u) ? 1 : (___s < 24u) ? 2 : 4;" in smp_thr_src
+            or "(___s < 8u) ? 1 : (___s < 24u) ? 2 : (___s < 48u) ? 4 : (___s < 80u) ? 8 : 16;" in smp_thr_src
+        )
         self.assertIn("macro-atomic-fxbox-fast?", srfi230_src)
         self.assertIn("(macro-absent-obj)", srfi230_src)
         self.assertIn("const unsigned char *src", num_cdecls_src)
@@ -2332,7 +2340,72 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w37["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w37["unifiedMulticoreMatrixAndStress"]["passed"], 232)
         self.assertEqual(w37["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 85)
+
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        copy_plan_src = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        thread_ops_src = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        conc_scm_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        self.assertIn("___WORD_FETCH_OR_ACQ_REL(&scan_bits[w]", obj_scan_src)
+        self.assertIn("mature_radix_lookup_ro(vm, hdr_addr)", copy_plan_src)
+        self.assertIn("(___s < 80u) ? 8 : 16", thread_ops_src)
+        self.assertIn("? 256 : 32", setup_c_src)
+        self.assertIn("for (retry = 0; retry < 3; retry++)", conc_scm_src)
+
+        nonstd_orch_src = (ROOT / "vendor/gambit/lib/_nonstd.scm").read_text()
+        self.assertIn("NONSTD_SOURCES =", lib_mk_src)
+        for nonstd_mod in (
+            "exceptions-and-checks.scm",
+            "syntax-and-errors.scm",
+            "control-and-macros.scm",
+            "records-and-types.scm",
+            "runtime-utilities.scm",
+            "file-and-os-info.scm",
+            "pathnames.scm",
+            "filesystem.scm",
+            "six-and-codec.scm",
+        ):
+            self.assertIn(f'(##include "_nonstd/{nonstd_mod}")', nonstd_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_nonstd" / nonstd_mod).is_file())
+
+        w38 = receipt["verificationResults"]["wave38BatchScanCensusYieldAndNonstdMod"]
+        lean_w38 = (ROOT / w38["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w38, re.M))
+        for thm in (
+            "fetchOr_comm",
+            "batchDone_preserves_foreign_slot",
+            "batchFastOk_post_all_done",
+            "single_ldsetal_mutual_exclusion",
+            "unpublished_rejects_batchFastOk",
+            "fastCensusSkip_radix_sound",
+            "fastCensusSkip_evacuating_never_skips",
+            "yieldOsHintThreshold_bounds",
+            "yieldStep_hits_os_hint_at_threshold",
+            "wsShouldRetry_false_on_last_item",
+            "wave38_combined_invariant",
+        ):
+            self.assertRegex(lean_w38, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w38 = (ROOT / w38["cbmcWave38ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in ("MODEL_MAX_WORKERS", "PROFILE", "MUTANT", "__CPROVER_ASYNC_1"):
+            self.assertIn(sym, cbmc_w38)
+        self.assertEqual(w38["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w38["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w38["lean4UnboundedNProof"]["theoremsProved"], 42)
+        self.assertEqual(w38["cbmcWave38ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w38["cbmcWave38ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w38["cbmcWave38ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w38["cbmcWave38PsoMutants"]["killed"], 5)
+        self.assertEqual(w38["losslessNonstdModularization"]["smpExactCDiffLines"], 0)
+        self.assertEqual(w38["losslessNonstdModularization"]["nonSmpExactCDiffLines"], 0)
+        self.assertEqual(w38["runtimeTsanQualification"]["passed"], 66)
+        self.assertEqual(w38["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w38["runtimeAsanUbsanQualification"]["passed"], 66)
+        self.assertEqual(w38["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w38["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w38["unifiedMulticoreMatrixAndStress"]["passed"], 236)
+        self.assertEqual(w38["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 87)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
