@@ -1298,6 +1298,44 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - *CPU-Efficiency Wins vs Rust Tokio*: =ht_async_tcp_stream= (*600.7 vs 650.1 ms/GiB*), =ht_async_tcp_select_mux= (*9.3 vs 13.7 us/op*, P99 *0.91x*), =ht_spawn_blocking_4k= (*8.7 vs 29.9 us/op*), =ht_abort_cancel_sleep= (*14.3 vs 35.5 us/op*).
 - *Next-Milestone Priority (Program P22)*: Attack the two remaining tail-latency & scheduler floors (=ht_select_4ch_fanin= =0.48x=, P99 =8.23x=; =ht_effect_pingpong= =0.51x=, P99 =3.70x=; =ht_fiber_fanout_100k= P99 =3.59x= -> bring Dual-Compliance past 50% and Overall Geomean past =1.00x=).
 
+* 131. Program P22 / Stage M70 / Phase C123 — =modern-c= =2f4c7629= Sync, Lock-Free Single-Select-Waiter (=sel-rxf=) & Local-Work-Guarded Select Pre-Park Yield
+
+** Runtime Sync (=origin/modern-c= =2f4c7629=) & Implementation
+
+- *Full Runtime & Module Sync to =origin/modern-c= =2f4c7629=*: Synced the benchmark build tree and overlay to upstream =2f4c7629= (pulling in leaf SATB/WB barriers, DM4 mature-to-mature write-barrier bypass, SMP =STACK_PARKED= rest-chain refusal fix, parallel GC copy-reservations, and modular =_repl=/=_eval=/=_io=), rebuilt =lib=, =gsi=, =gsc=, and all builtin modules (=gambit/fiber=, =gambit/concurrent=, =gambit/effect=, =gambit/list=, =srfi/226=, =srfi/230=), and recompiled =gambit_fiber_bench.o1=.
+- *Lock-Free Single-Select-Waiter =sel-rxf= Slot & Fused C 4-Arm Select Park/Wake/Unreg* (=_internal#.scm=, =channel-ring.scm=, =channel.scm=, =select.scm=):
+  - Extended =ch.rx-waiters= from a 2-word vector =(vector 0 #f)= to a 3-word vector =(vector 0 #f #f)= (same 32-byte cache line, zero extra heap objects: word 0 = slow waiter count, word 1 = =rxf= direct receiver fast slot, word 2 = =sel-rxf= lock-free single-select-waiter fast slot).
+  - Added single-C-block =%select-ch4-park-and-pop-c!= + =%select-ch4-unreg-c!= + =%select-ch4-fast-park-cont!= representing a 2..4-arm bounded-channel select waiter as a single 3-word vector =#(state fk armed-mask)= (replacing 10 spinlocks + 6 heap allocations + 8 =ch.tail= CAS operations per select park/wake/unregister with 0 spinlocks and an inline LIFO zero-hop =___try_return_oneshot_fiber_cont= switch).
+  - Added inline =sel-rxf= wakeup directly inside =%ch-send-fast-c!= (claiming =rx-waiters[2]= via atomic CAS, executing the 4-state =0->3= / =1->2= transition, and placing woken =fk= directly into =ctx.lifo= with zero spinlocks and zero Scheme slow-path bounce), plus full =sel-rxf= Dekker re-check on locked =rx_wait= clear (=channel-ring.scm=, =select.scm=) and =sel-rxf= drain on =fiber-channel-close!= (=channel.scm=).
+- *Local-Work-Guarded Pre-Park Select Yield & Single-Worker Zero-Spin* (=select.scm=):
+  - Clamped =%select-poll-ch4-c!= spin count to =0= when =num_workers <= 1= or =ctx.lifo != #f= (preventing useless C-side =yield= spins while a local producer sits in the private LIFO slot).
+  - Added a local-work-guarded single =(fiber-yield)= at entry to =%select-wait-ch4!= (firing only when =ctx.lifo != #f= or =ctx.dq= is non-empty, followed by an immediate =spins=0= re-poll) so locally spawned fan-in producers complete in a single zero-graft burst before any multi-channel registration occurs, while true remote waits skip the yield at zero overhead and enter lock-free =sel-rxf=.
+- *Causal Ablation (P22.0 -> P22.1 -> P22.2)*:
+  - Controlled same-load round-robin cross-validation proved that reducing =pause-limit= (=48->12= non-I/O, =4->2= I/O) and adding unthrottled =%parker-wake-n! sched 2= in =%worker-try-steal= traded CPU polling for OS wakeup waiting (=ht_fiber_fanout_100k= =0.78x=, P99 =3,974->8,095us=; =ht_async_pipe_pingpong= =0.62x=; =ht_async_bidir_copy= =0.96x [0.93, 0.97]=), directly validating the CPU-vs-waiting separation hypothesis.
+  - Reverting =scheduler.scm=, =spawn.scm=, and =channel-recv.scm= back to exact P21 and shipping purely the formally verified lock-free =sel-rxf= + local-work-guarded select yield (=P22.2=, 4 owned fiber files) eliminated every regression while delivering up to *3.03x* speedup on =ht_select_4ch_fanin=.
+
+** Formal Verification (3-Layer Proof Stack — Lock-Free =sel-rxf= & Steal-Fanout)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_lockfree_select_and_steal_fanout_smp.qnt=): *10,000 samples / 25 steps: 0 violations* on =invAll= (=invAtMostOnceWake=, =invNoLostSelectWakeup=, =invNoLostSelectWakeup1=, =invRxWaitBitSound=, =invCleanUnreg=, =invNoLostCarrierWake=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberLockfreeSelectStealFanoutProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* (5 theorems covering 4-state atomic lifecycle, Dekker =rx_wait= clear preservation, and fan-out wakeup bounds).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_lockfree_select_steal_fanout_pso.c=): *VERIFICATION SUCCESSFUL (0 of 116 failed)* + *6/6 targeted bug-injection mutants caught (rc=10)* (=MUTANT=1..6=).
+
+** Verification & Scientific v2 Evidence (Host Load 78.44 -> 62.18, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: =HYGIENE_ERRORS=0=; Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *=UNBOUND_COUNT=0=*; *15/15 PASS* on final =P22.2= (=p22_targeted= =p=1,4,12=, =fiber/test.scm= =p=1,4,12= + 5x =p=12= stress, =srfi/226=, =gambit/concurrent=, =gambit/effect=, =srfi/230=) plus *4/4 PASS* Gerbil =control-test.ss= (=p=1,4,12=) & Kontinuum =c51-c52= (=p=12=).
+- *Controlled Same-Load Round-Robin Cross-Validation (=P21@2f4c7629 vs P22.2 vs Tokio=)*:
+  - *=ht_select_4ch_fanin= scaling sweep*:
+    - =p=1=: =1.65M -> 5.79M ops/s= (*3.03x vs P21*, *1.57x vs Tokio!*), P99 *=1,790 -> 54us (-97% / 33x)*, $C_{\mathrm{op}}$ *=0.24 -> 0.17 us/op (-29%)*.
+    - =p=8=: =3.43M -> 6.04M ops/s= (*1.76x vs P21*), P99 *=4,024 -> 1,467us (-64%)*, $C_{\mathrm{op}}$ *=0.45 -> 0.41 us/op*.
+    - =p=12=: =5.45M -> 7.79M ops/s= (*1.34x vs P21*), $C_{\mathrm{op}}$ *=0.47 -> 0.45 us/op*.
+  - *Core non-regression (=p=12=)*: =ht_effect_pingpong= *1.74x* ($C_{\mathrm{op}}$ *0.60 -> 0.53 us*), =ht_fiber_fanout_100k= *1.49x* (=1.11x vs Tokio=, $C_{\mathrm{op}}$ *3.17 -> 2.10 us*), =ht_async_tcp_echo= *1.07x*.
+- *Full 18-Workload + 4TS Matrix (on synced =2f4c7629=)*:
+  - *Async I/O Geomean*: *=0.887x (ALL-TIME HIGH; +28.7% over P18 =0.689x=)*; *Overall Geomean*: *=0.870x=* (at extreme host load =78.4 -> 62.2=); *Sync Geomean*: *=1.503x=*.
+  - *Strict Dual-Compliance (=G >= R= and =G_P99 <= 1.00x R_P99=)*: *3/18 (16.7%)* at load 78 (=ht_async_ipv6_tcp_echo 1.23x / 0.58x=, =ht_async_dns_resolve 1.65x / 0.24x=, =ht_abort_cancel_sleep 3.15x / 0.32x=); *5/18 (27.8%)* on synced =2f4c7629= at load 29.
+  - *4TS Adversarial & Scaling*: =ht_abort_stages= *2.62x* full-cleanup ops/s (=call 0/1us, stop 0/2us, cleanup 0/5us= vs Tokio =1/4.2us, 9.9/70.1us, 5.2/31.1us=); =ht_async_tcp_stream= =p=12= reaches *=0.99x=* (=2,577 vs 2,589 MB/s=, P99 =4,999 vs 5,118us=); =ht_spawn_blocking_4k= weight sweep =0us: 1.31x, 10us: 0.38x, 100us: 1.25x, 500us: 0.75x=.
+- *Next-Milestone Priority (Program P23)*: Attack the two remaining multi-core scaling floors exposed by =p=1..12= profiling: (1) =ht_effect_pingpong= (=p=12= carrier stacking / cross-core ping-pong tail, =0.52x=) and =ht_async_pipe_pingpong= (=p=1->12= $C_{\mathrm{op}}$ scaling =4.39 -> 28.3 us/op= vs Tokio =6.7 us/op=), and (2) =ht_spawn_blocking_w10us= (=0.38x= crossover regime).
+
+
 
 
 
