@@ -421,5 +421,73 @@
   (check "gerbil-connected-udp-send-recv" conn-udp-ok?)
   (check "gerbil-tcp-halfclose-and-nodelay" halfclose-ok?))
 
+;; 9. Managed Pipe Streams + Full-Duplex `fiber-tcp-split` + `SO_REUSEPORT` inside Gerbil-SMP
+(let ((pipe-ok? #f)
+      (split-ok? #f))
+  (fiber-run
+   (lambda ()
+     ;; Managed pipe streams with readv/writev
+     (let-values (((pr pw) (fiber-pipe-streams)))
+       (with-fiber-fd-stream
+        pr
+        (lambda (r)
+          (with-fiber-fd-stream
+           pw
+           (lambda (w2)
+             (let ((tx (vector (u8vector 10 20) (u8vector 30 40 50)))
+                   (rx (vector (make-u8vector 2 0) (make-u8vector 3 0))))
+               (fiber-with-nursery
+                (lambda (fn)
+                  (let ((rt (fiber-async (lambda () (fiber-fd-stream-readv! r rx 5.0 'to)) fn)))
+                    (fiber-fd-stream-writev! w2 tx 5.0 'to)
+                    (set! pipe-ok? (and (= (fiber-await rt) 5) (equal? tx rx))))))))))))
+     ;; Full-duplex TCP split + SO_REUSEPORT multi-listener on same port
+     (with-fiber-tcp-listener
+      "127.0.0.1" 0
+      (lambda (ln1)
+        (let ((port (fiber-tcp-listener-port ln1))
+              (reuse-ok? #f))
+          (with-fiber-tcp-listener
+           "127.0.0.1" port
+           (lambda (ln2)
+             (set! reuse-ok? (= (fiber-tcp-listener-port ln2) port)))
+           128 #t)
+          (fiber-with-nursery
+           (lambda (fn)
+             (let ((srv (fiber-async
+                         (lambda ()
+                           (with-fiber-tcp-stream
+                            (fiber-tcp-accept! ln1)
+                            (lambda (s)
+                              (let ((b (make-u8vector 8 0)))
+                                (let lp ((tot 0))
+                                  (let ((n (fiber-tcp-read! s b tot 8)))
+                                    (if (> n 0)
+                                      (lp (+ tot n))
+                                      (begin
+                                        (fiber-tcp-write-all! s (u8vector 83 80) 0 2 5.0 'to)
+                                        (= tot 4)))))))))
+                         fn)))
+               (let-values (((rd wr) (fiber-tcp-split (fiber-tcp-connect! "127.0.0.1" port))))
+                 (with-fiber-stream-reader
+                  rd
+                  (lambda (r)
+                    (with-fiber-stream-writer
+                     wr
+                     (lambda (w2)
+                       (fiber-stream-write-all! w2 (u8vector 1 2 3 4) 0 4 5.0 'to)))
+                    (fiber-stream-writer-close! wr)
+                    (let ((rep (make-u8vector 2 0)))
+                      (let ((n (fiber-stream-read-exact! r rep 0 2 5.0 'to)))
+                        (set! split-ok?
+                          (and reuse-ok?
+                               (= n 2)
+                               (equal? rep (u8vector 83 80))
+                               (fiber-await srv)))))))))))))
+      128 #t))
+   workers: 4)
+  (check "gerbil-managed-pipe-streams-readv" pipe-ok?)
+  (check "gerbil-tcp-split-and-reuseport" split-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))

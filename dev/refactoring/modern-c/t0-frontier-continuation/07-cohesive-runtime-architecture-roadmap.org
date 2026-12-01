@@ -1003,6 +1003,50 @@ Guided directly by the Program P12 16-workload Tokio benchmark hotspot analysis,
   - *Algebraic Effects*: *=effect_tail_resumptive=* *87.52 Mops/s*, *=lexa_cap_tail=* *156.38 Mops/s*, *=gerbil_tail_resumptive=* *55.82 Mops/s*, *=gerbil_cap_tail=* *129.72 Mops/s*.
   - *Next-Milestone Leverage Point (Program P14)*: Zero-allocation FD/pipe =fiber-select= endpoint (=fiber-pipe-reader= / =fiber-fd-stream=), =SO_REUSEPORT= multi-listener scaling + =fiber-tcp-split= / =fiber-unix-split= ergonomic full-duplex reader/writer halves, and in-place caller-buffer async =fiber-tcp-read-select!= eliminating =subu8vector= copy on high-rate select muxing.
 
+* Section 123: Program P14 / Stage M62 / Phase C115 — Managed =fiber-fd-stream= / =fiber-pipe-streams= (18th =select= Endpoint), Zero-=dup= Refcounted Full-Duplex =fiber-tcp/unix-split= (19th =select= Endpoint) & =SO_REUSEPORT=
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Program P14 closes the remaining Tokio ergonomic & multi-core server gaps with *zero code duplication* and *zero extra OS FD pressure*:
+1. *Managed Async Pipe/FD Stream (=fiber-fd-stream= / =fiber-pipe-streams=, 18th =fiber-select= Endpoint)*: Raw integer FDs from =fiber-pipe= lacked a =closed= lifecycle guard and could not participate in =fiber-select=. Adding =fiber-fd-stream= in =io/fd.scm= delegates 100% of =read!/write!/read-exact!/write-all!/readv!/writev!/try-read-chunk!= to =io/stream.scm=, pre-arms directional =EV_CLEAR=/=EPOLLET= masks (='read= -> 1, ='write= -> 2, ='both= -> 3 to avoid spurious write events on read-only pipes), and integrates directly into zero-syscall edge-epoch Dekker =fiber-select=.
+2. *Zero-=dup(2)= Refcounted Full-Duplex Stream Split (=fiber-tcp-split= / =fiber-unix-split=, 19th =fiber-select= Endpoint, G1/G3)*: Rather than calling =dup(2)= (which doubles kernel FD slots and kqueue filters), =fiber-stream-reader= and =fiber-stream-writer= share the underlying OS FD, the parent =fd-closed= atom, and an atomic =refs= counter (=2 -> 1 -> 0=). Adversarial reflection proved that calling =fetch_sub(refs, 1)= *before* =shutdown= creates a lethal FD-recycle ABA race; our protocol enforces: (a) single-winner per-half CAS (=half-closed: 0 -> 1=, making duplicate closes strict no-ops), (b) stripe-locked =%io-shutdown-fd!(SHUT_RD / SHUT_WR)= strictly *before* =%fxatom-sub-seq!(refs, 1)=, and (c) only the last surviving half (=prev == 1=) CASes =fd-closed: 0 -> 1= and closes the OS FD once.
+3. *Portable =SO_REUSEPORT= Multi-Listener Scaling*: Extended =fiber-tcp-listen=, =with-fiber-tcp-listener=, =fiber-udp-bind=, and =with-fiber-udp-socket= with optional =reuseport?= guarded by =#ifdef SO_REUSEPORT= in C (verified live on Darwin macOS where kernel load-balancing routed connects across co-bound listeners on the exact same port!).
+
+** Runtime Implementation (12 Files in =lib/gambit/fiber/= + Upgraded 22/22 Gerbil-SMP Bridge)
+
+1. *=io/c-ffi.scm=*: Added portable =#ifdef SO_REUSEPORT= support to =%io-c-tcp-listen= and =%io-c-udp-bind=.
+2. *=io/stream.scm=*: Added =fiber-stream-reader=, =fiber-stream-writer=, =%io-split-stream=, refcounted =close!= / =shutdown!= / =read*/write*/readv/writev= / =with-fiber-stream-reader/writer= (17 public APIs).
+3. *=io/fd.scm=*: Added =fiber-fd-stream=, =make-fiber-fd-stream=, =fiber-pipe-streams=, =read*/write*/readv/writev= / =close!= / =with-fiber-fd-stream= (13 public APIs).
+4. *=io/tcp.scm=, =io/udp.scm=, =io/unix.scm=, =fiber.scm=*: Wired =fiber-tcp-split=, =fiber-unix-split=, optional =reuseport?=, and ordered =io/stream.scm= before =io/fd.scm=.
+5. *=select.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=, =test/io.scm=*: Expanded zero-syscall edge-epoch Dekker =fiber-select= from 17 -> *19 selectable endpoints* (=fiber-fd-stream= & =fiber-stream-reader=), exported all 30 new public APIs, and added Section 11 unit tests.
+6. *Gerbil-SMP Bridge*: Exposed all 30 new APIs + =reuseport?= in =dev/refactoring/modern-c/bridges/gerbil-fiber-bridge.ss= and expanded =dev/refactoring/modern-c/tests/gerbil-gambit-fiber-bridge-test.ss= from *20 -> 22 tests*.
+
+** Formal Verification (3-Layer Proof Stack — Zero-=dup= Split Refcount & FD-Recycle ABA Immunity)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_split_refcount_smp.qnt=):
+  - *2/2* deterministic tests passing (=46ms=): =writerClosePreservesActiveReaderTest= and =concurrentHalfCloseInterleavedTest=.
+  - *10,000* random traces (=248ms=, =40,323 traces/s=): *0 invariant violations* on =allInv= (=singleOsCloseInv=, =noPrematureCloseInv=, =noFdLeakInv=, =refCountExactInv=, =noStaleAbaInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoSplitRefcountRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =init_split_inv=, =rd_close_cas_preserves_inv=, =rd_shutdown_preserves_inv=, =rd_drop_ref_preserves_inv=, =wr_close_cas_preserves_inv=, =wr_shutdown_preserves_inv=, =wr_drop_ref_preserves_inv=, =no_premature_close_while_reader_open=, and =both_halves_done_closes_once=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-split-refcount-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 40 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_DEC_REF_BEFORE_SHUTDOWN=, =MUTANT_CLOSE_WITHOUT_REFCOUNT=, =MUTANT_NO_HALF_CAS=, =MUTANT_LAST_HALF_FORGETS_CLOSE=, and =MUTANT_DOUBLE_OS_CLOSE=.
+
+** Verification & 16-Workload 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene & paren audits*: *0 hits* / *0 errors* across all 11 modified files.
+- *Dual-target builds*: Official =##build-module= C and JS built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (Section 11 =fiber-pipe-streams=, =fiber-tcp-split=, =fiber-unix-split=, =SO_REUSEPORT=, 19-endpoint =select=): *3,593 / 3,593 PASS* at =p=1= (=17.05s=), *3,592 / 3,592 PASS* at =p=4= (=10.49s=), *3,593 / 3,593 PASS* at =p=12= (=4.66s=).
+- *6-suite SMP matrix*: *96/96 PASS*; *Adversarial =p=12= stress*: *80/80 PASS* (40/40 instrumented + 40/40 direct =test/test.scm=).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=3.76s=), =p=4= (=3.47s=), =p=12= (=3.53s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=0.71s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *22/22 PASS* at =p=1= (=1.29s=), =p=4= (=0.90s=), =p=12= (=0.95s=).
+- *Full 16-Workload 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Host Load 28.98 -> 45.41)*:
+  - *=ht_async_udp_echo=*: *0.87x* Rust Tokio (*32,110* vs *37,074*, RSS *52.4 MiB* vs *67.7 MiB* = *23% lower RSS*).
+  - *=ht_async_tcp_fanout_128=*: *0.89x* Rust Tokio (*79,915* vs *89,856*).
+  - *=ht_generator_stream=*: *43.93 Mops/s* (*1.56x FASTER*, P50 =14us= vs =53.3us=); *=ht_effect_pingpong=*: *6.46 Mops/s* (*1.00x* parity, P99 =778us= *3.25x lower* than Rust =2530.9us=).
+  - *=ht_spawn_blocking_4k=*: *296,790 ops/s* (*3.88x FASTER*); *=ht_abort_cancel_sleep=*: *97,752 ops/s* (*22.77x FASTER*, P50 =2us=, P99 =7us= vs Rust =1800us=); *=lexa_cap_tail=*: *161.26 Mops/s*; *=effect_tail_resumptive=*: *83.51 Mops/s*.
+  - *Next-Milestone Leverage Point (Program P15)*: High-throughput buffered async I/O (=fiber-buf-reader= / =fiber-buf-writer= + =read-line!= / =read-until!=, matching Tokio =tokio::io::BufReader=/=BufWriter=) & zero-copy caller-buffer =fiber-io-copy!= (matching =tokio::io::copy= / =copy_bidirectional=) built cleanly as a new =io/buf.scm= module inside the 10-file =lib/gambit/fiber/io/= directory!
+
+
 
 
 

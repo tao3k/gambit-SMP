@@ -67,9 +67,37 @@
   fiber-current-cancel-token
   fiber-cancelled?
   fiber-check-cancelled!
-  ;; Blocking offload & native Async Networking (TCP, UDP, Unix Domain Sockets)
+  ;; Blocking offload & native Async Networking (TCP, UDP, Unix Domain Sockets, Pipe/Split)
   fiber-spawn-blocking
   fiber-blocking-call
+  fiber-fd-stream?
+  make-fiber-fd-stream
+  fiber-pipe-streams
+  fiber-fd-stream-fd
+  fiber-fd-stream-closed?
+  fiber-fd-stream-close!
+  fiber-fd-stream-read!
+  fiber-fd-stream-read-exact!
+  fiber-fd-stream-readv!
+  fiber-fd-stream-write!
+  fiber-fd-stream-write-all!
+  fiber-fd-stream-writev!
+  with-fiber-fd-stream
+  fiber-stream-reader?
+  fiber-stream-writer?
+  fiber-stream-reader-closed?
+  fiber-stream-reader-close!
+  fiber-stream-read!
+  fiber-stream-read-exact!
+  fiber-stream-readv!
+  with-fiber-stream-reader
+  fiber-stream-writer-closed?
+  fiber-stream-writer-shutdown!
+  fiber-stream-writer-close!
+  fiber-stream-write!
+  fiber-stream-write-all!
+  fiber-stream-writev!
+  with-fiber-stream-writer
   fiber-tcp-listen
   fiber-tcp-listener-port
   fiber-tcp-accept!
@@ -82,6 +110,7 @@
   fiber-tcp-close!
   fiber-tcp-shutdown!
   fiber-tcp-set-nodelay!
+  fiber-tcp-split
   fiber-tcp-listener-close!
   with-fiber-tcp-listener
   with-fiber-tcp-stream
@@ -113,6 +142,7 @@
   fiber-unix-writev!
   fiber-unix-close!
   fiber-unix-shutdown!
+  fiber-unix-split
   with-fiber-unix-listener
   with-fiber-unix-stream
   ;; Verified Bidirectional Gerbil-SMP <-> Fiber Bridge Primitives
@@ -175,6 +205,36 @@
 (def %gf:fiber-check-cancelled! #f)
 (def %gf:fiber-spawn-blocking #f)
 (def %gf:fiber-blocking-call #f)
+(def %gf:fiber-fd-stream? #f)
+(def %gf:make-fiber-fd-stream #f)
+(def %gf:fiber-pipe-streams #f)
+(def %gf:fiber-fd-stream-fd #f)
+(def %gf:fiber-fd-stream-closed? #f)
+(def %gf:fiber-fd-stream-close! #f)
+(def %gf:fiber-fd-stream-read! #f)
+(def %gf:fiber-fd-stream-read-exact! #f)
+(def %gf:fiber-fd-stream-readv! #f)
+(def %gf:fiber-fd-stream-write! #f)
+(def %gf:fiber-fd-stream-write-all! #f)
+(def %gf:fiber-fd-stream-writev! #f)
+(def %gf:with-fiber-fd-stream #f)
+(def %gf:fiber-stream-reader? #f)
+(def %gf:fiber-stream-writer? #f)
+(def %gf:fiber-stream-reader-closed? #f)
+(def %gf:fiber-stream-reader-close! #f)
+(def %gf:fiber-stream-read! #f)
+(def %gf:fiber-stream-read-exact! #f)
+(def %gf:fiber-stream-readv! #f)
+(def %gf:with-fiber-stream-reader #f)
+(def %gf:fiber-stream-writer-closed? #f)
+(def %gf:fiber-stream-writer-shutdown! #f)
+(def %gf:fiber-stream-writer-close! #f)
+(def %gf:fiber-stream-write! #f)
+(def %gf:fiber-stream-write-all! #f)
+(def %gf:fiber-stream-writev! #f)
+(def %gf:with-fiber-stream-writer #f)
+(def %gf:fiber-tcp-split #f)
+(def %gf:fiber-unix-split #f)
 (def %gf:fiber-tcp-listen #f)
 (def %gf:fiber-tcp-listener-port #f)
 (def %gf:fiber-tcp-accept! #f)
@@ -278,6 +338,36 @@
     (set! %gf:fiber-check-cancelled! (%gf-resolve 'gambit/fiber#fiber-check-cancelled!))
     (set! %gf:fiber-spawn-blocking (%gf-resolve 'gambit/fiber#fiber-spawn-blocking))
     (set! %gf:fiber-blocking-call (%gf-resolve 'gambit/fiber#fiber-blocking-call))
+    (set! %gf:fiber-fd-stream? (%gf-resolve 'gambit/fiber#fiber-fd-stream?))
+    (set! %gf:make-fiber-fd-stream (%gf-resolve 'gambit/fiber#make-fiber-fd-stream))
+    (set! %gf:fiber-pipe-streams (%gf-resolve 'gambit/fiber#fiber-pipe-streams))
+    (set! %gf:fiber-fd-stream-fd (%gf-resolve 'gambit/fiber#fiber-fd-stream-fd))
+    (set! %gf:fiber-fd-stream-closed? (%gf-resolve 'gambit/fiber#fiber-fd-stream-closed?))
+    (set! %gf:fiber-fd-stream-close! (%gf-resolve 'gambit/fiber#fiber-fd-stream-close!))
+    (set! %gf:fiber-fd-stream-read! (%gf-resolve 'gambit/fiber#fiber-fd-stream-read!))
+    (set! %gf:fiber-fd-stream-read-exact! (%gf-resolve 'gambit/fiber#fiber-fd-stream-read-exact!))
+    (set! %gf:fiber-fd-stream-readv! (%gf-resolve 'gambit/fiber#fiber-fd-stream-readv!))
+    (set! %gf:fiber-fd-stream-write! (%gf-resolve 'gambit/fiber#fiber-fd-stream-write!))
+    (set! %gf:fiber-fd-stream-write-all! (%gf-resolve 'gambit/fiber#fiber-fd-stream-write-all!))
+    (set! %gf:fiber-fd-stream-writev! (%gf-resolve 'gambit/fiber#fiber-fd-stream-writev!))
+    (set! %gf:with-fiber-fd-stream (%gf-resolve 'gambit/fiber#with-fiber-fd-stream))
+    (set! %gf:fiber-stream-reader? (%gf-resolve 'gambit/fiber#fiber-stream-reader?))
+    (set! %gf:fiber-stream-writer? (%gf-resolve 'gambit/fiber#fiber-stream-writer?))
+    (set! %gf:fiber-stream-reader-closed? (%gf-resolve 'gambit/fiber#fiber-stream-reader-closed?))
+    (set! %gf:fiber-stream-reader-close! (%gf-resolve 'gambit/fiber#fiber-stream-reader-close!))
+    (set! %gf:fiber-stream-read! (%gf-resolve 'gambit/fiber#fiber-stream-read!))
+    (set! %gf:fiber-stream-read-exact! (%gf-resolve 'gambit/fiber#fiber-stream-read-exact!))
+    (set! %gf:fiber-stream-readv! (%gf-resolve 'gambit/fiber#fiber-stream-readv!))
+    (set! %gf:with-fiber-stream-reader (%gf-resolve 'gambit/fiber#with-fiber-stream-reader))
+    (set! %gf:fiber-stream-writer-closed? (%gf-resolve 'gambit/fiber#fiber-stream-writer-closed?))
+    (set! %gf:fiber-stream-writer-shutdown! (%gf-resolve 'gambit/fiber#fiber-stream-writer-shutdown!))
+    (set! %gf:fiber-stream-writer-close! (%gf-resolve 'gambit/fiber#fiber-stream-writer-close!))
+    (set! %gf:fiber-stream-write! (%gf-resolve 'gambit/fiber#fiber-stream-write!))
+    (set! %gf:fiber-stream-write-all! (%gf-resolve 'gambit/fiber#fiber-stream-write-all!))
+    (set! %gf:fiber-stream-writev! (%gf-resolve 'gambit/fiber#fiber-stream-writev!))
+    (set! %gf:with-fiber-stream-writer (%gf-resolve 'gambit/fiber#with-fiber-stream-writer))
+    (set! %gf:fiber-tcp-split (%gf-resolve 'gambit/fiber#fiber-tcp-split))
+    (set! %gf:fiber-unix-split (%gf-resolve 'gambit/fiber#fiber-unix-split))
     (set! %gf:fiber-tcp-listen (%gf-resolve 'gambit/fiber#fiber-tcp-listen))
     (set! %gf:fiber-tcp-listener-port (%gf-resolve 'gambit/fiber#fiber-tcp-listener-port))
     (set! %gf:fiber-tcp-accept! (%gf-resolve 'gambit/fiber#fiber-tcp-accept!))
@@ -395,7 +485,50 @@
 (def (fiber-spawn-blocking thunk (nursery #f))
   (if nursery (%gf:fiber-spawn-blocking thunk nursery) (%gf:fiber-spawn-blocking thunk)))
 (def (fiber-blocking-call thunk) (%gf:fiber-blocking-call thunk))
-(def (fiber-tcp-listen host port) (%gf:fiber-tcp-listen host port))
+(def (fiber-fd-stream? x) (and %fiber-loaded? (%gf:fiber-fd-stream? x)))
+(def (make-fiber-fd-stream fd (mode 'both)) (%gf:make-fiber-fd-stream fd mode))
+(def (fiber-pipe-streams) (%gf:fiber-pipe-streams))
+(def (fiber-fd-stream-fd s) (%gf:fiber-fd-stream-fd s))
+(def (fiber-fd-stream-closed? s) (%gf:fiber-fd-stream-closed? s))
+(def (fiber-fd-stream-close! s) (%gf:fiber-fd-stream-close! s))
+(def (fiber-fd-stream-read! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-read! s buf start end timeout-secs timeout-val))
+(def (fiber-fd-stream-read-exact! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-read-exact! s buf start end timeout-secs timeout-val))
+(def (fiber-fd-stream-readv! s bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-readv! s bufs timeout-secs timeout-val))
+(def (fiber-fd-stream-write! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-write! s buf start end timeout-secs timeout-val))
+(def (fiber-fd-stream-write-all! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-write-all! s buf start end timeout-secs timeout-val))
+(def (fiber-fd-stream-writev! s bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-fd-stream-writev! s bufs timeout-secs timeout-val))
+(def (with-fiber-fd-stream s proc) (%gf:with-fiber-fd-stream s proc))
+(def (fiber-stream-reader? x) (and %fiber-loaded? (%gf:fiber-stream-reader? x)))
+(def (fiber-stream-writer? x) (and %fiber-loaded? (%gf:fiber-stream-writer? x)))
+(def (fiber-stream-reader-closed? rd) (%gf:fiber-stream-reader-closed? rd))
+(def (fiber-stream-reader-close! rd) (%gf:fiber-stream-reader-close! rd))
+(def (fiber-stream-read! rd buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-read! rd buf start end timeout-secs timeout-val))
+(def (fiber-stream-read-exact! rd buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-read-exact! rd buf start end timeout-secs timeout-val))
+(def (fiber-stream-readv! rd bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-readv! rd bufs timeout-secs timeout-val))
+(def (with-fiber-stream-reader rd proc) (%gf:with-fiber-stream-reader rd proc))
+(def (fiber-stream-writer-closed? wr) (%gf:fiber-stream-writer-closed? wr))
+(def (fiber-stream-writer-shutdown! wr) (%gf:fiber-stream-writer-shutdown! wr))
+(def (fiber-stream-writer-close! wr) (%gf:fiber-stream-writer-close! wr))
+(def (fiber-stream-write! wr buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-write! wr buf start end timeout-secs timeout-val))
+(def (fiber-stream-write-all! wr buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-write-all! wr buf start end timeout-secs timeout-val))
+(def (fiber-stream-writev! wr bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-stream-writev! wr bufs timeout-secs timeout-val))
+(def (with-fiber-stream-writer wr proc) (%gf:with-fiber-stream-writer wr proc))
+(def (fiber-tcp-split s) (%gf:fiber-tcp-split s))
+(def (fiber-unix-split s) (%gf:fiber-unix-split s))
+(def (fiber-tcp-listen host port (backlog 128) (reuseport? #f))
+  (%gf:fiber-tcp-listen host port backlog reuseport?))
 (def (fiber-tcp-listener-port l) (%gf:fiber-tcp-listener-port l))
 (def (fiber-tcp-accept! l) (%gf:fiber-tcp-accept! l))
 (def (fiber-tcp-connect! host port) (%gf:fiber-tcp-connect! host port))
@@ -412,11 +545,11 @@
 (def (fiber-tcp-shutdown! s (how 'write)) (%gf:fiber-tcp-shutdown! s how))
 (def (fiber-tcp-set-nodelay! s flag) (%gf:fiber-tcp-set-nodelay! s flag))
 (def (fiber-tcp-listener-close! l) (%gf:fiber-tcp-listener-close! l))
-(def (with-fiber-tcp-listener host port proc (backlog 128))
-  (%gf:with-fiber-tcp-listener host port proc backlog))
+(def (with-fiber-tcp-listener host port proc (backlog 128) (reuseport? #f))
+  (%gf:with-fiber-tcp-listener host port proc backlog reuseport?))
 (def (with-fiber-tcp-stream s proc) (%gf:with-fiber-tcp-stream s proc))
 (def (fiber-udp-socket? x) (and %fiber-loaded? (%gf:fiber-udp-socket? x)))
-(def (fiber-udp-bind host port) (%gf:fiber-udp-bind host port))
+(def (fiber-udp-bind host port (reuseport? #f)) (%gf:fiber-udp-bind host port reuseport?))
 (def (fiber-udp-socket-port s) (%gf:fiber-udp-socket-port s))
 (def (fiber-udp-socket-closed? s) (%gf:fiber-udp-socket-closed? s))
 (def (fiber-udp-connect! s host port) (%gf:fiber-udp-connect! s host port))
@@ -429,7 +562,8 @@
 (def (fiber-udp-recv! s u8 (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
   (%gf:fiber-udp-recv! s u8 start end timeout-secs timeout-val))
 (def (fiber-udp-close! s) (%gf:fiber-udp-close! s))
-(def (with-fiber-udp-socket host port proc) (%gf:with-fiber-udp-socket host port proc))
+(def (with-fiber-udp-socket host port proc (reuseport? #f))
+  (%gf:with-fiber-udp-socket host port proc reuseport?))
 (def (fiber-unix-listener? x) (and %fiber-loaded? (%gf:fiber-unix-listener? x)))
 (def (fiber-unix-stream? x) (and %fiber-loaded? (%gf:fiber-unix-stream? x)))
 (def (fiber-unix-listen path (backlog 128)) (%gf:fiber-unix-listen path backlog))
