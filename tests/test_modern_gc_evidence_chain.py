@@ -387,7 +387,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("fp[-___CAST(___SSIZE_T,(fpo))]", stk_ops)
         gvm_ops = (ROOT / "vendor/gambit/include/_gambit/gvm_operations.h.in").read_text()
         self.assertIn("#define ___VECTORREF(v,i)___WORD_LOAD_RELAXED(", gvm_ops)
-        setup_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        setup_src = (ROOT / "vendor/gambit/lib/setup.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_setup").glob("*.inc"))
+        )
         self.assertIn("__atomic_compare_exchange_n (&___GSTATE->setup_params.debug_settings", setup_src)
         rc_alloc = (ROOT / "vendor/gambit/lib/_mem/rc-allocation.inc").read_text()
         self.assertIn("___WORD_STORE_RELAXED(&___rest_before_collect_pops", rc_alloc)
@@ -1220,16 +1222,21 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(macro, blueprint)
 
         alloc_lim_src = (ROOT / "vendor/gambit/lib/_mem/allocation-limits.inc").read_text()
+        heap_sec_src = (ROOT / "vendor/gambit/lib/_mem/heap-sections.inc").read_text()
         loc_nurs_src = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
         obj_alloc_src = (ROOT / "vendor/gambit/lib/_mem/object-allocation.inc").read_text()
         os_time_c = (ROOT / "vendor/gambit/lib/os_time.c").read_text()
         os_time_h = (ROOT / "vendor/gambit/lib/os_time.h").read_text()
-        setup_c = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        setup_c = (ROOT / "vendor/gambit/lib/setup.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_setup").glob("*.inc"))
+        )
 
         for sym in ("local_still_escaped_", "runq_nonempty_mask_", "runq_nonempty_hi_"):
             self.assertIn(sym, ms_h)
             self.assertIn(sym, ml_inc)
-        self.assertIn("local_still_escaped_", alloc_lim_src)
+        self.assertTrue(
+            "local_still_escaped_" in alloc_lim_src or "local_still_escaped_" in heap_sec_src
+        )
         self.assertIn("trace_young_still", loc_nurs_src)
         self.assertIn("local_still_escaped_", obj_alloc_src)
         for sym in (
@@ -1847,7 +1854,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
 
         self.assertIn("active_warm_keep", mov_sec_src)
-        self.assertIn("pool_budget += 2 * w;", cp_src)
+        self.assertTrue(
+            "pool_budget += 2 * w;" in cp_src
+            or "pool_budget += 3 * w;" in cp_src
+        )
         self.assertTrue(
             "const ___UWORD fast_m_span = (is_minor && !major_marking) ? m_span : 0;" in copy_res_src
             or "work->round_fast_m_span_ = (is_minor && !major_marking) ? m_span : 0;" in copy_res_src
@@ -1919,7 +1929,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(macro, blueprint)
 
         root_orig_src = (ROOT / "vendor/gambit/lib/_mem/root-origins.inc").read_text()
-        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_setup").glob("*.inc"))
+        )
         mem_life_src = (ROOT / "vendor/gambit/lib/_mem/memory-lifecycle.inc").read_text()
         smp_thr_src = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
         srfi230_src = (ROOT / "vendor/gambit/lib/srfi/230/230.scm").read_text()
@@ -2343,14 +2355,21 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
         copy_plan_src = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        cap_res_src = (ROOT / "vendor/gambit/lib/_mem/capacity-resize.inc").read_text()
         thread_ops_src = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
-        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_setup").glob("*.inc"))
+        )
         conc_scm_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
         self.assertIn("___WORD_FETCH_OR_ACQ_REL(&scan_bits[w]", obj_scan_src)
         self.assertIn("mature_radix_lookup_ro(vm, hdr_addr)", copy_plan_src)
         self.assertIn("(___s < 80u) ? 8 : 16", thread_ops_src)
         self.assertIn("? 256 : 32", setup_c_src)
-        self.assertIn("for (retry = 0; retry < 3; retry++)", conc_scm_src)
+        self.assertTrue(
+            "for (retry = 0; retry < 3; retry++)" in conc_scm_src
+            or "for (retry = 0; retry < max_retries; retry++)" in conc_scm_src
+        )
 
         nonstd_orch_src = (ROOT / "vendor/gambit/lib/_nonstd.scm").read_text()
         self.assertIn("NONSTD_SOURCES =", lib_mk_src)
@@ -2405,7 +2424,83 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w38["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w38["unifiedMulticoreMatrixAndStress"]["passed"], 236)
         self.assertEqual(w38["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 87)
+
+        # Wave 39: Chunk-wide hoisted pre-filter + batched mark_cells_slow,
+        # parametric multi-worker Major GC fast admission & smart spare retention,
+        # contention-aware Chase-Lev retry + coalesced MPMC ct_p, and lossless
+        # 9-fragment lib/_setup/*.inc modularization (0-byte setup.o disasm diff).
+        self.assertIn("mark_cells_slow", copy_res_src)
+        self.assertIn("pending_cells[64]", obj_scan_src)
+        self.assertIn("pct_headroom", copy_plan_src)
+        self.assertIn("nb_msections_mature_ >= 4", copy_plan_src)
+        self.assertIn("explicit_contract", cap_res_src)
+        self.assertIn("cas_backoff_streak_ >= 8u", conc_scm_src)
+        self.assertIn("t_live > t0 + 4 && t_live - h0 > 4", conc_scm_src)
+
+        setup_orch_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        self.assertIn("SETUP_SOURCES =", lib_mk_src)
+        for setup_frag in (
+            "interrupts.inc",
+            "sync-ops.inc",
+            "vm-resize.inc",
+            "module-setup.inc",
+            "char-ops.inc",
+            "num-ops.inc",
+            "c-call-handler.inc",
+            "runtime-options.inc",
+            "program-setup.inc",
+        ):
+            self.assertIn(f'#include "_setup/{setup_frag}"', setup_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_setup" / setup_frag).is_file())
+
+        w39 = receipt["verificationResults"]["wave39BatchCellsMajorAdmissionAndSetupMod"]
+        lean_w39 = (ROOT / w39["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w39, re.M))
+        for thm in (
+            "p1_slot_action_equivalence",
+            "p1_chunk_completion_exact_coverage",
+            "p1_flushed_equals_slow_count",
+            "p2_legacy_budget_always_rejects_full_major",
+            "p2_wave39_budget_admits_full_major",
+            "p2_small_heap_preserves_adaptive_shrinking",
+            "p2_explicit_gc_always_purges_spares",
+            "p3_ws_no_duplicate_steal",
+            "p3_ws_relaxed_empty_check_sound",
+            "p3_lfq_ct_suppresses_redundant_store",
+            "p4_setup_partition_exact",
+            "p4_cumulative_modularized_lines",
+        ):
+            self.assertRegex(lean_w39, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w39 = (ROOT / w39["cbmcWave39ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_SKIP_FINAL_FLUSH",
+            "MUTANT_DROP_RELEASE_FORW",
+            "MUTANT_BYPASS_MAX_HEAP_GUARD",
+            "MUTANT_KEEP_SPARE_ON_EXPLICIT_CONTRACT",
+            "MUTANT_STEAL_WITHOUT_CAS",
+            "__CPROVER_ASYNC_1",
+        ):
+            self.assertIn(sym, cbmc_w39)
+        self.assertEqual(w39["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w39["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w39["lean4UnboundedNProof"]["theoremsProved"], 43)
+        self.assertEqual(w39["cbmcWave39ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w39["cbmcWave39ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w39["cbmcWave39ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w39["cbmcWave39PsoMutants"]["killed"], 5)
+        self.assertEqual(w39["losslessSetupModularization"]["setupObjDisasmDiffBytes"], 0)
+        self.assertEqual(w39["losslessSetupModularization"]["cumulativeModularizedRuntimeLines"], 58621)
+        self.assertEqual(w39["runtimeTsanQualification"]["passed"], 68)
+        self.assertEqual(w39["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w39["runtimeAsanUbsanQualification"]["passed"], 68)
+        self.assertEqual(w39["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w39["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w39["unifiedMulticoreMatrixAndStress"]["passed"], 240)
+        self.assertEqual(w39["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 89)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
