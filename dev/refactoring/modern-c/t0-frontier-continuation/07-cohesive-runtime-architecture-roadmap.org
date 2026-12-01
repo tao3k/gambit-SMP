@@ -811,6 +811,62 @@ Before writing runtime code for Program P9, our 7-gate review intercepted *3 sub
   - *RSS footprint*: Gambit =27.9--51.3 MiB= vs Rust Tokio =68.4--75.3 MiB= (*32%--59% lower RSS*).
   - *Scientific Next-Milestone Leverage Point Identified (Program P10)*: =ht_async_tcp_select_mux= regressed under heavy contention (=10,743 ops/s=, =0.03x= Tokio) because =%io-sel-register!= calls =kevent()= on every =fiber-select= miss despite already-armed persistent =EV_CLEAR= and lacks edge-epoch Dekker snapshots. Eliminating per-select =kevent()= re-arming with persistent =EV_CLEAR= + per-FD readiness-gen snapshots in =fiber-select= is the highest-leverage next optimization.
 
+* Section 119: Program P10 / Stage M58 / Phase C111 — Zero-Syscall Multi-FD Edge-Epoch Dekker =fiber-select=, Listener =EV_CLEAR= Pre-Arming & Unified Batch-128 Event Harvesting
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Diagnosing the Section 118 =ht_async_tcp_select_mux= bottleneck (=10,743 ops/s=, P99 =119.15 ms=, =0.03x= Tokio) exposed *2 compounding root causes* plus *2 subtle concurrency invariants* that were resolved proof-first:
+1. *Spurious =EVFILT_WRITE= Kqueue Flooding & Per-Miss =kevent()= Contention*: Previously, =%io-sel-register!= re-called =%io-c-arm-edge!= with =armed=3= (=EVFILT_READ | EVFILT_WRITE=) on *every* =fiber-select= miss even though the TCP stream was already persistently armed with =EV_CLEAR=. On 8 lanes x 4 sockets, every miss issued 4 kernel =kevent()= syscalls AND injected 4 spurious =EVFILT_WRITE= events into the shared kqueue, saturating the 64-event batch and stalling real =EVFILT_READ= wakeups.
+2. *Missing Readiness-Epoch Dekker Snapshot in =fiber-select=*: =%select-try-poll!= did not snapshot C-slab =r_gen= before =EAGAIN= polls, and =%select-reg-ready?= did not check =r_gen= after registering, forcing full continuation capture, timer scheduling, and context switch even when data arrived between poll and park.
+3. *Adversarial Safety Catch — Closed-FD ABA & Multi-Waiter =has_waiter= Preservation*:
+   - =%io-sel-register!= now checks =closed-atom= under =stripe_lock(fd)= FIRST, refusing to allocate or re-arm a slot for a closed/recycled OS FD.
+   - When a selector aborts registration because =cur-gen != seen-gen=, it conditionally clears =has_waiter= ONLY if =!fast && null(waiters) && null(sels)=, preserving any concurrent independent reader parked on the same FD (formally proven in Quint, Lean 4, and CBMC PSO).
+   - Prefix-only abort cleanup: =%select-register-all!= returns ONLY the prefix list of arms already registered before an early-ready I/O arm, so aborting on Arm 0 executes *0* unregister locks and skips timer scheduling altogether.
+4. *Eliminating Hardcoded Batch Constants (G1)*: Raised =FIBER_IO_EVENT_BATCH= from =64 -> 128= and unified it with Scheme constant =%IO-EVENT-BATCH = 128= (replacing hardcoded =64= / =128= magic literals across =io/c-driver.scm=, =io/c-ffi.scm=, and =io/reactor.scm=), draining full 128-connection bursts in a single =kevent()= syscall.
+
+** Runtime Implementation (7 Files in =lib/gambit/fiber/=)
+
+1. *Zero-Syscall Edge-Epoch Dekker =%io-sel-register!= (=io/park.scm=)*:
+   - Accepts =(sched fd write? seen-gen closed-atom entry)= and returns =#t= (linked cleanly) or =#f= (closed, first-time =EV_CLEAR=-armed, or =cur-gen != seen-gen=).
+   - On already-armed persistent =EV_CLEAR= / =EPOLLET= sockets, executes *0 kernel syscalls*: publishes =has_waiter= (=seq_cst=), re-reads C-slab =r_gen= (=seq_cst=), aborts preserving other waiters if changed, else links =entry=.
+2. *Edge-Epoch =fiber-select= Integration (=select.scm=)*:
+   - =%select-try-poll!= lazily snapshots =io-gens[idx] = (%io-peek-gen-acq ...)= BEFORE each TCP listener/stream poll ONLY when =has-io?= is =#t= (zero overhead for pure channel =fiber-select=).
+   - =%select-build-regs= stores uniform =#(kind ch idx)= descriptors; =%select-park-cont!= passes =park-info = #(deadline tnode io-gens)= (or =#f= for non-I/O, non-timed select) and performs zero-timer prefix-only abort when any I/O arm returns early.
+3. *Listener =EV_CLEAR= Pre-Arming & Unified Batch-128 (=io/tcp.scm=, =io/c-driver.scm=, =io/c-ffi.scm=, =io/reactor.scm=, =_internal#.scm=)*:
+   - =fiber-tcp-listen= pre-arms =EV_CLEAR= read (=mask = 1=) upon bind/listen so listeners also run zero-syscall on =accept!= and =fiber-select=.
+   - Unified =FIBER_IO_EVENT_BATCH= / =%IO-EVENT-BATCH = 128=.
+
+** Formal Verification (3-Layer Proof Stack — Zero-Syscall Multi-FD Edge Dekker)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_select_edge_dekker_smp.qnt=):
+  - *3/3* deterministic tests passing (=67ms=): =dekkerAbortPreservesWaiterBTest=, =fd1AbortPreservesWaiterBOnFd0Test=, and =simultaneousDualFdSingleWakeTest=.
+  - *10,000* random traces (=86,957 samples/s=): *0 invariant violations* on =allInv= (=singleWakeInv=, =waiterBSoundInv=, =selHasWaiterSoundInv=, =zeroLostWakeupInv=, =waiterBZeroLostWakeupInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoSelectEdgeDekkerRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =init_satisfies_inv=, =poller_harvest0_preserves_inv=, =sel_abort_preserves_waiter_b=, =sel_commit_park_zero_lost_wakeup=, and =dual_fd_simultaneous_wake_at_most_once=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-select-edge-dekker-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 8 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_SKIP_GEN_CHECK=, =MUTANT_RELAXED_DEKKER=, =MUTANT_ABORT_CLOBBERS_WAITER_B=, =MUTANT_NO_EARLY_SIGNAL_STATE=, and =MUTANT_DOUBLE_WAKE_NO_CAS=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene & Gate G7 dead-code scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=2.49 MB=) and JS (=3.56 MB=) built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (Section 8 multi-TCP + channel + listener-close =fiber-select= tests): *3,225 / 3,225 PASS* at =p=1= (=12.11s=), *3,223 / 3,223 PASS* at =p=4= (=4.53s=), *3,225 / 3,225 PASS* at =p=12= (=3.94s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=gambit/fiber= 16/16, =gambit/effect= 16/16, =gambit/concurrent= 16/16, =gambit/parallel= 16/16, =srfi/226= 16/16, =srfi/230= 16/16).
+- *Adversarial =p=12= stress*: *40/40 PASS* (=full-fiber= 10/10, =io-standalone= 10/10, =nursery= 10/10, =wakeup-bridge= 10/10).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=4.00s=), =p=4= (=3.27s=), =p=12= (=3.43s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=0.75s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *16/16 PASS* at =p=1= (=5.81s=), =p=4= (=2.38s=), =p=12= (=2.50s=).
+- *Full 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Host Load 24.77 -> 20.89)*:
+  - *=ht_async_tcp_select_mux=*: *195,098 ops/s* (P50 =4983us=, P99 =5676us=) vs Sec 118 =10,743 ops/s= (P99 =119,150us=) = *+18.16x throughput, 21.0x lower P99* (*0.49x* Rust =396,387=).
+  - *=ht_async_tcp_echo=*: *102,809 RPC/s* (P50 =272us=, P99 =1019us=) vs Rust =130,816= (P50 =228.3us=) = *0.79x* (*+60.9%* vs Sec 118).
+  - *=ht_async_tcp_fanout_128=*: *109,612 RPC/s* (P50 =876us= vs Rust =844.1us=, P99 =3734us=) vs Rust =140,503= = *0.78x* (*+52.2%* throughput, *7.0x* lower P99 vs Sec 118).
+  - *=ht_async_tcp_stream=*: *2.61 GB/s* vs Rust =5.20 GB/s= = *0.50x*; *=ht_async_pipe_pingpong=*: *109,469 ops/s* = *0.46x*.
+  - *=ht_abort_cancel_sleep=*: *145,307 ops/s* (P50 =2us=, P99 =4us=) vs Rust =28,084= (P99 =56.8us=) = *5.17x FASTER* (*14.2x* lower P99).
+  - *=ht_spawn_blocking_4k=*: *402,634 ops/s* (P50 =99us= vs Rust =523.4us=) = *3.26x FASTER*.
+  - *=ht_generator_stream_batch16=*: *50.50 Mops/s* (P50 =9us= vs Rust =27.8us=) = *1.16x FASTER*; *=ht_generator_stream=*: *40.29 Mops/s* (*0.93x*); *=ht_fiber_fanout_100k=*: *2.05 Mops/s* (*0.89x*).
+  - *RSS footprint*: Gambit =29.2--52.2 MiB= vs Rust Tokio =64.9--68.1 MiB= (*23%--55% lower RSS*).
+  - *Next-Milestone Leverage Point (Program P11)*: Eliminate per-select =subu8vector= copy & =ops-vec=/=io-gens=/=regs= heap allocation on hot async I/O =fiber-select= paths (caller-buffer direct TCP select + fused C/inline poll) and reduce =EAGAIN=-to-wake round-trip latency on =ht_async_tcp_stream= / =ht_async_pipe_pingpong=.
+
+
 
 
 
