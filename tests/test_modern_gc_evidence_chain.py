@@ -34,6 +34,7 @@ LEAN_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave29RadixMarkD
 LEAN_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave30InlineRadixLeanYieldZeroDmbAndFastAllocRefinement.lean"
 LEAN_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave31ValidatedRawMarksStormStealZeroSpillLfqAndLeanWbRefinement.lean"
 LEAN_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave32WarmMinorReclaimMajorHeadroomZeroSpillEnqAndFastNumStrRefinement.lean"
+LEAN_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave33BatchedGlobalRootDedicatedYieldSrfi230FastAndHoistedNumStrRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -63,6 +64,7 @@ CBMC_WAVE29_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave29_radix_mar
 CBMC_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave30_inline_radix_lean_yield_zero_dmb_and_fast_alloc_pso.c"
 CBMC_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave31_validated_raw_marks_storm_steal_zero_spill_lfq_and_lean_wb_pso.c"
 CBMC_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave32_warm_minor_reclaim_major_headroom_zero_spill_enq_and_fast_num_str_pso.c"
+CBMC_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave33_batched_global_root_dedicated_yield_srfi230_fast_and_hoisted_num_str_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1597,7 +1599,8 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("mature_radix_lookup_ro", sc_src)
         self.assertIn("mature_radix_lookup_ro", cr_src)
         self.assertIn("publish_arena_object_scan_ex", cr_src)
-        for sym in ("s < 8u", "s < 24u", "s < 48u"):
+        # Wave 29 introduced tiered relax ladder; Wave 33 v2 caps tier 3 at 4 (s < 8u, s < 24u)
+        for sym in ("s < 8u", "s < 24u"):
             self.assertIn(sym, thread_scm)
         for sym in (
             "%ct-set-slow!",
@@ -1856,7 +1859,79 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w32["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w32["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w32["unifiedMulticoreMatrixAndStress"]["passed"], 212)
-        self.assertEqual(len(receipt["artifactSha256"]), 74)
+
+        # Wave 33: batched skip-imm/___PERM + dirty-only global root scan,
+        # dynamic dedicated (128) vs oversubscribed (32) empty-yield cadence with
+        # capped 3-tier relax ladder (max 4, sum31=71, sum127=455), zero-load
+        # SRFI-230 absent-order + sealed-type single-pointer fast path, and
+        # pointer-hoisted post-increment base-10 fixnum->string char copy
+        lean_w33 = LEAN_WAVE33_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w33))
+        for thm in (
+            "global_cell_skip_imm_and_perm_exact",
+            "global_cell_writeback_dirty_only_exact",
+            "global_cell_movable_or_forw_never_skipped",
+            "global_unset_prim_clear_idempotent",
+            "global_batch_capacity_bounds_page",
+            "global_no_worker_preserves_check",
+            "yield_thr_dedicated_is_128",
+            "yield_thr_oversub_is_32",
+            "yield_oversub_sum_relax_preserved_71",
+            "yield_dedicated_relax_monotone",
+            "yield_dedicated_os_hint_bounded_period",
+            "yield_steal_mask_poll_every_8",
+            "srfi230_sealed_type_fast_check_equiv",
+            "srfi230_absent_order_maps_to_seq_cst",
+            "srfi230_valid_load_orders_exact",
+            "srfi230_valid_store_orders_exact",
+            "srfi230_valid_rmw_orders_exact",
+            "srfi230_absent_unforgeable_never_invalid",
+            "num_fmt_pos_strictly_lt_24",
+            "num_do_while_copy_count_exact",
+            "num_do_while_copy_matches_indexed",
+            "num_trailing_word_zeroed_before_copy",
+            "num_copy_word_span_within_total_words",
+            "num_nursery_bump_no_fudge_entry",
+        ):
+            self.assertRegex(lean_w33, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w33 = CBMC_WAVE33_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w33)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w33)
+            self.assertIn(macro, blueprint)
+
+        root_orig_src = (ROOT / "vendor/gambit/lib/_mem/root-origins.inc").read_text()
+        setup_c_src = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        mem_life_src = (ROOT / "vendor/gambit/lib/_mem/memory-lifecycle.inc").read_text()
+        smp_thr_src = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        srfi230_src = (ROOT / "vendor/gambit/lib/srfi/230/230.scm").read_text()
+
+        self.assertIn("flush_global_cell_batch", root_orig_src)
+        self.assertIn("? 128 : 32", setup_c_src)
+        self.assertIn("yield_os_hint_threshold_ = 128;", mem_life_src)
+        self.assertIn("(___s < 8u) ? 1 : (___s < 24u) ? 2 : 4;", smp_thr_src)
+        self.assertIn("macro-atomic-fxbox-fast?", srfi230_src)
+        self.assertIn("(macro-absent-obj)", srfi230_src)
+        self.assertIn("const unsigned char *src", num_cdecls_src)
+
+        w33 = receipt["verificationResults"]["wave33BatchedGlobalRootDedicatedYieldSrfi230FastAndHoistedNumStr"]
+        self.assertEqual(w33["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w33["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w33["lean4UnboundedNProof"]["theoremsProved"], 24)
+        self.assertEqual(w33["cbmcWave33ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w33["cbmcWave33ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w33["cbmcWave33ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w33["cbmcWave33PsoMutants"]["killed"], 5)
+        self.assertEqual(w33["runtimeTsanQualification"]["passed"], 56)
+        self.assertEqual(w33["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w33["runtimeAsanUbsanQualification"]["passed"], 56)
+        self.assertEqual(w33["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w33["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w33["unifiedMulticoreMatrixAndStress"]["passed"], 216)
+        self.assertEqual(len(receipt["artifactSha256"]), 76)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
