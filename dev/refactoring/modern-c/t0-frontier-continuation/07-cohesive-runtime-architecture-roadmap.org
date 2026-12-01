@@ -1264,6 +1264,40 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - From =p=1 -> p=12=, Gambit's $C_{\mathrm{op}}$ inflates =+78%..+129%= (=pipe_pingpong: 5.6 -> 12.8 us/op=, P50 =4 -> 59us= linearly with =p=; =tcp_echo: 15.4 -> 31.3 us/op=; =buf_lines: 17.6 -> 31.4 us/op=) due to the single global =kqueue= driver funnel + single-deque fanout + cross-core stealing/parking, whereas Tokio stays flat (=4.4 us/op= on pipe).
 - *Next-Milestone Priority (Program P21)*: Eliminate the =p=4..12= multi-core I/O coordination wall via sharded/per-carrier =kqueue=/=epoll= event harvesting or direct affinity wakeup injection (=last_wid= inbox) so =ht_async_pipe_pingpong=, =ht_async_buf_lines=, and =ht_async_tcp_echo= preserve their =p=1..2= efficiency across =p=12=.
 
+* 130. Program P21 / Stage M69 / Phase C122 — 2-Shard Cooperative I/O Reactor, =EVFILT_USER= Zero-Pipe Wake & Adaptive 4-Spin I/O Cutoff
+
+** Implementation & Causal Ablation (P21.0 S=8 -> P21.1 S=2 + =has_armed= Guard)
+
+- *Sharded Multi-Driver OS Reactor* (=atomics.scm=, =io/c-driver.scm=, =io/c-ffi.scm=, =io/reactor.scm=, =scheduler.scm=):
+  - Partitioned OS event harvesting into $S$ independent cache-line-padded =fiber_io_shard_t= instances mapped deterministically by =shard(fd) = (fd >> 1) % S= (keeping 2-FD socket/pipe pairs colocated on the same shard).
+  - Replaced macOS/BSD wake pipes with native =EVFILT_USER= (=NOTE_TRIGGER= + =EV_CLEAR=), eliminating wake-pipe FDs and drain =read()= syscalls while keeping POSIX pipe wake on Linux =epoll=.
+  - Extended =fiber_os_parker_t= to track =io_sleeping_arr[0..S-1]= and =io_wake_fd_arr[0..S-1]= so =fiber_parker_wake_io_driver_once= wakes the first sleeping shard and =fiber_parker_wake_all_ptr= wakes every sleeping shard on shutdown/quiescence.
+- *Controlled Same-Load Round-Robin Cross-Validation (=P20 vs P21.0 vs P21.1 vs Tokio=)*:
+  - Initial =P21.0= ($S = 8$) cut =ht_async_pipe_pingpong= P99 in half (=568 -> 283us=) and boosted =ht_async_udp_echo= =1.73x=, but 8 simultaneous =___BEGIN_BLOCKING_FFI; kevent()= drivers (including empty shards) inflated $C_{\mathrm{op}}$ by =+25%..+111%= and regressed =ht_async_bidir_copy= (=0.52x=) and =ht_async_tcp_echo= (=0.77x=).
+  - Converging to =P21.1= ($S = 2$ for $W \ge 4$, monotonic =has_armed= guard skipping empty shards with zero syscalls/FFI, and I/O-active =pause-limit = 4= with =idle-spins=0= home poll / =idle-spins=2= sibling poll) preserved 4x higher event batching while cutting wasted cross-core steal-spin CPU by 3x.
+  - Controlled =P20 vs P21.1= round-robin cross-validation at matched load (=19.9-22.1=) proved statistically significant acceleration on both Priority #1 workloads with zero streaming regression:
+    - *=ht_async_tcp_echo=*: =78.5k -> 113.4k ops/s= (*1.37x [1.22, 1.61] vs P20*, =G/R: 0.79x -> 1.13x=, P99 =2,366 -> 748us = 0.73x=, Strict Dual-Compliance!).
+    - *=ht_async_buf_lines=*: =80.9k -> 105.5k ops/s= (*1.26x [1.14, 1.42] vs P20*, =G/R: 0.60x -> 0.80x=, P99 =365 -> 320us=).
+    - *=ht_async_udp_echo=*: =69.6k -> 90.2k ops/s= (*1.20x vs P20*, P99 =3.01x -> 1.22x=); *=ht_async_ipv6_tcp_echo=*: =1.08x vs P20= (=G/R = 0.90x=, P99 =2.81x -> 1.66x=).
+    - *=ht_async_tcp_stream=*: =3,083 -> 3,120 MB/s= (=G/R: 0.54x -> 0.63x=, $C_{\mathrm{op}}$ *-13.6%* =1,029 -> 889 ms/GiB=); *=ht_async_bidir_copy=*: =527.7 MB/s= (=G/R = 0.86x=, P99 =1.01x=, =1.00x vs P20=).
+
+** Formal Verification (3-Layer Proof Stack — Sharded Multi-Driver Cooperative I/O Reactor)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_sharded_io_reactor_smp.qnt=): *1 passing (25ms)* + *10,000 samples / 25 steps: 0 violations* on =invAll= (=invDistinctOwners=, =invSleepingHasOwner=, =invExtTaskNotAllStuck=, =invShutdownNoStrandedShard=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberShardedIoReactorProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* for arbitrary $S \ge 1$ including =fd_shard_in_bounds= (=(fd / 2) % S < S=).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_sharded_io_reactor_pso.c=): *VERIFICATION SUCCESSFUL (0 of 7 failed)* + *6/6 targeted mutants caught (rc=10)* (=MUTANT_1..6=).
+
+** Verification & Full 18-Workload v2 Scientific Evidence (Host Load 22.97 -> 38.27, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *1,387 / 1,387 globals bound (0 =#!unbound=)*; *27/27 PASS* (=p21_targeted= =p=1,4,12=, =fiber/test.scm= =p=1,4,12= + 5x =p=12= stress, =srfi/226= + =gambit/concurrent= + =gambit/effect= + =srfi/230= =p=1,4,12=, Gerbil =control-test.ss= =p=1,4,12=, Kontinuum *4/4 PASS*).
+- *All-Time High Anti-Masking KPIs & Dual-Compliance (Matched Load vs P18 =22.42=)*:
+  - *Overall Geomean*: *=0.772x (P18) -> 0.789x (P19.1) -> 0.880x (P21.1, +14.0%)=*.
+  - *Async I/O Geomean*: *=0.689x (P18) -> 0.722x (P19.1) -> 0.747x (P21.1, +8.4%)=*; *Sync Geomean*: *=1.348x -> 2.425x=*; *Worst Floor (=min G/R=)*: *=0.456x -> 0.477x=* (zero workloads below =0.477x=!).
+  - *P99 Parity (=G_P99 <= 1.25x R_P99=)*: *=5/18 -> 8/18 (44.4%)=*; *Dual-Compliance (=<=1.25x=)*: *=4/18 (22.2%)=* (=ht_async_buf_lines 1.13x/0.87x=, =ht_async_tcp_echo 1.05x/1.00x=, =ht_sem_fast 2.08x/0.46x=, =ht_abort_cancel_sleep 2.09x/0.20x=); *Strict Dual-Compliance (=<=1.00x=)*: *=3/18 (16.7%)=*.
+  - *True Self-Acceleration (=G_new/G_old= vs P18)*: =ht_async_udp_echo= *1.72x* (P99 *1,371->437us*, $C_{\mathrm{op}}$ *59.3->41.4 us/op*), =ht_async_tcp_fanout_128= *1.63x*, =ht_async_buf_lines= *1.39x* (P99 *614->408us*, $C_{\mathrm{op}}$ *49.5->36.9 us/op*), =ht_async_tcp_echo= *1.28x* ($C_{\mathrm{op}}$ *43.6->36.3 us/op*), =ht_async_pipe_pingpong= *1.21x* ($C_{\mathrm{op}}$ *40.2->26.2 us/op*), =ht_spawn_blocking_4k= *2.52x* (*3.28x [1.14, 8.71]* Tokio, $C_{\mathrm{op}}$ *8.7 vs 29.9 us/op* = *3.44x* lower CPU/job).
+  - *CPU-Efficiency Wins vs Rust Tokio*: =ht_async_tcp_stream= (*600.7 vs 650.1 ms/GiB*), =ht_async_tcp_select_mux= (*9.3 vs 13.7 us/op*, P99 *0.91x*), =ht_spawn_blocking_4k= (*8.7 vs 29.9 us/op*), =ht_abort_cancel_sleep= (*14.3 vs 35.5 us/op*).
+- *Next-Milestone Priority (Program P22)*: Attack the two remaining tail-latency & scheduler floors (=ht_select_4ch_fanin= =0.48x=, P99 =8.23x=; =ht_effect_pingpong= =0.51x=, P99 =3.70x=; =ht_fiber_fanout_100k= P99 =3.59x= -> bring Dual-Compliance past 50% and Overall Geomean past =1.00x=).
+
 
 
 
