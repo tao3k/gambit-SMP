@@ -62,6 +62,12 @@ pub fn warmup(
         "ht_async_tcp_echo" => {
             let _ = io::tcp::measure_ht_async_tcp_echo(rt);
         }
+        "ht_async_ipv6_tcp_echo" => {
+            let _ = io::tcp::measure_ht_async_ipv6_tcp_echo(rt);
+        }
+        "ht_async_dns_resolve" => {
+            let _ = io::net::measure_ht_async_dns_resolve(rt);
+        }
         "ht_async_tcp_stream" => {
             let _ = io::tcp::measure_ht_async_tcp_stream(rt);
         }
@@ -129,6 +135,8 @@ pub fn run_once(
         "ht_fiber_fanout_100k" => sync::measure_ht_fiber_fanout_100k(rt),
         "ht_select_4ch_fanin" => sync::measure_ht_select_4ch_fanin(rt, workers),
         "ht_async_tcp_echo" => io::tcp::measure_ht_async_tcp_echo(rt),
+        "ht_async_ipv6_tcp_echo" => io::tcp::measure_ht_async_ipv6_tcp_echo(rt),
+        "ht_async_dns_resolve" => io::net::measure_ht_async_dns_resolve(rt),
         "ht_async_tcp_stream" => io::tcp::measure_ht_async_tcp_stream(rt),
         "ht_async_pipe_pingpong" => io::pipe::measure_ht_async_pipe_pingpong(rt, workers),
         "ht_async_tcp_fanout_128" => io::tcp::measure_ht_async_tcp_fanout_128(rt),

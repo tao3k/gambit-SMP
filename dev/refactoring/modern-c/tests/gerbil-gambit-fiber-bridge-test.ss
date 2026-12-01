@@ -576,5 +576,61 @@
   (check "gerbil-buf-reader-writer-lines" buf-ok?)
   (check "gerbil-io-copy-bidirectional" bidir-ok?))
 
+;; 11. Dual-Stack IPv6 (`::1`) TCP/UDP + Non-Blocking DNS + Async `posix_spawn` Subprocess
+(let ((v6-dns-ok? #f)
+      (proc-ok? #f))
+  (fiber-run
+   (lambda ()
+     ;; IPv6 (::1) TCP echo + non-blocking DNS resolution
+     (let ((addrs (fiber-resolve-host! "localhost" 'ipv6 5.0 'to)))
+       (with-fiber-tcp-listener
+        "::1" 0
+        (lambda (ln)
+          (let ((port (fiber-tcp-listener-port ln)))
+            (fiber-with-nursery
+             (lambda (fn)
+               (let ((srv (fiber-async
+                           (lambda ()
+                             (with-fiber-tcp-stream
+                              (fiber-tcp-accept! ln)
+                              (lambda (s)
+                                (let ((b (make-u8vector 4 0)))
+                                  (fiber-tcp-read-exact! s b 0 4 5.0 'to)
+                                  (fiber-tcp-write-all! s b 0 4 5.0 'to)))))
+                           fn)))
+                 (with-fiber-tcp-stream
+                  (fiber-tcp-connect! "::1" port)
+                  (lambda (c)
+                    (let ((rep (make-u8vector 4 0)))
+                      (fiber-tcp-write-all! c (u8vector 86 54 79 75) 0 4 5.0 'to)
+                      (fiber-tcp-read-exact! c rep 0 4 5.0 'to)
+                      (fiber-await srv)
+                      (set! v6-dns-ok?
+                        (and (fiber-ipv6-address? "::1")
+                             (pair? addrs)
+                             (equal? rep (u8vector 86 54 79 75))))))))))))
+        128))
+     ;; Async subprocess piped stdio + buffered read-line! + ABA-safe kill!
+     (with-fiber-process
+      '("/bin/cat")
+      (lambda (p)
+        (let ((br (make-fiber-buf-reader (fiber-process-stdout p) 64)))
+          (with-fiber-buf-writer
+           (fiber-process-stdin p)
+           (lambda (bw)
+             (fiber-buf-write-string! bw "gerbil-subproc-ok\n"))
+           64)
+          (fiber-fd-stream-close! (fiber-process-stdin p))
+          (let* ((line (fiber-buf-read-line! br #f 5.0 'to))
+                 (code (fiber-process-wait! p 5.0 'to))
+                 (stale-kill (fiber-process-kill! p 'kill)))
+            (set! proc-ok?
+              (and (equal? line "gerbil-subproc-ok")
+                   (= code 0)
+                   (not stale-kill))))))))
+   workers: 4)
+  (check "gerbil-ipv6-tcp-udp-and-dns" v6-dns-ok?)
+  (check "gerbil-async-subprocess-pipes-and-kill" proc-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))

@@ -164,6 +164,20 @@
   with-fiber-buf-writer
   fiber-io-copy!
   fiber-io-copy-bidirectional!
+  ;; Dual-Stack IPv6 / Non-Blocking DNS & Async Subprocess Execution
+  fiber-ipv6-address?
+  fiber-resolve-host!
+  fiber-process?
+  fiber-process-spawn
+  fiber-process-pid
+  fiber-process-stdin
+  fiber-process-stdout
+  fiber-process-stderr
+  fiber-process-exited?
+  fiber-process-try-wait!
+  fiber-process-wait!
+  fiber-process-kill!
+  with-fiber-process
   ;; Verified Bidirectional Gerbil-SMP <-> Fiber Bridge Primitives
   fiber-task->gerbil-completion
   gerbil-completion->fiber-promise
@@ -317,6 +331,19 @@
 (def %gf:with-fiber-buf-writer #f)
 (def %gf:fiber-io-copy! #f)
 (def %gf:fiber-io-copy-bidirectional! #f)
+(def %gf:fiber-ipv6-address? #f)
+(def %gf:fiber-resolve-host! #f)
+(def %gf:fiber-process? #f)
+(def %gf:fiber-process-spawn #f)
+(def %gf:fiber-process-pid #f)
+(def %gf:fiber-process-stdin #f)
+(def %gf:fiber-process-stdout #f)
+(def %gf:fiber-process-stderr #f)
+(def %gf:fiber-process-exited? #f)
+(def %gf:fiber-process-try-wait! #f)
+(def %gf:fiber-process-wait! #f)
+(def %gf:fiber-process-kill! #f)
+(def %gf:with-fiber-process #f)
 
 (def (%gf-resolve sym)
   (##global-var-ref (##make-global-var sym)))
@@ -468,6 +495,19 @@
     (set! %gf:with-fiber-buf-writer (%gf-resolve 'gambit/fiber#with-fiber-buf-writer))
     (set! %gf:fiber-io-copy! (%gf-resolve 'gambit/fiber#fiber-io-copy!))
     (set! %gf:fiber-io-copy-bidirectional! (%gf-resolve 'gambit/fiber#fiber-io-copy-bidirectional!))
+    (set! %gf:fiber-ipv6-address? (%gf-resolve 'gambit/fiber#fiber-ipv6-address?))
+    (set! %gf:fiber-resolve-host! (%gf-resolve 'gambit/fiber#fiber-resolve-host!))
+    (set! %gf:fiber-process? (%gf-resolve 'gambit/fiber#fiber-process?))
+    (set! %gf:fiber-process-spawn (%gf-resolve 'gambit/fiber#fiber-process-spawn))
+    (set! %gf:fiber-process-pid (%gf-resolve 'gambit/fiber#fiber-process-pid))
+    (set! %gf:fiber-process-stdin (%gf-resolve 'gambit/fiber#fiber-process-stdin))
+    (set! %gf:fiber-process-stdout (%gf-resolve 'gambit/fiber#fiber-process-stdout))
+    (set! %gf:fiber-process-stderr (%gf-resolve 'gambit/fiber#fiber-process-stderr))
+    (set! %gf:fiber-process-exited? (%gf-resolve 'gambit/fiber#fiber-process-exited?))
+    (set! %gf:fiber-process-try-wait! (%gf-resolve 'gambit/fiber#fiber-process-try-wait!))
+    (set! %gf:fiber-process-wait! (%gf-resolve 'gambit/fiber#fiber-process-wait!))
+    (set! %gf:fiber-process-kill! (%gf-resolve 'gambit/fiber#fiber-process-kill!))
+    (set! %gf:with-fiber-process (%gf-resolve 'gambit/fiber#with-fiber-process))
     (set! %fiber-loaded? #t))
   (void))
 
@@ -673,6 +713,21 @@
 (def (fiber-io-copy! src dst (buf-size 16384)) (%gf:fiber-io-copy! src dst buf-size))
 (def (fiber-io-copy-bidirectional! a b (buf-size 16384))
   (%gf:fiber-io-copy-bidirectional! a b buf-size))
+(def (fiber-ipv6-address? host) (and %fiber-loaded? (%gf:fiber-ipv6-address? host)))
+(def (fiber-resolve-host! host (family 'any) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-resolve-host! host family timeout-secs timeout-val))
+(def (fiber-process? x) (and %fiber-loaded? (%gf:fiber-process? x)))
+(def (fiber-process-spawn argv) (%gf:fiber-process-spawn argv))
+(def (fiber-process-pid p) (%gf:fiber-process-pid p))
+(def (fiber-process-stdin p) (%gf:fiber-process-stdin p))
+(def (fiber-process-stdout p) (%gf:fiber-process-stdout p))
+(def (fiber-process-stderr p) (%gf:fiber-process-stderr p))
+(def (fiber-process-exited? p) (%gf:fiber-process-exited? p))
+(def (fiber-process-try-wait! p (not-ready #f)) (%gf:fiber-process-try-wait! p not-ready))
+(def (fiber-process-wait! p (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-process-wait! p timeout-secs timeout-val))
+(def (fiber-process-kill! p (sig 'term)) (%gf:fiber-process-kill! p sig))
+(def (with-fiber-process argv proc) (%gf:with-fiber-process argv proc))
 
 ;;;----------------------------------------------------------------------------
 ;;; Verified Bidirectional Gerbil-SMP <-> (gambit fiber) Bridge Protocol

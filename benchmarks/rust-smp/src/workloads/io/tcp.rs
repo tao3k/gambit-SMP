@@ -6,15 +6,16 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::metrics::{RunSample, measure_with_lats};
 
+/// Shared TCP echo engine for IPv4 (`127.0.0.1:0`) and IPv6 (`[::1]:0`).
 /// 32 concurrent loopback TCP connections x 500 64B RPCs.
-pub fn measure_ht_async_tcp_echo(rt: &tokio::runtime::Runtime) -> RunSample {
+fn measure_tcp_echo_on(rt: &tokio::runtime::Runtime, bind_addr: &'static str) -> RunSample {
     const CONNS: usize = 32;
     const RPCS_PER_CONN: usize = 500;
     const MSG_LEN: usize = 64;
 
     measure_with_lats(|| {
         rt.block_on(async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("tcp bind");
+            let listener = TcpListener::bind(bind_addr).await.expect("tcp bind");
             let addr = listener.local_addr().expect("local_addr");
 
             let srv = tokio::spawn(async move {
@@ -75,6 +76,16 @@ pub fn measure_ht_async_tcp_echo(rt: &tokio::runtime::Runtime) -> RunSample {
             (total_acc, total_ops, all_lats)
         })
     })
+}
+
+/// 32 concurrent IPv4 loopback TCP connections x 500 64B RPCs.
+pub fn measure_ht_async_tcp_echo(rt: &tokio::runtime::Runtime) -> RunSample {
+    measure_tcp_echo_on(rt, "127.0.0.1:0")
+}
+
+/// 32 concurrent IPv6 (`[::1]`) loopback TCP connections x 500 64B RPCs.
+pub fn measure_ht_async_ipv6_tcp_echo(rt: &tokio::runtime::Runtime) -> RunSample {
+    measure_tcp_echo_on(rt, "[::1]:0")
 }
 
 /// 8 concurrent loopback TCP streams x 2 MiB (16 KiB chunks, 16 MiB total).

@@ -1096,6 +1096,113 @@
       (report-result "ht_async_bidir_copy" w (* lanes 2 half-bytes) elapsed samples s0 s1))))
 
 ;;;----------------------------------------------------------------------------
+;;; 7i. ht_async_ipv6_tcp_echo (1:1 match with Rust tokio::net::TcpListener::bind("[::1]:0"))
+;;;     32 concurrent IPv6 (::1) loopback TCP connections x 500 64B RPCs
+
+(define (bench-ht-async-ipv6-tcp-echo w)
+  (let* ((conns 32)
+         (rpcs 500)
+         (msg-len 64)
+         (samples (make-vector (fx* conns rpcs) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-bench-fibers
+     (lambda ()
+       (with-fiber-tcp-listener
+        "::1" 0
+        (lambda (listener)
+          (let ((port (fiber-tcp-listener-port listener)))
+            (with-nursery
+             (lambda (n)
+               (fiber-spawn
+                (lambda ()
+                  (with-nursery
+                   (lambda (sn)
+                     (let alp ((i 0))
+                       (if (fx< i conns)
+                           (let ((conn (fiber-tcp-accept! listener)))
+                             (fiber-spawn
+                              (lambda ()
+                                (with-fiber-tcp-stream
+                                 conn
+                                 (lambda (s)
+                                   (let ((buf (make-u8vector msg-len 0)))
+                                     (let elp ()
+                                       (if (tcp-read-exact! s buf msg-len)
+                                           (begin
+                                             (fiber-tcp-write-all! s buf 0 msg-len)
+                                             (elp))))))))
+                              sn)
+                             (alp (fx+ i 1))))))))
+                n)
+               (let clp ((cid 0))
+                 (if (fx< cid conns)
+                     (begin
+                       (fiber-spawn
+                        (lambda ()
+                          (with-fiber-tcp-stream
+                           (fiber-tcp-connect! "::1" port)
+                           (lambda (s)
+                             (let ((tx (make-u8vector msg-len 0))
+                                   (rx (make-u8vector msg-len 0))
+                                   (base (fx* cid rpcs)))
+                               (let fill ((i 0))
+                                 (if (fx< i msg-len)
+                                     (begin
+                                       (u8vector-set! tx i (fxand (fx+ cid i) 255))
+                                       (fill (fx+ i 1)))))
+                               (let rlp ((r 0))
+                                 (if (fx< r rpcs)
+                                     (begin
+                                       (u8vector-set! tx 0 (fxand r 255))
+                                       (let ((rt0 (now-us)))
+                                         (fiber-tcp-write-all! s tx 0 msg-len)
+                                         (tcp-read-exact! s rx msg-len)
+                                         (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                                       (rlp (fx+ r 1)))))))))
+                        n)
+                       (clp (fx+ cid 1)))))))))
+        128))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_ipv6_tcp_echo" w (* conns rpcs) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7j. ht_async_dns_resolve (1:1 match with Rust tokio::net::lookup_host("localhost:80"))
+;;;     32 concurrent fibers x 20 non-blocking DNS lookups (640 total)
+
+(define (bench-ht-async-dns-resolve w)
+  (let* ((tasks 32)
+         (rounds 20)
+         (samples (make-vector (fx* tasks rounds) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-bench-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let tlp ((tid 0))
+            (if (fx< tid tasks)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (let ((base (fx* tid rounds)))
+                       (let rlp ((r 0))
+                         (if (fx< r rounds)
+                             (let ((rt0 (now-us)))
+                               (let ((res (fiber-resolve-host! "localhost")))
+                                 (if (null? res) (error "dns empty"))
+                                 (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                               (rlp (fx+ r 1)))))))
+                   n)
+                  (tlp (fx+ tid 1))))))))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_dns_resolve" w (* tasks rounds) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
 ;;; 8. ht_spawn_blocking_4k (1:1 match with Rust tokio::task::spawn_blocking 64x64)
 
 (define (bench-ht-spawn-blocking-4k w)
@@ -1233,6 +1340,10 @@
   (bench-ht-async-buf-lines workers)
   (##gc)
   (bench-ht-async-bidir-copy workers)
+  (##gc)
+  (bench-ht-async-ipv6-tcp-echo workers)
+  (##gc)
+  (bench-ht-async-dns-resolve workers)
   (##gc)
   (bench-ht-spawn-blocking-4k workers)
   (##gc)

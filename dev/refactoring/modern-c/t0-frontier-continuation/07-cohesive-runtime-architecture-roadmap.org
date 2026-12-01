@@ -1090,6 +1090,51 @@ Program P15 completes Tokio =tokio::io= ergonomic & throughput parity inside a n
   - *=ht_spawn_blocking_4k=*: *5.25x FASTER* (*553,963* vs *105,555* jobs/s, P50 =99us= vs =592.8us=); *=ht_abort_cancel_sleep=*: *2.66x FASTER* (*136,949* vs *51,434* aborts/s, P50 =2us= vs =8.0us=); *=ht_sem_fast=*: *199.3 Mops/s* (*0.89x*); *=ht_fiber_fanout_100k=*: *2.03 Mtasks/s* (*0.81x*); *=lexa_cap_tail=*: *196.6 Mops/s*; *=effect_tail_resumptive=*: *81.8 Mops/s*; *=gerbil_cap_tail=*: *132.5 Mops/s*.
   - *Next-Milestone Leverage Point (Program P16)*: Native IPv6 (AF_INET6 / dual-stack) + non-blocking DNS resolution (=fiber-resolve-host!= offloaded via =fiber-spawn-blocking=) + async OS signal & subprocess stdio piping (=fiber-signal-channel= / =fiber-process-spawn= backed by =fiber-fd-stream=), plus zero-copy =fiber-buf-reader= / =fiber-tcp-stream= optimizations closing the remaining =ht_async_tcp_stream= & =ht_async_pipe_pingpong= gaps toward 1.0x Tokio!
 
+* Section 125: Program P16 / Stage M64 / Phase C117 — 12-File =io/= Directory (Dual-Stack IPv6 =io/net.scm= & Event-Driven =kqueue=/=pidfd= Subprocess =io/process.scm=), 26/26 Gerbil Bridge & Anti-Masking 4-KPI Parity Scorecard
+
+** Adversarial Reflection, Kernel Race Discovery & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS resolution, and event-driven async subprocess execution inside a 12-file =lib/gambit/fiber/io/= directory while upgrading our 12-core benchmark harness with a rigorous anti-masking 4-KPI Scorecard:
+1. *Unified Dual-Stack IPv4/IPv6 Sockaddr Engine & Zero-Tear IPv6 UDP Peer Cache (=io/c-driver.scm=, =io/c-ffi.scm=, =io/udp.scm=, =io/net.scm=)*: Replaced duplicate sockaddr parsers across all 5 TCP/UDP C primitives with one shared =fiber_parse_sockaddr= supporting IPv4, =::1=, and dual-stack wildcard =::= (=IPV6_V6ONLY = 0=). Upgraded per-worker =peer-bufs= to =s32vector(6)= (=[af, port, w0..w3]=) and single-pointer immutable =objbox= =peer-cache= to hold =#(4 ip s)= / =#(6 w0 w1 w2 w3 s)= with *zero allocation and zero family/address tearing* on both IPv4 and IPv6. Added =io/net.scm= (11th =io/= module) providing =fiber-ipv6-address?= and non-blocking =fiber-resolve-host!= offloaded via =fiber-blocking-call= / =fiber-blocking-call-timeout=.
+2. *Kernel-Event-Driven =posix_spawn= + =kqueue(EVFILT_PROC)= / =pidfd_open= Async Subprocesses (=io/process.scm=, 12th =io/= module)*:
+   - *Catch #1 (=p=1= Blocking Syscall Stall)*: Initial =waitid(P_PID, pid, WEXITED|WNOWAIT)= inside =fiber-spawn-blocking= stalled single-processor =-:p1= runs for 30s on =/bin/sleep 30= because =___BEGIN_BLOCKING_FFI= unparks GC for other SMP processors rather than yielding a single OS processor. Replaced with a *purely event-driven, zero-blocking* kernel exit watcher: nested =kqueue(EVFILT_PROC | NOTE_EXIT | EV_ONESHOT)= on Darwin/BSD (=pidfd_open= on Linux) registered directly into the outer =fiber_io_reactor= — consuming *zero blocking-pool threads* and waking in microseconds even at =p=1=!
+   - *Catch #2 (Darwin XNU =NOTE_EXIT= vs =SZOMB= Kernel Ordering Race)*: 40-run =p=12= stress (run 10/40) exposed XNU firing one-shot =NOTE_EXIT= early in =exit1()= ~50us before marking =SZOMB= visible to =waitid(WNOHANG)=; re-parking on the spent =EV_ONESHOT= edge caused a hang. Fixed via =%io-c-process-watch-fired?= (non-blocking =kevent(0)= / =poll(0)=): once =NOTE_EXIT= fires, the reaper never re-parks on the spent edge and yields briefly until =SZOMB= completes, then acquires =proc->lock=, sets =state = REAPED=, and reaps ONCE via =waitpid(WNOHANG)= (100% PID-reuse ABA immune; subsequent *40/40 =test/io.scm= + 40/40 full =test/test.scm= = 80/80 =p=12= stress PASS*!).
+3. *Anti-Masking 4-KPI Benchmark Scorecard (=benchmarks/rust-smp/run_frontier_12c_report.py=)*: Upgraded our 12-core report to publish: (a) Overall & Grouped Geometric Means (excluding =batch16= double-counting), (b) Worst Throughput Ratio (=min G/R=), (c) Worst Tail-Latency Ratio (=max G_P99/R_P99=), (d) Throughput Win Share & P99 Parity Share, plus explicit per-row =Lat Unit= (eliminating batch vs per-op confusion) and =G GCs(ms)= (directly exposing GC pause contributions to P99!).
+
+** Runtime Implementation (12 Files in =lib/gambit/fiber/= + 26/26 Gerbil Bridge + 20-Workload Modular Rust Crate)
+
+1. *=io/c-driver.scm= & =io/c-ffi.scm=*: Added =fiber_parse_sockaddr=, =fiber_sockaddr_port=, =fiber_posix_spawn_piped= (=FD_CLOEXEC= + =posix_spawn=/=posix_spawnp= with zero FD leaks), =fiber_proc_watch_open= (=kqueue EVFILT_PROC= / Linux =pidfd_open=), =%io-c-ip-meta->string=, =%io-c-resolve-host-blocking=, =%io-c-process-spawn=, =%io-c-process-watch-open=, =%io-c-process-watch-fired?=, =%io-c-process-peek-exited=, =%io-c-process-reap-nohang=, and =%io-c-process-kill!=.
+2. *=io/reactor.scm= & =io/udp.scm=*: Upgraded per-worker =peer-bufs= to =s32vector(6)= and =%fudp-resolve-peer-host!= to zero-alloc atomic IPv4/IPv6 caching.
+3. *=io/net.scm= (NEW — 11th =io/= module) & =io/process.scm= (NEW — 12th =io/= module)*: Added 13 public APIs (=fiber-ipv6-address?=, =fiber-resolve-host!=, =fiber-process?=, =fiber-process-spawn=, =fiber-process-pid=, =fiber-process-stdin/stdout/stderr=, =fiber-process-exited?=, =fiber-process-try-wait!=, =fiber-process-wait!=, =fiber-process-kill!=, =with-fiber-process=).
+4. *=fiber.scm=, =makefile=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=, =test/io.scm=*: Wired =io/net.scm= & =io/process.scm=, exported all 13 APIs, and added Section 13 unit tests (IPv6 TCP/UDP + peer cache + 0-byte datagram, non-blocking DNS, piped =/bin/cat= + =fiber-buf-reader/writer=, =stderr= + exit code 7, =/bin/sleep 30= timeout/kill/-9/stale-kill=#f=, early-exception cleanup zero zombies/FDs).
+5. *Gerbil-SMP Bridge*: Exported all 13 APIs in =dev/refactoring/modern-c/bridges/gerbil-fiber-bridge.ss= and expanded =dev/refactoring/modern-c/tests/gerbil-gambit-fiber-bridge-test.ss= from *24 -> 26 tests*.
+6. *Modular Rust Benchmark Crate*: Added =workloads/io/net.rs= (=ht_async_dns_resolve=) and unified IPv4/IPv6 =measure_tcp_echo_on= in =workloads/io/tcp.rs= (=ht_async_ipv6_tcp_echo=), paired in =gambit_fiber_bench.scm= and =run_frontier_12c_report.py= (*0 Rust warnings*).
+
+** Formal Verification (3-Layer Proof Stack — =waitid(WNOWAIT)= PID-Reuse ABA & Dual-Stack IPv6 Peer Cache)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_process_waitid_and_ipv6_cache_smp.qnt=):
+  - *3/3* deterministic tests passing (=113ms=): =killVsReapRecycleAbaImmuneTest=, =killAliveThenReapTest=, =dualStackIpv6PeerCacheTest=.
+  - *10,000* random traces (=152ms=, =65,789 traces/s=): *0 invariant violations* on =allInv=.
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoProcessWaitidAndIpv6CacheRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =proc_init_inv=, =child_exit_preserves_inv=, =reaper_waitid_preserves_inv=, =reaper_reap_preserves_inv=, =os_recycle_preserves_inv=, =killer_never_kills_recycled=, =peer_cache_publish_v4_inv=, =peer_cache_publish_v6_inv=, and =peer_cache_no_family_tear=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-process-waitid-and-ipv6-cache-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 8 --unwinding-assertions=): *0 of 202 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_REAP_BEFORE_LOCK=, =MUTANT_KILL_WITHOUT_LOCK=, =MUTANT_KILL_IGNORES_REAPED=, =MUTANT_DOUBLE_REAP=, and =MUTANT_IPV6_CACHE_TORN_FAMILY=.
+
+** Verification & 20-Workload Anti-Masking 4-KPI Scorecard vs Official Rust =tokio 1.54.1=
+
+- *Hygiene & paren audits*: *0 hits* / *0 errors*; *Rust crate*: =cargo build --release --offline --locked= *0 warnings*.
+- *Dual-target builds*: Official =##build-module= C and JS built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (Section 13 IPv6 + DNS + async subprocesses): *3,777 / 3,777 PASS* at =p=1= (=12.58s=), *3,776 / 3,776 PASS* at =p=4= (=5.01s=), *3,777 / 3,777 PASS* at =p=12= (=4.75s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=183.0s=); *Adversarial =p=12= stress*: *80/80 PASS* (40/40 =test/io.scm= in =38.1s= + 40/40 full =test/test.scm= in =297.1s=).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=11.02s=), =p=4= (=8.81s=), =p=12= (=9.94s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=1.38s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *26/26 PASS* at =p=1= (=5.56s=), =p=4= (=2.48s=), =p=12= (=2.55s=).
+- *Executive 4-KPI Scorecard (Host Load 35.08 -> 19.67 — note heavy sibling compilation skew during Gambit phase!)*:
+  - *Overall Paired Geomean (18 distinct paired workloads)*: *0.637x* (arith mean *0.841x*); Group Geomeans: *Scheduler & Channels = 0.505x*, *Async I/O Matrix = 0.635x*, *Sync/Offload/Cancel = 0.877x*.
+  - *New P16 =ht_async_ipv6_tcp_echo=*: *53,103 RPC/s* vs Tokio *59,941 RPC/s* (*0.89x*, P50 =410us= *beating* Tokio =431.5us=); *=ht_async_dns_resolve=*: *2,466* vs *6,264* lookups/s (*0.39x*).
+  - *Wins under heavy load*: *=ht_async_tcp_select_mux=* (*2.32x*, P99 *0.15x* = 6.7x lower than Tokio, *0 GCs*), *=ht_abort_cancel_sleep=* (*3.50x*, P99 *0.11x*), *=ht_fiber_fanout_100k=* (*1.12x*).
+  - *Next-Milestone Priority (Program P17 — Scientific Tail-Latency, Scaling $E_{12}$ & Coordinated-Omission-Free $Q_{\text{SLO}}$ Audit + Root-Cause P99 Fixes)*: Build alternating-pair (=G, R, G, R=) isolated-process benchmark runner with confidence intervals; sweep =spawn_blocking= task weight (=0us..1ms=) & abort-stage timestamps; instrument 4-timestamp latency breakdown (submit -> runnable -> start -> complete + GC pause) to root-cause P99 spikes (=ht_select_4ch_fanin=, =ht_async_unix_echo=, =ht_async_tcp_echo=, =ht_fiber_fanout_100k=); collect =1/2/4/8/12=-core scaling curves ($E_{12} = Q_{12}/(12 Q_1)$) and open-loop fixed-arrival-rate $Q_{\text{SLO}}$ curves (=wrk2= methodology); then land targeted A/B-proven runtime fixes!
+
+
 
 
 

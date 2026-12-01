@@ -122,6 +122,20 @@ pub const PARITY_MATRIX: &[WorkloadMeta] = &[
         unit: "rpcs/s",
     },
     WorkloadMeta {
+        name: "ht_async_ipv6_tcp_echo",
+        category: "io",
+        rust_api: "tokio::net::TcpStream ([::1] IPv6)",
+        gambit_api: "io/tcp.scm fiber-tcp ([::1] IPv6)",
+        unit: "rpcs/s",
+    },
+    WorkloadMeta {
+        name: "ht_async_dns_resolve",
+        category: "io",
+        rust_api: "tokio::net::lookup_host",
+        gambit_api: "io/net.scm fiber-resolve-host!",
+        unit: "lookups/s",
+    },
+    WorkloadMeta {
         name: "ht_async_tcp_stream",
         category: "io",
         rust_api: "tokio::net::TcpStream 16KiB streaming",

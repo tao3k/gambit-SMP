@@ -263,50 +263,62 @@ def main() -> int:
 
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
+    import math
+
     PARITY_CATEGORIES = [
         (
             "1A. Scheduler, Channels & Select Parity (`tokio::sync`/`spawn`/`select!` vs `(gambit fiber)`)",
+            "Scheduler & Channels",
             [
-                ("ht_effect_pingpong", "make-fiber-channel ping-pong", "tokio::sync::mpsc(16)"),
-                ("ht_generator_stream", "fiber-channel stream", "tokio::sync::mpsc(32)"),
-                ("ht_generator_stream_batch16", "fiber-channel batch16", "tokio::sync::mpsc(32)"),
-                ("ht_fiber_fanout_100k", "with-nursery + fiber-spawn", "tokio::spawn + yield_now"),
-                ("ht_select_4ch_fanin", "fiber-select (4ch)", "tokio::select! (4ch)"),
-                ("lexa_cap_tail", "effect tail handler", "N/A"),
+                ("ht_effect_pingpong", "make-fiber-channel ping-pong", "tokio::sync::mpsc(16)", "batch(100 rts)"),
+                ("ht_generator_stream", "fiber-channel stream", "tokio::sync::mpsc(32)", "batch(200 items)"),
+                ("ht_generator_stream_batch16", "fiber-channel batch16", "tokio::sync::mpsc(32)", "batch(200 items)"),
+                ("ht_fiber_fanout_100k", "with-nursery + fiber-spawn", "tokio::spawn + yield_now", "nursery(1k tasks)"),
+                ("ht_select_4ch_fanin", "fiber-select (4ch)", "tokio::select! (4ch)", "round(64 items)"),
+                ("lexa_cap_tail", "effect tail handler", "N/A", "batch(10k ops)"),
             ],
         ),
         (
             "1B. Native Async I/O Parity Matrix (`tokio::{net,io}` vs `lib/gambit/fiber/io/*`)",
+            "Async I/O Matrix",
             [
-                ("ht_async_tcp_echo", "io/tcp.scm read-exact!/write-all!", "tokio::net::TcpStream RPC"),
-                ("ht_async_tcp_stream", "io/tcp.scm 16KiB stream", "tokio::net::TcpStream 16KiB"),
-                ("ht_async_tcp_fanout_128", "io/tcp.scm 128-conn fanout", "tokio::net::TcpListener 128"),
-                ("ht_async_tcp_select_mux", "fiber-select (4x TCP)", "tokio::select! (4x TCP)"),
-                ("ht_async_udp_echo", "io/udp.scm recv-from!/send-to!", "tokio::net::UdpSocket"),
-                ("ht_async_unix_echo", "io/unix.scm AF_UNIX RPC", "tokio::net::UnixStream"),
-                ("ht_async_pipe_pingpong", "io/fd.scm OS pipe", "tokio::net::unix::pipe"),
-                ("ht_async_buf_lines", "io/buf.scm BufReader/Writer + split", "tokio::io::BufReader/Writer + into_split"),
-                ("ht_async_bidir_copy", "io/buf.scm copy-bidirectional!", "tokio::io::copy_bidirectional"),
+                ("ht_async_tcp_echo", "io/tcp.scm read-exact!/write-all!", "tokio::net::TcpStream RPC", "1 rpc (64B)"),
+                ("ht_async_ipv6_tcp_echo", "io/tcp.scm [::1] IPv6 RPC", "tokio::net::TcpStream [::1] IPv6", "1 rpc (64B)"),
+                ("ht_async_dns_resolve", "io/net.scm fiber-resolve-host!", "tokio::net::lookup_host", "1 lookup"),
+                ("ht_async_tcp_stream", "io/tcp.scm 16KiB stream", "tokio::net::TcpStream 16KiB", "1 stream (2MiB)"),
+                ("ht_async_tcp_fanout_128", "io/tcp.scm 128-conn fanout", "tokio::net::TcpListener 128", "1 rpc (256B)"),
+                ("ht_async_tcp_select_mux", "fiber-select (4x TCP)", "tokio::select! (4x TCP)", "1 lane (200 msgs)"),
+                ("ht_async_udp_echo", "io/udp.scm recv-from!/send-to!", "tokio::net::UdpSocket", "1 dgram (64B)"),
+                ("ht_async_unix_echo", "io/unix.scm AF_UNIX RPC", "tokio::net::UnixStream", "1 rpc (64B)"),
+                ("ht_async_pipe_pingpong", "io/fd.scm OS pipe", "tokio::net::unix::pipe", "1 rt (64B)"),
+                ("ht_async_buf_lines", "io/buf.scm BufReader/Writer + split", "tokio::io::BufReader/Writer + into_split", "1 line (64B)"),
+                ("ht_async_bidir_copy", "io/buf.scm copy-bidirectional!", "tokio::io::copy_bidirectional", "1 lane (512KiB)"),
             ],
         ),
         (
             "1C. Sync, Blocking Offload & Structured Cancellation Parity",
+            "Sync / Offload / Cancel",
             [
-                ("ht_spawn_blocking_4k", "blocking.scm spawn-blocking", "tokio::task::spawn_blocking"),
-                ("ht_sem_fast", "locks.scm semaphore try-acquire!", "tokio::sync::Semaphore"),
-                ("ht_abort_cancel_sleep", "fiber-local + sleep + abort!", "task_local! + sleep + abort"),
+                ("ht_spawn_blocking_4k", "blocking.scm spawn-blocking", "tokio::task::spawn_blocking", "batch(64 jobs)"),
+                ("ht_sem_fast", "locks.scm semaphore try-acquire!", "tokio::sync::Semaphore", "batch(10k ops)"),
+                ("ht_abort_cancel_sleep", "fiber-local + sleep + abort!", "task_local! + sleep + abort", "1 abort+join"),
             ],
         ),
     ]
 
-    lines = [
-        f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Semantic Parity Matrix Report",
-        "",
-    ]
+    def geomean(xs: list[float]) -> float:
+        return math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else 0.0
+
+    # Collect rigorous summary KPIs (unmasked by arithmetic outliers)
+    all_ratios: list[tuple[str, float, float]] = []  # (name, tput_ratio, p99_ratio_g_over_r)
+    cat_ratios: dict[str, list[tuple[str, float, float]]] = {}
+    section_blocks: list[str] = []
     seen_keys: set[str] = set()
-    for heading, specs in PARITY_CATEGORIES:
+
+    for heading, cat_label, specs in PARITY_CATEGORIES:
         rows = []
-        for k, g_api, r_api in specs:
+        cat_list: list[tuple[str, float, float]] = []
+        for k, g_api, r_api, lat_unit in specs:
             gv = report["gambit_fiber"].get(k)
             if not gv:
                 continue
@@ -317,18 +329,74 @@ def main() -> int:
             r_p50 = f"{rv['p50_us']:.1f}us" if rv else "N/A"
             r_p99 = f"{rv['p99_us']:.1f}us" if rv else "N/A"
             r_rss = f"{rv['rss_mib']:.1f}MiB" if rv else "N/A"
-            ratio = f"{gv['ops_per_sec'] / rv['ops_per_sec']:.2f}x" if (rv and rv["ops_per_sec"] > 0) else "N/A"
+            ratio_v = (gv["ops_per_sec"] / rv["ops_per_sec"]) if (rv and rv["ops_per_sec"] > 0) else None
+            p99_ratio_v = (gv["p99_us"] / rv["p99_us"]) if (rv and rv["p99_us"] > 0) else None
+            ratio = f"{ratio_v:.2f}x" if ratio_v is not None else "N/A"
+            p99_r_str = f"{p99_ratio_v:.2f}x" if p99_ratio_v is not None else "N/A"
+            gc_str = f"{gv['gcs']} ({gv['gc_ms']}ms)"
+            if ratio_v is not None and k != "ht_generator_stream_batch16":
+                entry = (k, ratio_v, p99_ratio_v if p99_ratio_v is not None else 1.0)
+                all_ratios.append(entry)
+                cat_list.append(entry)
             rows.append(
-                f"| `{k}` | {g_api} | {r_api} | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gv['rss_mib']}MiB | {r_ops} | {r_p50} | {r_p99} | {r_rss} | {ratio} |"
+                f"| `{k}` | {lat_unit} | {gv['ops_per_sec']:,} | {gv['p50_us']}us | {gv['p99_us']}us | {gc_str} | {gv['rss_mib']}MiB | {r_ops} | {r_p50} | {r_p99} | {r_rss} | {ratio} | {p99_r_str} |"
             )
+        if cat_list:
+            cat_ratios[cat_label] = cat_list
         if rows:
-            lines += [
+            section_blocks += [
                 f"## {heading}",
-                "| Workload | Gambit API | Rust Tokio API | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
-                "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| Workload | Lat Unit | Gambit ops/s | G P50 | G P99 | G GCs(ms) | G RSS | Rust ops/s | R P50 | R P99 | R RSS | Tput G/R | P99 G/R |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
                 *rows,
                 "",
             ]
+
+    # Compute executive scorecard (4 anti-masking KPIs)
+    scorecard_lines: list[str] = []
+    if all_ratios:
+        gm_all = geomean([r for _, r, _ in all_ratios])
+        am_all = sum(r for _, r, _ in all_ratios) / len(all_ratios)
+        worst_tput = min(all_ratios, key=lambda x: x[1])
+        worst_p99 = max(all_ratios, key=lambda x: x[2])
+        tput_wins = sum(1 for _, r, _ in all_ratios if r >= 1.0)
+        p99_wins = sum(1 for _, _, pr in all_ratios if pr <= 1.0)
+        report["summary_kpis"] = {
+            "paired_count": len(all_ratios),
+            "geomean_all": round(gm_all, 4),
+            "arithmean_all": round(am_all, 4),
+            "worst_tput": {"workload": worst_tput[0], "ratio": round(worst_tput[1], 4)},
+            "worst_p99_g_over_r": {"workload": worst_p99[0], "ratio": round(worst_p99[2], 4)},
+            "tput_win_share": f"{tput_wins}/{len(all_ratios)}",
+            "p99_parity_share": f"{p99_wins}/{len(all_ratios)}",
+            "grouped_geomeans": {
+                c: round(geomean([r for _, r, _ in lst]), 4) for c, lst in cat_ratios.items()
+            },
+        }
+        scorecard_lines += [
+            "## 0. Executive Parity Scorecard (Anti-Masking KPIs; `batch16` excluded from paired geomean)",
+            "| Metric | Value | Notes |",
+            "|---|---:|---|",
+            f"| **Overall Paired Geomean (`Gambit/Tokio`)** | **{gm_all:.3f}x** | Equal-weight geometric mean across {len(all_ratios)} distinct paired workloads (arith mean: {am_all:.3f}x) |",
+        ]
+        for c, lst in cat_ratios.items():
+            scorecard_lines.append(
+                f"| Group Geomean — **{c}** | **{geomean([r for _, r, _ in lst]):.3f}x** | {len(lst)} workloads |"
+            )
+        scorecard_lines += [
+            f"| **Worst Throughput Ratio (`min G/R`)** | **{worst_tput[1]:.3f}x** | `{worst_tput[0]}` |",
+            f"| **Worst Tail-Latency Ratio (`max G_P99/R_P99`)** | **{worst_p99[2]:.2f}x** | `{worst_p99[0]}` (lower is better; `<= 1.00x` beats Tokio P99) |",
+            f"| **Throughput Win Share (`G/R >= 1.00x`)** | **{tput_wins} / {len(all_ratios)}** | Workloads where Gambit throughput >= Tokio |",
+            f"| **P99 Latency Parity Share (`G_P99 <= R_P99`)** | **{p99_wins} / {len(all_ratios)}** | Workloads where Gambit P99 <= Tokio P99 |",
+            "",
+        ]
+
+    lines = [
+        f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Semantic Parity Matrix Report",
+        "",
+        *scorecard_lines,
+        *section_blocks,
+    ]
     # Emit any remaining uncategorized workloads transparently
     extra_rows = []
     for k, gv in report["gambit_fiber"].items():
