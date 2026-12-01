@@ -27,7 +27,7 @@ def classify(path, size=0, mode='100644'):
     if not parts or name.startswith('/') or '..' in parts or '\\' in name or str(PurePosixPath(name)) != name:
         return decision('unclassified', False, 'noncanonical path')
     if mode == '160000':
-        return decision('maintained-source', name.startswith('vendor/'), 'pinned vendor Git link')
+        return decision('maintained-source', name.startswith(('vendor/', 'verification/')), 'pinned vendor/verification Git link')
     if mode not in ('100644', '100755'):
         return decision('unclassified', False, 'aliases and special storage require explicit review')
     if name.startswith(_items('forbiddenPrefixes')):

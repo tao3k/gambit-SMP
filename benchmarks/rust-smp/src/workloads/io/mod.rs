@@ -9,6 +9,7 @@
 pub mod buf;
 pub mod net;
 pub mod pipe;
+pub mod slo;
 pub mod tcp;
 pub mod udp;
 pub mod unix;

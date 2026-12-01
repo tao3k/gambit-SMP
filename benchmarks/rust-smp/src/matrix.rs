@@ -213,6 +213,56 @@ pub const PARITY_MATRIX: &[WorkloadMeta] = &[
         gambit_api: "with-fiber-local + fiber-sleep-cancelable! + fiber-task-abort!",
         unit: "aborts/s",
     },
+    // Adversarial Attack & Open-Loop Coordinated-Omission-Free Q_SLO Matrix
+    WorkloadMeta {
+        name: "ht_spawn_blocking_w10us",
+        category: "eval",
+        rust_api: "tokio::task::spawn_blocking (10us spin)",
+        gambit_api: "blocking.scm fiber-spawn-blocking (10us spin)",
+        unit: "jobs/s",
+    },
+    WorkloadMeta {
+        name: "ht_spawn_blocking_w100us",
+        category: "eval",
+        rust_api: "tokio::task::spawn_blocking (100us spin)",
+        gambit_api: "blocking.scm fiber-spawn-blocking (100us spin)",
+        unit: "jobs/s",
+    },
+    WorkloadMeta {
+        name: "ht_spawn_blocking_w500us",
+        category: "eval",
+        rust_api: "tokio::task::spawn_blocking (500us spin)",
+        gambit_api: "blocking.scm fiber-spawn-blocking (500us spin)",
+        unit: "jobs/s",
+    },
+    WorkloadMeta {
+        name: "ht_abort_stages",
+        category: "eval",
+        rust_api: "JoinHandle::abort -> await -> Drop guard (3-stage)",
+        gambit_api: "fiber-task-abort! -> fiber-await -> with-finally (3-stage)",
+        unit: "aborts/s",
+    },
+    WorkloadMeta {
+        name: "ht_slo_tcp_rpc_20k",
+        category: "slo",
+        rust_api: "Open-loop 20k req/s CO-free TCP RPC (32 conns)",
+        gambit_api: "Open-loop 20k req/s CO-free fiber-tcp RPC (32 conns)",
+        unit: "rpcs/s",
+    },
+    WorkloadMeta {
+        name: "ht_slo_tcp_rpc_50k",
+        category: "slo",
+        rust_api: "Open-loop 50k req/s CO-free TCP RPC (32 conns)",
+        gambit_api: "Open-loop 50k req/s CO-free fiber-tcp RPC (32 conns)",
+        unit: "rpcs/s",
+    },
+    WorkloadMeta {
+        name: "ht_slo_tcp_rpc_100k",
+        category: "slo",
+        rust_api: "Open-loop 100k req/s CO-free TCP RPC (32 conns)",
+        gambit_api: "Open-loop 100k req/s CO-free fiber-tcp RPC (32 conns)",
+        unit: "rpcs/s",
+    },
 ];
 
 pub fn lookup(name: &str) -> Option<&'static WorkloadMeta> {

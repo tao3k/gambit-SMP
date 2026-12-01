@@ -324,12 +324,17 @@ def reproducible_source(ctx, name):
 
     A ``lib/_*.c`` file in the runtime can embed the cache directory. That byte
     string is a build product. The reviewable source byte is the source-lock
-    candidate, or the ``vendor/gambit`` file when the lock does not list it.
+    candidate, the blob at the locked submodule revision when the lock pins a
+    revision, or the ``vendor/gambit`` file when no lock revision applies.
     """
+    import hashlib
+    from gambit_smp import task_processes
     from gambit_smp.recipes import read_json, source_path
     if not isinstance(name, str) or name.startswith("/") or ".." in Path(name).parts:
         return None
     locked = None
+    locked_rev = None
+    locked_sub = "vendor/gambit"
     steps = ctx.receipt.get("plannedSteps") or []
     for step in steps:
         lock_name = (step.get("arguments") or {}).get("sourceLock")
@@ -339,11 +344,24 @@ def reproducible_source(ctx, name):
             lock = read_json(source_path(ctx.root, lock_name))
         except (OSError, ValueError):
             continue
+        if locked_rev is None and isinstance(lock.get("revision"), str):
+            locked_rev = lock["revision"]
+            if isinstance(lock.get("submodule"), str):
+                locked_sub = lock["submodule"]
         files = lock.get("files")
         row = files.get(name) if isinstance(files, dict) else None
         if isinstance(row, dict) and isinstance(row.get("candidateSha256"), str):
             locked = row["candidateSha256"]
             break
+    if locked is None and locked_rev is not None:
+        sub_dir = ctx.root / locked_sub
+        if sub_dir.is_dir():
+            blob = task_processes.run(
+                ["git", "-C", str(sub_dir), "cat-file", "blob", f"{locked_rev}:{name}"],
+                capture_output=True,
+            )
+            if blob.returncode == 0:
+                return hashlib.sha256(blob.stdout).hexdigest()
     vendor = ctx.root / "vendor/gambit" / name
     vendor_digest = digest(vendor) if vendor.is_file() and not vendor.is_symlink() else None
     if locked is not None and vendor_digest is not None and locked != vendor_digest:

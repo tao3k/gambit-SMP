@@ -101,6 +101,27 @@ pub fn warmup(
         "ht_abort_cancel_sleep" => {
             let _ = sync::measure_ht_abort_cancel_sleep(rt);
         }
+        "ht_spawn_blocking_w10us" => {
+            let _ = sync::measure_ht_spawn_blocking_w10us(rt);
+        }
+        "ht_spawn_blocking_w100us" => {
+            let _ = sync::measure_ht_spawn_blocking_w100us(rt);
+        }
+        "ht_spawn_blocking_w500us" => {
+            let _ = sync::measure_ht_spawn_blocking_w500us(rt);
+        }
+        "ht_abort_stages" => {
+            let _ = sync::measure_ht_abort_stages(rt);
+        }
+        "ht_slo_tcp_rpc_20k" => {
+            let _ = io::slo::measure_ht_slo_tcp_rpc_20k(rt);
+        }
+        "ht_slo_tcp_rpc_50k" => {
+            let _ = io::slo::measure_ht_slo_tcp_rpc_50k(rt);
+        }
+        "ht_slo_tcp_rpc_100k" => {
+            let _ = io::slo::measure_ht_slo_tcp_rpc_100k(rt);
+        }
         "full_load_hybrid_tokio_rayon" => {
             compute::bench_full_load_hybrid(rt, pool, ncpu, 26, 200);
         }
@@ -148,6 +169,13 @@ pub fn run_once(
         "ht_spawn_blocking_4k" => sync::measure_ht_spawn_blocking_4k(rt),
         "ht_sem_fast" => sync::measure_ht_sem_fast(rt, workers),
         "ht_abort_cancel_sleep" => sync::measure_ht_abort_cancel_sleep(rt),
+        "ht_spawn_blocking_w10us" => sync::measure_ht_spawn_blocking_w10us(rt),
+        "ht_spawn_blocking_w100us" => sync::measure_ht_spawn_blocking_w100us(rt),
+        "ht_spawn_blocking_w500us" => sync::measure_ht_spawn_blocking_w500us(rt),
+        "ht_abort_stages" => sync::measure_ht_abort_stages(rt),
+        "ht_slo_tcp_rpc_20k" => io::slo::measure_ht_slo_tcp_rpc_20k(rt),
+        "ht_slo_tcp_rpc_50k" => io::slo::measure_ht_slo_tcp_rpc_50k(rt),
+        "ht_slo_tcp_rpc_100k" => io::slo::measure_ht_slo_tcp_rpc_100k(rt),
         "full_load_hybrid_tokio_rayon" => {
             measure(|| compute::bench_full_load_hybrid(rt, pool, ncpu * 2, 37, 10_000))
         }
