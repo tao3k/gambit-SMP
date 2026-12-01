@@ -212,5 +212,82 @@
   (let ((direct (with-handler ((tail: (bridge-add x) (+ x 100))) (perform bridge-add eff-res))))
     (check "gerbil-std-control-interop" (= direct 123))))
 
+;; 6. Persistent fiber-runtime + Lock-Free Concurrent Spawn/Join + Vectored TCP readv/writev
+(let ((multi-sum 0)
+      (indep-ok? #f)
+      (drain-ok? #f)
+      (vectored-ok? #f))
+  (with-fiber-runtime
+   (lambda (rt)
+     ;; Concurrent Gerbil OS threads submitting via lock-free fiber-runtime-spawn/join!
+     (let* ((threads
+             (let lp ((i 0) (acc '()))
+               (if (fx= i 8)
+                 acc
+                 (lp (fx+ i 1)
+                     (cons (thread-start!
+                            (make-thread
+                             (lambda ()
+                               (let ((h (fiber-runtime-spawn
+                                         rt
+                                         (lambda ()
+                                           (fiber-yield)
+                                           (fx* (fx+ i 1) 10)))))
+                                 (and (fiber-runtime-join-handle? h)
+                                      (fiber-runtime-join! h))))))
+                           acc)))))
+            (tot (let lp ((ts threads) (s 0))
+                   (if (null? ts) s (lp (cdr ts) (fx+ s (thread-join! (car ts))))))))
+       (set! multi-sum tot))
+     ;; block-on completes independently while background spawn sleeps
+     (let* ((bg (fiber-runtime-spawn rt (lambda () (fiber-sleep! 0.02) 'bg-done)))
+            (fast (fiber-runtime-block-on rt (lambda () 'fast-done))))
+       (set! indep-ok? (and (eq? fast 'fast-done) (eq? (fiber-runtime-join! bg) 'bg-done))))
+     ;; Vectored TCP readv/writev + read-exact! inside persistent runtime
+     (set! vectored-ok?
+       (fiber-runtime-block-on
+        rt
+        (lambda ()
+          (with-fiber-tcp-listener
+           "127.0.0.1" 0
+           (lambda (ln)
+             (let ((port (fiber-tcp-listener-port ln))
+                   (tx (vector (u8vector 1 2 3) (u8vector 4 5 6 7) (u8vector 8 9)))
+                   (rx (vector (make-u8vector 3 0) (make-u8vector 4 0) (make-u8vector 2 0))))
+               (fiber-with-nursery
+                (lambda (fn)
+                  (let ((srv (fiber-async
+                              (lambda ()
+                                (with-fiber-tcp-stream
+                                 (fiber-tcp-accept! ln)
+                                 (lambda (s)
+                                   (let ((n (fiber-tcp-readv! s rx 5.0 'to)))
+                                     (fiber-tcp-write-all! s (u8vector n) 0 1 5.0 'to)))))
+                              fn)))
+                    (with-fiber-tcp-stream
+                     (fiber-tcp-connect! "127.0.0.1" port)
+                     (lambda (c)
+                       (let ((ack (make-u8vector 1 0)))
+                         (fiber-tcp-writev! c tx 5.0 'to)
+                         (fiber-tcp-read-exact! c ack 0 1 5.0 'to)
+                         (fiber-await srv)
+                         (and (= (u8vector-ref ack 0) 9)
+                              (equal? tx rx)))))))))))))))
+   workers: 4)
+  ;; Graceful shutdown drains background spawned tasks with zero orphans
+  (let* ((rt (make-fiber-runtime workers: 2))
+         (done (make-atomic-fxbox 0))
+         (h1 (fiber-runtime-spawn rt (lambda () (fiber-sleep! 0.015) (atomic-fxbox-fetch-add! done 1 (memory-order release)) 11)))
+         (h2 (fiber-runtime-spawn rt (lambda () (fiber-sleep! 0.015) (atomic-fxbox-fetch-add! done 1 (memory-order release)) 22))))
+    (fiber-runtime-shutdown! rt)
+    (set! drain-ok?
+      (and (fiber-runtime-closed? rt)
+           (= (atomic-fxbox-ref done (memory-order acquire)) 2)
+           (= (+ (fiber-runtime-join! h1) (fiber-runtime-join! h2)) 33))))
+  (check "gerbil-rt-concurrent-spawn-join" (= multi-sum 360))
+  (check "gerbil-rt-block-on-independent" indep-ok?)
+  (check "gerbil-rt-vectored-tcp-io" vectored-ok?)
+  (check "gerbil-rt-shutdown-drain-zero-orphans" drain-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))

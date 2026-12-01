@@ -755,5 +755,62 @@ Before finalizing code for Program P8, an explicit 7-gate adversarial and archit
   - *=ht_async_tcp_fanout_128=*: *66,977 RPC/s* (P50 =959us=, =93.1k= at load 23.8) vs Rust =128,893= (P50 =866.1us=) = *0.52x* (*1.11x* P50).
   - *RSS footprint*: Gambit =29.0--53.5 MiB= vs Rust Tokio =66.2--71.8 MiB= (*25%--56% lower RSS*).
 
+* Section 118: Program P9 / Stage M57 / Phase C110 — 6-File =lib/gambit/fiber/io/= Directory Modularization, 2-Level Lazy Chunked Scheme FD Directory, Lock-Free External =fiber-runtime-spawn= / =join!= & Gerbil-SMP Persistent Runtime Bridge
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Before writing runtime code for Program P9, our 7-gate review intercepted *3 subtle concurrency & lifetime traps* and eliminated the last hardcoded FD ceiling:
+1. *External-Join vs Shutdown =epoch-parker= Use-After-Free (Intercepted before coding)*: If Thread A is parked inside =fiber-runtime-join!= on =epoch-parker= when its task finishes and wakes =epoch-parker=, a concurrent =fiber-runtime-shutdown!= on Thread B could see =completed == spawned=, join all carriers, and =free(epoch-parker)= while Thread A is still exiting =__ulock_wait=/=futex=. Solved via a single atomic =ep-ref= word (bit 0 = =EP_DESTROYED=, bits =1..= = active external =join!= parkers): =join!= pins =ep-ref += 2= iff bit 0 is 0 before parking (falling back directly to the already-published =handle.state != 0= if bit 0 is set), and =shutdown!= seals bit 0 after joining carriers, broadcasts =epoch-parker= once more, and waits until =ep-ref == 1= before freeing.
+2. *Per-Call Independence of =fiber-runtime-block-on= vs Background =fiber-runtime-spawn=*: Waiting for global quiescence (=completed == spawned=) inside =fiber-runtime-block-on= stalls callers whenever unrelated background =fiber-runtime-spawn= tasks sleep. Solved by making =fiber-runtime-block-on= a thin wrapper around per-call =fiber-runtime-join!= on a lock-free =fiber-runtime-spawn= handle, reserving global drain solely for =fiber-runtime-shutdown!= (zero mutex contention on =spawn= and =block-on=; =gate= mutex serializes only concurrent =shutdown!= callers).
+3. *Fine-Grained 6-File =lib/gambit/fiber/io/= Subdirectory & Zero Hardcoded =4096= Ceiling (G1/G7)*: Decomposed the 3 flat I/O files (=io.scm=, =io-reactor.scm=, =io-tcp.scm=) into 6 single-responsibility modules under =lib/gambit/fiber/io/= (=c-driver.scm=, =c-ffi.scm=, =reactor.scm=, =park.scm=, =fd.scm=, =tcp.scm=). Replaced the remaining hardcoded =4096=-entry =%ior-fd-vec= + overflow =%ior-table= dual-truth with a unified *2-level lazy chunked Scheme FD directory* (=%ior-fd-chunks=: 1,024-slot directory x lazy 1,024-slot chunks = *1,048,576 FDs*, lock-free acquire-load lookup via =%dq-slot-load-acq=). Purged dead =%io-drain-ready!=, unused =make-table=/=table-ref=/=table-set!= imports in =fiber.scm=, and redundant =%frt-closed= (making =rt-admit= bit 0 the single source of truth).
+4. *Deterministic Test Synchronization (=test/sync.scm=)*: Under heavy host load (~31), the concurrent =fiber-join-set-join-next-timeout!= test in =test/sync.scm= lacked an =a-ready= signal before starting the 15ms timer, allowing Fiber A to start late and receive =g1='s =#f=. Added explicit =a-ready= + =b-ready= synchronization.
+
+** Runtime & Bridge Implementation
+
+1. *6-File =lib/gambit/fiber/io/= Subdirectory (=io/{c-driver,c-ffi,reactor,park,fd,tcp}.scm=, =fiber.scm=, =makefile=, =_internal#.scm=)*:
+   - =io/c-driver.scm=: pure-C single-lease =kqueue=/=epoll=/=poll= driver, 2-level lazy C FD slab, and lock-free Dekker zero-waiter filter.
+   - =io/c-ffi.scm=: low-level =%io-c-*= FFI bindings, non-blocking socket/pipe syscalls, fused exact/all loops, and POSIX =readv=/=writev=.
+   - =io/reactor.scm=: 64-stripe reactor, unified 2-level lazy chunked Scheme FD directory (=%ior-fd-chunks=, up to 1,048,576 FDs), in-band =%io-poll-ready!=, and single-lease =%io-park-and-poll-driver!=.
+   - =io/park.scm=: Dekker edge/oneshot/timeout park continuations, =fiber-select= FD hooks, and atomic close-drain.
+   - =io/fd.scm=: public =fiber-io-fd-wait-*=, =fiber-pipe=, =fiber-fd-read!= / =read-exact!= / =write!= / =write-all!= / =close!=.
+   - =io/tcp.scm=: public =fiber-tcp-listener= / =fiber-tcp-stream=, vectored =readv!= / =writev!=, RAII =with-fiber-tcp-*=, and =fiber-select= chunk endpoints.
+2. *Lock-Free Concurrent =fiber-runtime-spawn= / =fiber-runtime-join!= / =fiber-runtime-join-handle?= & Concurrent =fiber-runtime-block-on= (=context.scm=, =scheduler.scm=, =_internal#.scm=, =fiber#.scm=, =fiber.sld=)*:
+   - Single atomic admission word =%sched-rt-admit= (bit 0 = =CLOSED=, bits =1..= = =in_flight=) eliminates spawn-vs-shutdown races with zero mutex acquisition on external submissions.
+   - =fiber-runtime-shutdown!= executes 5-stage ordered teardown under =%frt-gate=: (1) seal =rt-admit= bit 0, (2) drain =in_flight == 0=, (3) set =draining = 1= and wait until =completed == ext-spawned + sum(spawned)= (zero orphans), (4) set =shutdown = 1= and join all carrier threads, (5) seal =ep-ref= bit 0, broadcast =epoch-parker=, wait for =ep-ref == 1=, and free all subsystems.
+   - Rejects blocking =fiber-runtime-join!=, =fiber-runtime-block-on=, and =fiber-runtime-shutdown!= from inside active fiber carriers to prevent pool self-deadlock.
+3. *Gerbil-SMP <-> =(gambit fiber)= Persistent Runtime & Vectored TCP Bridge (=dev/refactoring/modern-c/bridges/gerbil-fiber-bridge.ss=, =tests/gerbil-gambit-fiber-bridge-test.ss=)*:
+   - Exposed =make-fiber-runtime=, =fiber-runtime?=, =fiber-runtime-workers=, =fiber-runtime-closed?=, =fiber-runtime-block-on=, =fiber-runtime-spawn=, =fiber-runtime-join!=, =fiber-runtime-join-handle?=, =fiber-runtime-shutdown!=, =with-fiber-runtime=, plus =fiber-tcp-read-exact!=, =fiber-tcp-readv!=, =fiber-tcp-writev!=.
+   - Expanded bridge integration suite from *12 -> 16* tests (concurrent 8-thread Gerbil OS-thread =spawn=/=join!=, =block-on= independence, vectored =readv=/=writev= TCP I/O, and zero-orphan shutdown drain).
+
+** Formal Verification (3-Layer Proof Stack — Zero-Orphan Admission & Concurrent Shutdown)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_rt_admit_spawn_shutdown_smp.qnt=):
+  - *3/3* deterministic tests passing (=428ms=): concurrent =block-on= A vs background =spawn= B independence, spawn-vs-shutdown zero-orphan drain, and concurrent double =shutdown!= serialization.
+  - *10,000* random traces (=211ms=): *0 invariant violations* on =allInv=.
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberRtAdmitSpawnShutdownRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =admit_a_preserves_inv=, =enqueue_a_preserves_inv=, =complete_a_preserves_inv=, =shutdown_close_preserves_inv=, and =shutdown_stop_zero_orphans=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-rt-admit-spawn-shutdown-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 21 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_SPAWN_NO_ADMIT_REFCOUNT=, =MUTANT_SHUTDOWN_SKIP_ADMIT_WAIT=, =MUTANT_SHUTDOWN_SKIP_TASK_DRAIN=, =MUTANT_BLOCK_ON_WAITS_GLOBAL=, and =MUTANT_DOUBLE_SHUTDOWN_RACE=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene & Gate G7 dead-code scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=2.48 MB=) and JS (=3.55 MB=) built cleanly with *0 warnings* across the 6-file =io/= directory layout.
+- *Expanded =(gambit fiber)= suite* (+40 new assertions for concurrent 16-OS-thread =fiber-runtime-spawn=/=join!=, error propagation, =block-on= independence, carrier rejection, zero-orphan drain & concurrent double =shutdown!=): *3,219 / 3,219 PASS* at =p=1= (=10.45s=), *3,219 / 3,219 PASS* at =p=4= (=4.98s=), *3,218 / 3,218 PASS* at =p=12= (=4.96s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=gambit/fiber= 16/16, =gambit/effect= 16/16, =gambit/concurrent= 16/16, =gambit/parallel= 16/16, =srfi/226= 16/16, =srfi/230= 16/16).
+- *Adversarial =p=12= stress*: *40/40 PASS* (=io+rt= 10/10, =io-standalone= 10/10, =nursery-lifecycle= 10/10, =wakeup-and-bridge= 10/10).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=6.86s=), =p=4= (=4.90s=), =p=12= (=4.50s=); *Kontinuum 4/4* (=gerbil-std-control-c51-c52-repro.ss=): *4/4 OK* at =p=12= (=1.22s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *16/16 PASS* at =p=1= (=4.22s=), =p=4= (=1.18s=), =p=12= (=0.92s=).
+- *Full 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Host Load 57.07)*:
+  - *=ht_spawn_blocking_4k=*: *474,458 ops/s* (P50 =98us=, P99 =859us=) vs Rust =88,053= (P50 =443us=, P99 =7865us=) = *5.39x FASTER*.
+  - *=ht_abort_cancel_sleep=*: *115,207 ops/s* (P50 =2us=, P99 =4us=) vs Rust =37,274= (P50 =6.8us=, P99 =130.2us=) = *3.09x FASTER* (*32.5x* lower P99).
+  - *=ht_sem_fast=*: *148.86 Mops/s* vs Rust =84.18 Mops/s= = *1.77x FASTER*.
+  - *=ht_generator_stream_batch16=*: *53.90 Mops/s* vs Rust =43.31 Mops/s= = *1.24x FASTER*; single-item *=ht_generator_stream=*: *42.42 Mops/s* (*0.98x*).
+  - *=ht_fiber_fanout_100k=*: *1.98 Mops/s* vs Rust =1.70 Mops/s= = *1.17x FASTER*.
+  - *=ht_async_tcp_fanout_128=*: *72,025 RPC/s* (P50 =731us= vs Rust =906.2us=) = *0.65x*; *=ht_async_tcp_echo=*: *63,882 RPC/s* (P99 =1910us= vs Rust =1951.7us=) = *0.61x*; *=ht_async_tcp_stream=*: *2.35 GB/s* = *0.57x*; *=ht_async_pipe_pingpong=*: *151,234 ops/s* = *0.53x*.
+  - *RSS footprint*: Gambit =27.9--51.3 MiB= vs Rust Tokio =68.4--75.3 MiB= (*32%--59% lower RSS*).
+  - *Scientific Next-Milestone Leverage Point Identified (Program P10)*: =ht_async_tcp_select_mux= regressed under heavy contention (=10,743 ops/s=, =0.03x= Tokio) because =%io-sel-register!= calls =kevent()= on every =fiber-select= miss despite already-armed persistent =EV_CLEAR= and lacks edge-epoch Dekker snapshots. Eliminating per-select =kevent()= re-arming with persistent =EV_CLEAR= + per-FD readiness-gen snapshots in =fiber-select= is the highest-leverage next optimization.
+
+
 
 

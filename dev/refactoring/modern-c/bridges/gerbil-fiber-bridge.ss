@@ -18,6 +18,16 @@
   ;; Lifecycle & direct runtime entry
   fiber-runtime-init!
   fiber-run
+  make-fiber-runtime
+  fiber-runtime?
+  fiber-runtime-workers
+  fiber-runtime-closed?
+  fiber-runtime-block-on
+  fiber-runtime-spawn
+  fiber-runtime-join!
+  fiber-runtime-join-handle?
+  fiber-runtime-shutdown!
+  with-fiber-runtime
   fiber-with-nursery
   fiber-with-finally
   fiber-spawn
@@ -65,7 +75,10 @@
   fiber-tcp-accept!
   fiber-tcp-connect!
   fiber-tcp-read!
+  fiber-tcp-read-exact!
+  fiber-tcp-readv!
   fiber-tcp-write-all!
+  fiber-tcp-writev!
   fiber-tcp-close!
   fiber-tcp-listener-close!
   with-fiber-tcp-listener
@@ -80,6 +93,16 @@
 ;; `##load-module 'gambit/fiber` executes while keeping O(1) direct calls).
 (def %fiber-loaded? #f)
 (def %gf:run-fibers #f)
+(def %gf:make-fiber-runtime #f)
+(def %gf:fiber-runtime? #f)
+(def %gf:fiber-runtime-workers #f)
+(def %gf:fiber-runtime-closed? #f)
+(def %gf:fiber-runtime-block-on #f)
+(def %gf:fiber-runtime-spawn #f)
+(def %gf:fiber-runtime-join! #f)
+(def %gf:fiber-runtime-join-handle? #f)
+(def %gf:fiber-runtime-shutdown! #f)
+(def %gf:with-fiber-runtime #f)
 (def %gf:with-nursery #f)
 (def %gf:with-finally #f)
 (def %gf:fiber-spawn #f)
@@ -125,7 +148,10 @@
 (def %gf:fiber-tcp-accept! #f)
 (def %gf:fiber-tcp-connect! #f)
 (def %gf:fiber-tcp-read! #f)
+(def %gf:fiber-tcp-read-exact! #f)
+(def %gf:fiber-tcp-readv! #f)
 (def %gf:fiber-tcp-write-all! #f)
+(def %gf:fiber-tcp-writev! #f)
 (def %gf:fiber-tcp-close! #f)
 (def %gf:fiber-tcp-listener-close! #f)
 (def %gf:with-fiber-tcp-listener #f)
@@ -138,6 +164,16 @@
   (unless %fiber-loaded?
     (##load-module 'gambit/fiber)
     (set! %gf:run-fibers (%gf-resolve 'gambit/fiber#run-fibers))
+    (set! %gf:make-fiber-runtime (%gf-resolve 'gambit/fiber#make-fiber-runtime))
+    (set! %gf:fiber-runtime? (%gf-resolve 'gambit/fiber#fiber-runtime?))
+    (set! %gf:fiber-runtime-workers (%gf-resolve 'gambit/fiber#fiber-runtime-workers))
+    (set! %gf:fiber-runtime-closed? (%gf-resolve 'gambit/fiber#fiber-runtime-closed?))
+    (set! %gf:fiber-runtime-block-on (%gf-resolve 'gambit/fiber#fiber-runtime-block-on))
+    (set! %gf:fiber-runtime-spawn (%gf-resolve 'gambit/fiber#fiber-runtime-spawn))
+    (set! %gf:fiber-runtime-join! (%gf-resolve 'gambit/fiber#fiber-runtime-join!))
+    (set! %gf:fiber-runtime-join-handle? (%gf-resolve 'gambit/fiber#fiber-runtime-join-handle?))
+    (set! %gf:fiber-runtime-shutdown! (%gf-resolve 'gambit/fiber#fiber-runtime-shutdown!))
+    (set! %gf:with-fiber-runtime (%gf-resolve 'gambit/fiber#with-fiber-runtime))
     (set! %gf:with-nursery (%gf-resolve 'gambit/fiber#with-nursery))
     (set! %gf:with-finally (%gf-resolve 'gambit/fiber#with-finally))
     (set! %gf:fiber-spawn (%gf-resolve 'gambit/fiber#fiber-spawn))
@@ -183,7 +219,10 @@
     (set! %gf:fiber-tcp-accept! (%gf-resolve 'gambit/fiber#fiber-tcp-accept!))
     (set! %gf:fiber-tcp-connect! (%gf-resolve 'gambit/fiber#fiber-tcp-connect!))
     (set! %gf:fiber-tcp-read! (%gf-resolve 'gambit/fiber#fiber-tcp-read!))
+    (set! %gf:fiber-tcp-read-exact! (%gf-resolve 'gambit/fiber#fiber-tcp-read-exact!))
+    (set! %gf:fiber-tcp-readv! (%gf-resolve 'gambit/fiber#fiber-tcp-readv!))
     (set! %gf:fiber-tcp-write-all! (%gf-resolve 'gambit/fiber#fiber-tcp-write-all!))
+    (set! %gf:fiber-tcp-writev! (%gf-resolve 'gambit/fiber#fiber-tcp-writev!))
     (set! %gf:fiber-tcp-close! (%gf-resolve 'gambit/fiber#fiber-tcp-close!))
     (set! %gf:fiber-tcp-listener-close! (%gf-resolve 'gambit/fiber#fiber-tcp-listener-close!))
     (set! %gf:with-fiber-tcp-listener (%gf-resolve 'gambit/fiber#with-fiber-tcp-listener))
@@ -196,6 +235,26 @@
   (if w
     (%gf:run-fibers thunk workers: w)
     (%gf:run-fibers thunk)))
+
+(def (make-fiber-runtime workers: (w #f))
+  (fiber-runtime-init!)
+  (if w
+    (%gf:make-fiber-runtime workers: w)
+    (%gf:make-fiber-runtime)))
+
+(def (fiber-runtime? x) (and %fiber-loaded? (%gf:fiber-runtime? x)))
+(def (fiber-runtime-workers rt) (%gf:fiber-runtime-workers rt))
+(def (fiber-runtime-closed? rt) (%gf:fiber-runtime-closed? rt))
+(def (fiber-runtime-block-on rt thunk) (%gf:fiber-runtime-block-on rt thunk))
+(def (fiber-runtime-spawn rt thunk) (%gf:fiber-runtime-spawn rt thunk))
+(def (fiber-runtime-join! h) (%gf:fiber-runtime-join! h))
+(def (fiber-runtime-join-handle? x) (and %fiber-loaded? (%gf:fiber-runtime-join-handle? x)))
+(def (fiber-runtime-shutdown! rt) (%gf:fiber-runtime-shutdown! rt))
+(def (with-fiber-runtime proc workers: (w #f))
+  (fiber-runtime-init!)
+  (if w
+    (%gf:with-fiber-runtime proc workers: w)
+    (%gf:with-fiber-runtime proc)))
 
 (def (fiber-with-nursery proc) (%gf:with-nursery proc))
 (def (fiber-with-finally thunk cleanup) (%gf:with-finally thunk cleanup))
@@ -245,7 +304,14 @@
 (def (fiber-tcp-accept! l) (%gf:fiber-tcp-accept! l))
 (def (fiber-tcp-connect! host port) (%gf:fiber-tcp-connect! host port))
 (def (fiber-tcp-read! s buf start end) (%gf:fiber-tcp-read! s buf start end))
-(def (fiber-tcp-write-all! s buf start end) (%gf:fiber-tcp-write-all! s buf start end))
+(def (fiber-tcp-read-exact! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-tcp-read-exact! s buf start end timeout-secs timeout-val))
+(def (fiber-tcp-readv! s bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-tcp-readv! s bufs timeout-secs timeout-val))
+(def (fiber-tcp-write-all! s buf (start 0) (end #f) (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-tcp-write-all! s buf start end timeout-secs timeout-val))
+(def (fiber-tcp-writev! s bufs (timeout-secs #f) (timeout-val #f))
+  (%gf:fiber-tcp-writev! s bufs timeout-secs timeout-val))
 (def (fiber-tcp-close! s) (%gf:fiber-tcp-close! s))
 (def (fiber-tcp-listener-close! l) (%gf:fiber-tcp-listener-close! l))
 (def (with-fiber-tcp-listener host port proc (backlog 128))
