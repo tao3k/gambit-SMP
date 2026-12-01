@@ -1201,6 +1201,38 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - *Open-Loop CO-Free $Q_{\text{SLO}}$*: =20k= P50 *199us* vs Tokio *1,500us* (*7.5x* lower); =50k= P50 *795us* vs *3,198us*, P99 *15.2ms* vs *22.1ms* (*0.69x*); =100k= *88,704 rps* vs Tokio *64,852 rps* (*+36.8%* higher saturation throughput, P99 *0.52x*).
   - *Next-Milestone Priority (Program P19)*: Attack per-RPC syscall/allocation overhead in =ht_async_pipe_pingpong= (=0.49x=), =ht_async_udp_echo= (=0.46x=), and =ht_async_tcp_stream= multi-core copy path (64 KiB pooled buffer / fused read-write fast path) to push Async I/O Geomean past =1.00x=.
 
+* 128. Program P19 / Stage M67 / Phase C120 — Busy-Aware Batched I/O Wakeup & Fused Single-C-Call Dekker I/O Fast Path
+
+** Root-Cause Diagnosis & Causal Ablation
+
+- *Double-Wakeup Storm in Reactor Harvest*: Every =kevent= batch of =nev= ready descriptors previously called =%wake-fk!= (=nev-1= individual =%parker-wake-one!= syscalls) AND then issued a redundant trailing =%parker-wake-n!(sched, nev-1)= — causing =2*(nev-1)= OS =__ulock_wake= syscalls per poll and inflating =ht_async_pipe_pingpong= CPU by =3.74x= between =w=1= (=6.6us/rt=) and =w=12= (=24.7us/rt=). Introducing quiet local wakeups (=%sched-push-dq-pair-quiet!=, =%sched-push-lifo-quiet!=, =%wake-fk-quiet!=) with ONE trailing =%parker-wake-n!= eliminates redundant wakeup syscalls.
+- *Busy-Carrier Single-Event Surplus & Scheduler Ablation*: An initial P19 trial that raised I/O =pause-limit= (=12 -> 32=), dropped the =idle-spins=6= poll, elided =(thread-yield!)= before OS park, and computed =surplus = woken - 1= unconditionally regressed 2-fiber streaming (=ht_async_tcp_stream= =-65%=, =ht_async_bidir_copy= =-57%=) and scheduler benchmarks (=ht_effect_pingpong= =-43%=). Causal isolation proved two invariants: (1) on a *busy* carrier (=was-busy? = lifo || !dq.empty= during 16-tick in-band poll), even =woken == 1= evicts =lifo= into =dq= and requires =surplus = woken= (=1=) rather than =woken - 1= (=0=); (2) unconditional =(thread-yield!)= before OS park is required on SMP because primordial and sibling Scheme threads always share the $P$ VM processors.
+- *Fused Single-C-Call Dekker =peek_gen(ACQUIRE) + read/write=*: Replacing separate =%io-peek-gen-acq= + =%io-c-fd-*-nb= Scheme-to-C transitions with fused =%io-c-fd-{read,write,read-exact,write-all}-gen-nb= snapshots C-slab =r_gen=/=w_gen= BEFORE the syscall in one C frame and writes =seen-gen= into =ctx.picked-n= (slot 16) ONLY on =EAGAIN= (=-1=), halving Scheme-to-C FFI overhead on every hot read/write while preserving exact Dekker ordering.
+
+** Formal Verification (3-Layer Proof Stack — Busy-Aware Batched I/O Wake & Fused Dekker)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_batched_io_wake_and_fused_dekker_smp.qnt=): *1 passing (104ms)* + *10,000 samples / 25 steps: 0 violations* on =invAll= (=invBatchedWakeComplete=, =invBusySingleWakesPeer=, =invNoLostFusedDekkerEdge=, =invNoUnsafeYieldElision=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberBatchedIoWakeFusedDekkerProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* proving =all_reachable_safe= across both idle (=wasBusy=false=) and busy (=wasBusy=true=) batched harvests.
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_batched_io_wake_fused_dekker_pso.c=): *VERIFICATION SUCCESSFUL* + *6/6 targeted mutants caught (rc=10)* (=MUTANT_1..6=, including =MUTANT_5= omitting =was_busy= and =MUTANT_6= eliding =(thread-yield!)=).
+
+** Verification & Causal Before/After Scientific Evidence (Host Load 66.12 -> 58.60, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *1,374 / 1,374 globals bound (0 =#!unbound=)*; *27/27 PASS* (=p19_targeted= =p=1,4,12=, =fiber_test= =p=1,4,12= + 5x =p=12= stress, =srfi/226= + =gambit/concurrent= + =gambit/effect= + =srfi/230= =p=1,4,12=, Gerbil =control-test.ss= =p=1,4,12=, Kontinuum *4/4 PASS*).
+- *Measured Async I/O CPU-Second Elimination (P18 -> P19.1)*:
+  - *=ht_async_pipe_pingpong=*: CPU *=0.482s -> 0.202s (-58.0%)=*, =G/R= *=0.49x -> 0.53x=*.
+  - *=ht_async_tcp_echo=*: CPU *=0.698s -> 0.439s (-37.2%)=*.
+  - *=ht_async_buf_lines=*: CPU *=0.396s -> 0.265s (-33.1%)=*.
+  - *=ht_async_unix_echo=*: CPU *=0.343s -> 0.259s (-24.4%)=*, =G/R= *=0.53x -> 0.92x (+74%)=*, P99 ratio *=2.40x -> 1.34x=*.
+  - *=ht_async_udp_echo=*: CPU *=0.356s -> 0.273s (-23.2%)=*, =G/R= *=0.46x -> 0.78x (+70%)=*, P99 ratio *=4.89x -> 1.19x=*.
+  - *=ht_async_ipv6_tcp_echo=*: CPU *=0.843s -> 0.648s (-23.1%)=*, =G/R= *=0.78x -> 1.24x=*, P99 ratio *=1.86x -> 0.95x=*.
+  - *=ht_async_tcp_stream=*: CPU *=0.011s -> 0.010s (-10.3%, 0.98x Tokio CPU)=*, =2,337 MB/s= (=p=8: 2,523 MB/s = 0.96x Tokio=).
+  - *=ht_async_bidir_copy=*: =G/R= *=0.47x -> 0.55x=*, P99 ratio *=1.33x -> 0.98x=*.
+- *4 Anti-Masking KPIs (All New Highs Despite 2.6x Higher Host Load 66.12 vs 22.42)*:
+  - *Overall Geomean*: *=0.772x -> 0.789x=*; *Async I/O Geomean*: *=0.689x -> 0.722x (+4.8%)=*; *Sync Geomean*: *=1.348x -> 1.641x (+21.7%)=*.
+  - *Win Share (=G >= R=)*: *=3/18 -> 5/18=* (=ht_fiber_fanout_100k 1.32x=, =ht_async_ipv6_tcp_echo 1.24x=, =ht_async_dns_resolve 1.36x=, =ht_spawn_blocking_4k 2.74x=, =ht_abort_cancel_sleep 2.03x=).
+  - *P99 Parity Share (=G_P99 <= 1.25x R_P99=)*: *=5/18 -> 7/18=* (=ht_async_ipv6_tcp_echo 0.95x=, =ht_async_tcp_select_mux 0.43x=, =ht_async_udp_echo 1.19x=, =ht_async_bidir_copy 0.98x=, =ht_async_dns_resolve 0.67x=, =ht_sem_fast 1.24x=, =ht_abort_cancel_sleep 0.23x=).
+- *Next-Milestone Priority (Program P20)*: Attack remaining per-packet UDP/BufReader/Stream-copy overheads (=fiber-udp-recv-from!= fused C Dekker + zero-alloc =buf-reader= line scan + pooled 64 KiB stream buffers) and =ht_select_4ch_fanin= (=0.30x-0.61x=) wake-starvation tail to push both Async I/O and Scheduler Geomeans toward =1.00x=.
+
 
 
 
