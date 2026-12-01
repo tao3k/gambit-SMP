@@ -1335,6 +1335,44 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - *4TS Adversarial & Scaling*: =ht_abort_stages= *2.62x* full-cleanup ops/s (=call 0/1us, stop 0/2us, cleanup 0/5us= vs Tokio =1/4.2us, 9.9/70.1us, 5.2/31.1us=); =ht_async_tcp_stream= =p=12= reaches *=0.99x=* (=2,577 vs 2,589 MB/s=, P99 =4,999 vs 5,118us=); =ht_spawn_blocking_4k= weight sweep =0us: 1.31x, 10us: 0.38x, 100us: 1.25x, 500us: 0.75x=.
 - *Next-Milestone Priority (Program P23)*: Attack the two remaining multi-core scaling floors exposed by =p=1..12= profiling: (1) =ht_effect_pingpong= (=p=12= carrier stacking / cross-core ping-pong tail, =0.52x=) and =ht_async_pipe_pingpong= (=p=1->12= $C_{\mathrm{op}}$ scaling =4.39 -> 28.3 us/op= vs Tokio =6.7 us/op=), and (2) =ht_spawn_blocking_w10us= (=0.38x= crossover regime).
 
+* 132. Program P23 / Stage M71 / Phase C124 — Fused C I/O Park/Dispatch Fast-Path & Zero-Spin Blocking Pool Carrier Handoff
+
+** Implementation & Causal Ablation (P23.0 -> P23.1)
+
+- *Fused Single-C-Block I/O Park & Dispatch* (=_internal#.scm=, =io/park.scm=, =io/reactor.scm=):
+  - Added =%io-park-edge-and-pop-c!(ctx, ior, raw-k, fd-dir, seen-gen, closed-atom)= in =io/park.scm=: performs the stripe mutex lock, =fd_chunks= table lookup, 2-variable Dekker =has_waiter= (=seq_cst=) vs =r_gen=/=w_gen= (=seq_cst=) edge recheck, waiter-slot installation, freelist pop, non-empty =ctx.dq= parker wakeup, and inline LIFO zero-hop =___try_return_oneshot_fiber_cont= jump in a single C block, pre-warming =fk-pool= in =%io-wait-fd-edge!=.
+  - Added =%io-dispatch-fast-c!(ior, ctx, fd, mask)= in =io/reactor.scm=: executes the inline stripe lock, =fd_chunks= lookup, =r-fast=/=w-fast= single-waiter pop, C-slab =has_waiter= clear, and inline =ctx.lifo=/=ctx.dq= quiet enqueue in one C transition, falling back cleanly to Scheme =%io-dispatch-fd-event!= for select waiters, multi-waiter lists, foreign schedulers, or deque overflow.
+- *Zero-Spin Blocking Pool Carrier Handoff* (=blocking.scm=, =scheduler.scm=):
+  - Removed =%parker-evict-for-blocking!= from =fiber-spawn-blocking= on =pend == 1=: carriers already asleep in =__ulock_wait= inside =___BEGIN_BLOCKING_FFI= have already detached their VM processors, whereas forcing them awake caused an 11-thread =___END_BLOCKING_FFI= + =car-mtx= convoy, and task completion already wakes both =parker= and =bp.car-cv=.
+  - Lifted =(bp (%sched-blocking sched))= and =bp-active?= above =pause-limit= in =scheduler.scm=; set =pause-limit = 0= whenever =bp-active?= is =#t= (eliminating 48-spin starvation against blocking workers), kept only carrier 0 warm for =< 25 us= (=%idle-pause-c! 1=), and had all peer idle carriers (=wid > 0=) immediately call =%bp-carrier-park!= to hand 11/12 VM processors to =%bp-worker-loop= in =< 1 us= at 0% idle CPU.
+- *Causal Ablation (P23.0 -> P23.1)*:
+  - Controlled same-load round-robin cross-validation caught two exact regressions in =P23.0=: (1) replacing =condition-variable-broadcast!= with =signal! pend= under =CAS(bp-woken, 0->1)= woke only 1 blocking worker when =pend == 1= (=ht_spawn_blocking_w100us= =0.42x=); restoring coalesced =condition-variable-broadcast!= inside =CAS(bp-woken, 0->1)= recovered =w100us= to =1.14x vs P22= (=0.98x= Tokio); (2) omitting non-empty =ctx.dq= parker wakeup before the inline LIFO jump in =%io-park-edge-and-pop-c!= trapped TCP connections on a single carrier (=ht_async_tcp_echo= =-20.5%= CPU but =0.85x= ops); adding =if (!dq_empty) fiber_parker_wake_one_ptr(pp, srch_p)= matching =%sched-switch-next!= eliminated the stall completely.
+
+** Formal Verification (3-Layer Proof Stack — Fused I/O Park/Dispatch & Blocking Handoff)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_fused_io_park_and_blocking_handoff_smp.qnt=): *10,000 samples / 25 steps: 0 violations* on =invAll= (=invIoAtMostOnce=, =invIoNoLostEdge=, =invIoCleanClose=, =invBpProgress=, =invBpNoLostCarrierWake=, =invCarrierConservation=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberFusedIoParkBlockingHandoffProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* (5 theorems covering Dekker edge-generation non-loss, at-most-once waiter ownership, clean fd close, blocking progress, and VM-processor carrier conservation).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_fused_io_park_blocking_handoff_pso.c=): *VERIFICATION SUCCESSFUL (0 of 94 failed)* + *6/6 targeted bug-injection mutants caught (rc=10)* (=MUTANT=1..6=).
+
+** Verification & Scientific v2 Evidence (Host Load 65.27 -> 70.56, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: =HYGIENE_ERRORS=0=; Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *=UNBOUND_COUNT=0=*; *19/19 PASS* with hard =SIGKILL= watchdogs (=p23_targeted= =p=1,4,12=, =fiber/test.scm= =p=1,4,12= + 5x =p=12= stress, =srfi/226=, =gambit/concurrent=, =gambit/effect=, =srfi/230=, Gerbil =control-test.ss= =p=1,4,12=, Kontinuum =c51-c52= =p=12=).
+- *Controlled Same-Load Round-Robin Cross-Validation (=P22 vs P23.1 vs Tokio=, =N=3=, =p=12=, load =18.25 -> 29.71=)*:
+  - *=ht_spawn_blocking_4k= (=0us=)*: =158k -> 402.6k jobs/s= (*2.55x [1.01, 9.62] vs P22*, *3.09x vs Tokio*), P99 *=1,775 -> 726us (-59%)*, $C_{\mathrm{op}}$ *=44.0 -> 3.1 us/job (14.2x lower CPU/job!)*.
+  - *=ht_spawn_blocking_w10us= (=10us=)*: =55.7k -> 87.6k jobs/s= (*1.57x [1.40, 1.78] vs P22*, statistically significant!), P99 *=3,043 -> 1,146us (-62%)*, $C_{\mathrm{op}}$ *=108.0 -> 23.7 us/job (4.56x lower CPU/job!)*.
+  - *=ht_spawn_blocking_w100us=*: *1.14x vs P22* (=0.98x= Tokio, $C_{\mathrm{op}}$ =126.7 -> 113.4 us=); *=ht_spawn_blocking_w500us=*: *1.00x [0.87, 1.15]* (=0.96x= Tokio).
+  - *=ht_async_bidir_copy=*: =910.4 MB/s= (*1.09x vs P22*), P99 *=3,591 -> 2,399us (-33%)*, $C_{\mathrm{op}}$ *=2,919 -> 1,999.8 ms/GiB (-31.5%)*.
+  - *=ht_async_tcp_fanout_128=*: *1.05x vs P22*, P99 *=22,857 -> 7,325us (-68%)*; *=ht_async_unix_echo=*: *1.04x*, P99 *=1,079 -> 533us (-51%)*; *=ht_async_udp_echo=*: *1.14x*, P99 *=549 -> 483us*; *=ht_async_tcp_echo=*: $C_{\mathrm{op}}$ *=44.9 -> 40.4 us (-10.0%)*; *=ht_async_pipe_pingpong=*: $C_{\mathrm{op}}$ =42.7 -> 40.1 us=; *=ht_async_buf_lines=*: $C_{\mathrm{op}}$ =41.5 -> 39.9 us=.
+- *Full 18-Workload + 4TS Matrix (=/tmp/p23_postopt_final.json=, load =65.27 -> 70.56=)*:
+  - *Sync Geomean*: *=2.000x=* (up from =1.503x= in P22); *Async I/O Geomean*: =0.781x=; *Overall Geomean*: =0.804x=; *Strict Dual-Compliance (=G >= R= and =G_P99 <= 1.00x=)*: *3/18 (16.7%)* (=ht_async_dns_resolve 1.10x / 0.77x=, =ht_spawn_blocking_4k 3.13x / 0.66x=, =ht_abort_cancel_sleep 3.13x / 0.06x=); =P99 <= 1.00x=: *5/18 (27.8%)*; =P99 <= 1.25x=: *7/18 (38.9%)*.
+  - *=ht_spawn_blocking_4k= Core-Scaling (=p=1..12=)*: =p=1: 28.53x (1.88M)=, =p=2: 3.56x=, =p=4: 6.06x=, =p=8: 2.56x=, *=p=12: 1.99x (237k vs 119k, P99 960 vs 1,075us!)* (up from =0.79x / 6,100us P99= in P22).
+  - *4TS Blocking Weight Sweep*: =0us: 1.78x [1.09, 3.24] (P99 0.69x, 6.0 vs 27.9 us/op)=, =10us: 0.60x= (up from =0.38x=), =100us: 0.92x=, =500us: 0.98x (5,742 vs 5,895us)=; *=ht_abort_stages=*: *2.91x* (=P99 0.13x: 5 vs 50us=, $C_{\mathrm{op}}$ =9.2 vs 33.7 us/op=); *=ht_async_tcp_stream=*: *=4,363 MB/s=* (=0.98x=, beats Tokio median =4,194 MB/s=).
+  - *Open-Loop =Q_SLO= Breakthrough (vs P22)*:
+    - =20k rps=: achieved *=19,715 rps=* (vs =17,802= in P22), *G P50 =86.0us= vs R P50 =1,000.4us= (11.6x lower!)*, *G P99 =8,118us= vs =108,974us= in P22 (13.4x lower P99!, P99 G/R =6.75x -> 1.89x=)*.
+    - =50k rps=: achieved *=47,583 rps=* (vs =37,679=), *G P50 =616us= vs =68,556us= in P22 (111x lower!)*, *G P99 =35,330us= vs =306,816us= (8.7x lower!, P99 G/R =10.04x -> 3.24x=)*.
+    - =100k rps=: achieved *=79,229 rps=* (vs =60,694=), G P99 =189ms= vs =369ms=.
+- *Next-Milestone Priority (Program P24)*: Sync build tree to latest =origin/modern-c= (=f08697eb+= runtime/GC improvements), then eliminate the remaining 4.5x–10x user-space CPU gap on =ht_async_pipe_pingpong=, =ht_async_unix_echo=, =ht_async_tcp_echo=, and =ht_async_buf_lines= (direct C-side read/write+park fusion & per-carrier I/O poll overhead), plus =ht_effect_pingpong= / =ht_select_4ch_fanin= =p=12= tail latency.
+
 
 
 
