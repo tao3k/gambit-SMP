@@ -35,6 +35,7 @@ LEAN_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave30InlineRadi
 LEAN_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave31ValidatedRawMarksStormStealZeroSpillLfqAndLeanWbRefinement.lean"
 LEAN_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave32WarmMinorReclaimMajorHeadroomZeroSpillEnqAndFastNumStrRefinement.lean"
 LEAN_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave33BatchedGlobalRootDedicatedYieldSrfi230FastAndHoistedNumStrRefinement.lean"
+LEAN_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave34ScanFastChunkFifoSinglePassKeyAndIoModRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -65,6 +66,7 @@ CBMC_WAVE30_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave30_inline_ra
 CBMC_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave31_validated_raw_marks_storm_steal_zero_spill_lfq_and_lean_wb_pso.c"
 CBMC_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave32_warm_minor_reclaim_major_headroom_zero_spill_enq_and_fast_num_str_pso.c"
 CBMC_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave33_batched_global_root_dedicated_yield_srfi230_fast_and_hoisted_num_str_pso.c"
+CBMC_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave34_scan_fast_chunk_fifo_single_pass_key_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1610,8 +1612,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "___atomic_word_load(bp, 4)",
         ):
             self.assertIn(sym, conc_src)
-        for sym in ("slow_staged", "slow_slots", "while (i >= 2)"):
+        for sym in ("slow_staged", "slow_slots"):
             self.assertIn(sym, kernel_scm)
+        self.assertTrue("while (i >= 2)" in kernel_scm or "___rest_build_pairs_fast" in kernel_scm)
 
         w29 = receipt["verificationResults"]["wave29RadixMarkDirectScanAdaptiveYieldFusedCtAndUnrolledRest"]
         self.assertEqual(w29["lean4UnboundedNProof"]["status"], "PASS")
@@ -1836,7 +1839,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("active_warm_keep", mov_sec_src)
         self.assertIn("pool_budget += 2 * w;", cp_src)
-        self.assertIn("const ___UWORD fast_m_span = (is_minor && !major_marking) ? m_span : 0;", copy_res_src)
+        self.assertTrue(
+            "const ___UWORD fast_m_span = (is_minor && !major_marking) ? m_span : 0;" in copy_res_src
+            or "work->round_fast_m_span_ = (is_minor && !major_marking) ? m_span : 0;" in copy_res_src
+        )
         self.assertIn("__builtin_prefetch(___BODY0(pf_obj) - 1, 0, 3);", copy_res_src)
         self.assertIn("___VECTOR_FROM_START(p)", conc_src)
         self.assertIn("___num_dec_pairs", num_cdecls_src)
@@ -1931,7 +1937,108 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w33["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
         self.assertEqual(w33["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w33["unifiedMulticoreMatrixAndStress"]["passed"], 216)
-        self.assertEqual(len(receipt["artifactSha256"]), 76)
+
+        # Wave 34: worker-cached GC round context + inline zero-prologue mark_array pre-filter,
+        # zero-field movable leaf & inlined chunk scanner, lock-bracketed chunk FIFO (-67% dmb)
+        # + livelock-free work_gen wakeup, single-pass always_inline keyword parser + aligned
+        # 2-pair unrolled rest builder, and lossless 9-module lib/_io/*.scm modularization
+        lean_w34 = LEAN_WAVE34_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w34))
+        for thm in (
+            "fast_m_span_zero_during_major_marking",
+            "fast_m_span_zero_during_major_gc",
+            "fast_skip_disabled_during_major_marking",
+            "inline_skip_preserves_slot_value",
+            "young_evac_forw_never_inline_skipped",
+            "trim_lead_preserves_mark_slice",
+            "trim_lead_empty_iff_all_skippable",
+            "all_skippable_mark_is_identity",
+            "trim_trail_empty_iff_all_skippable",
+            "zero_field_leaf_has_zero_remaining",
+            "zero_field_leaf_direct_done_eq_two_step",
+            "worker_round_cache_exact",
+            "pack_unpack_roundtrip",
+            "gen_advance_preserves_active",
+            "active_dec_preserves_gen",
+            "lock_bracketed_fifo_establishes_hb",
+            "work_gen_advance_monotonic_for_all_N",
+            "work_gen_wait_no_spurious_reentry_on_stale_mask",
+            "work_gen_no_lost_wakeup_order",
+            "terminated_state_zero_resurrection",
+            "guarded_wake_preserves_bound",
+            "last_worker_terminates_round",
+            "kdp_match_implies_is_keyword",
+            "bind_forward_aux_seen_true",
+            "single_pass_forward_binding_exact",
+            "keyword_dispatch_unbounded_arity_exact",
+            "single_pass_prefix_pairs_exact",
+            "single_pass_fnk_exact",
+            "single_pass_unknown_key_exact",
+            "unrolled_pair_builder_exact_words",
+            "aligned_pair_endpoint_exact",
+            "modular_concat_preserves_length",
+            "io_nine_module_partition_sum",
+        ):
+            self.assertRegex(lean_w34, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w34 = CBMC_WAVE34_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_PUB", "__CPROVER_ASYNC_IDL"):
+            self.assertIn(sym, cbmc_w34)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w34)
+            self.assertIn(macro, blueprint)
+
+        collector_h_src = (ROOT / "vendor/gambit/lib/collector.h").read_text()
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        coll_round_src = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
+        kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
+        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        io_orch_src = (ROOT / "vendor/gambit/lib/_io.scm").read_text()
+
+        self.assertIn("round_fast_m_span_", collector_h_src)
+        self.assertIn("init_worker_round_cache", copy_res_src)
+        self.assertIn("mark_array_slow", copy_res_src)
+        self.assertIn("scan_movable_chunk_obj", obj_scan_src)
+        self.assertIn("init_worker_round_cache(work)", coll_round_src)
+        self.assertIn("___parse_key_args_fast", kernel_cdecls_src)
+        self.assertIn("___parse_key_args_slow", kernel_cdecls_src)
+        self.assertIn("___rest_build_pairs_fast", kernel_cdecls_src)
+        self.assertIn("___parse_key_args_fast", kernel_handlers_src)
+        self.assertIn("___rest_build_pairs_fast", kernel_handlers_src)
+        self.assertIn("IO_SOURCES =", lib_mk_src)
+        for io_mod in (
+            "exceptions-env.scm",
+            "psettings.scm",
+            "device-ports.scm",
+            "vector-ports.scm",
+            "generic-ports.scm",
+            "tty-process-net.scm",
+            "dir-event-open.scm",
+            "writer.scm",
+            "reader.scm",
+        ):
+            self.assertIn(f'(##include "_io/{io_mod}")', io_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_io" / io_mod).is_file())
+
+        w34 = receipt["verificationResults"]["wave34ScanFastChunkFifoSinglePassKeyAndIoMod"]
+        self.assertEqual(w34["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w34["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w34["lean4UnboundedNProof"]["theoremsProved"], 33)
+        self.assertEqual(w34["cbmcWave34ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w34["cbmcWave34ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w34["cbmcWave34ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w34["cbmcWave34PsoMutants"]["killed"], 5)
+        self.assertEqual(w34["losslessIoModularization"]["smpExactCDiffLines"], 0)
+        self.assertEqual(w34["losslessIoModularization"]["nonSmpExactCDiffLines"], 0)
+        self.assertEqual(w34["runtimeTsanQualification"]["passed"], 58)
+        self.assertEqual(w34["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w34["runtimeAsanUbsanQualification"]["passed"], 58)
+        self.assertEqual(w34["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w34["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w34["unifiedMulticoreMatrixAndStress"]["passed"], 220)
+        self.assertEqual(w34["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 78)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
