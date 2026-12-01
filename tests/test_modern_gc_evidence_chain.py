@@ -38,6 +38,8 @@ LEAN_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave33BatchedGlo
 LEAN_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave34ScanFastChunkFifoSinglePassKeyAndIoModRefinement.lean"
 LEAN_WAVE35_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave35CopyCacheNurseryCowTableOutlinedStealAndEvalModRefinement.lean"
 LEAN_WAVE36_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave36LeafSatbFastRbtreeSealedConcAndReplModRefinement.lean"
+LEAN_WAVE37_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave37CachedCtxExitZeroBounceChunkInlineSatbAndSystemModRefinement.lean"
+STAGE_REVIEW_W22_36_PATH = ROOT / "dev/refactoring/modern-c/stage-review-wave22-36.org"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -71,6 +73,7 @@ CBMC_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave33_batched_g
 CBMC_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave34_scan_fast_chunk_fifo_single_pass_key_pso.c"
 CBMC_WAVE35_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave35_copy_cache_nursery_cow_table_outlined_steal_pso.c"
 CBMC_WAVE36_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave36_leaf_satb_fast_rbtree_sealed_conc_pso.c"
+CBMC_WAVE37_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave37_cached_ctx_zero_bounce_chunk_inline_satb_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -1687,7 +1690,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, obj_scan_src)
         for sym in ("##thread-yield-local-switch!", "##thread-yield-steal-hi!"):
             self.assertIn(sym, thread_scm)
-        for sym in ("___CURRENTTHREADSET", "___gc_satb_barrier_slot", "___WORD_STORE_RELAXED(___ct_s, ___ct_v)"):
+        for sym in ("___CURRENTTHREADSET", "___gc_satb_barrier_val", "___WORD_STORE_RELAXED(___ct_s, ___ct_v)"):
             self.assertIn(sym, gvm_ops_h)
         for sym in (
             "lfq_deq_await_slot_slow",
@@ -2229,7 +2232,107 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w36["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w36["unifiedMulticoreMatrixAndStress"]["passed"], 228)
         self.assertEqual(w36["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 82)
+
+        # Wave 37: Stage Review (Waves 22-36), global VM-wide cached-context host exit
+        # (_Generic ___W_CTX), zero-bounce end_heap_chunk + single-worker lockless chunk FIFO,
+        # inline ___PERM/___FORW mark_array pre-filter, call-site immediate-slot SATB filter,
+        # and lossless 7-module lib/_system/*.scm modularization
+        self.assertTrue(STAGE_REVIEW_W22_36_PATH.is_file())
+        self.assertIn("stage-review-wave22-36.org", blueprint)
+        lean_w37 = LEAN_WAVE37_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w37))
+        for thm in (
+            "host_exit_cached_exact_state_equiv",
+            "host_exit_cached_reload_reduction",
+            "host_exit_cached_strictly_fewer_loads",
+            "generic_wctx_standalone_fallback",
+            "generic_wctx_scoped_matches_ps_context",
+            "write_regs_range_preserves_pc_hp_fp",
+            "write_regs_range_sets_low_regs",
+            "write_regs_range_preserves_high_regs",
+            "single_worker_push_exact_equiv",
+            "single_worker_pop_exact_equiv",
+            "fifo_push_preserves_inv",
+            "fifo_pop_preserves_inv",
+            "all_active_end_heap_chunk_zero_rmw",
+            "idle_present_end_heap_chunk_bumps_gen",
+            "idle_waiter_woken_on_chunk_publish",
+            "final_active_worker_unconditionally_wakes_waiters",
+            "active_producer_drains_before_termination",
+            "fast_inline_slot_matches_slow",
+            "mark_array_prefilter_exact_equiv",
+            "mark_array_prefilter_all_fast_zero_slow_calls",
+            "forw_in_progress_not_inline_fast",
+            "movable_and_still_not_inline_fast",
+            "satb_callsite_filter_exact_log_equiv",
+            "satb_callsite_inactive_zero_calls",
+            "satb_callsite_imm_zero_indirect_calls",
+            "satb_callsite_heap_logs_exact_addr",
+            "system_module_count_exact",
+            "system_module_lines_sum_exact",
+            "system_module_all_nonempty",
+            "system_modular_concat_lossless",
+        ):
+            self.assertRegex(lean_w37, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w37 = CBMC_WAVE37_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_1"):
+            self.assertIn(sym, cbmc_w37)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w37)
+            self.assertIn(macro, blueprint)
+
+        stack_ops_hdr = (ROOT / "vendor/gambit/include/_gambit/stack_operations.h.in").read_text()
+        gvm_regs_hdr = (ROOT / "vendor/gambit/include/_gambit/gvm_registers.h.in").read_text()
+        mem_state_hdr = (ROOT / "vendor/gambit/include/_gambit/memory_state.h.in").read_text()
+        gvm_ops_hdr = (ROOT / "vendor/gambit/include/_gambit/gvm_operations.h.in").read_text()
+        collector_hdr = (ROOT / "vendor/gambit/lib/collector.h").read_text()
+        heap_sec_src = (ROOT / "vendor/gambit/lib/_mem/heap-sections.inc").read_text()
+        copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+
+        for sym in ("___HAVE_C11_WCTX", "___W_CTX", "___WITH_WCTX"):
+            self.assertIn(sym, stack_ops_hdr)
+        self.assertIn("___W_CTX->r[0]=___r0;", gvm_regs_hdr)
+        self.assertIn("___WITH_WCTX(___ST_R1_TO_R4)", gvm_regs_hdr)
+        self.assertIn("___EXT(___gc_satb_barrier_val)(___gwb_p, ___gwb_old)", mem_state_hdr)
+        self.assertIn("___EXT(___gc_satb_barrier_val)(___ps, ___ct_old)", gvm_ops_hdr)
+        self.assertIn("round_worker_count_", collector_hdr)
+        self.assertIn("work->round_worker_count_", heap_sec_src)
+        self.assertIn("head != ___GC_FWD_IN_PROGRESS", copy_res_src)
+
+        sys_orch_src = (ROOT / "vendor/gambit/lib/_system.scm").read_text()
+        self.assertIn("SYSTEM_SOURCES =", lib_mk_src)
+        for sys_mod in (
+            "types-quasiquote.scm",
+            "equality.scm",
+            "hashing.scm",
+            "tables.scm",
+            "serial.scm",
+            "serialize.scm",
+            "deserialize.scm",
+        ):
+            self.assertIn(f'(##include "_system/{sys_mod}")', sys_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_system" / sys_mod).is_file())
+
+        w37 = receipt["verificationResults"]["wave37CachedCtxExitZeroBounceChunkInlineSatbAndSystemMod"]
+        self.assertEqual(w37["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w37["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w37["lean4UnboundedNProof"]["theoremsProved"], 30)
+        self.assertEqual(w37["cbmcWave37ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w37["cbmcWave37ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w37["cbmcWave37ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w37["cbmcWave37PsoMutants"]["killed"], 5)
+        self.assertEqual(w37["losslessSystemModularization"]["smpExactCDiffLines"], 0)
+        self.assertEqual(w37["losslessSystemModularization"]["nonSmpExactCDiffLines"], 0)
+        self.assertEqual(w37["runtimeTsanQualification"]["passed"], 64)
+        self.assertEqual(w37["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w37["runtimeAsanUbsanQualification"]["passed"], 64)
+        self.assertEqual(w37["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w37["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w37["unifiedMulticoreMatrixAndStress"]["passed"], 232)
+        self.assertEqual(w37["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 85)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
