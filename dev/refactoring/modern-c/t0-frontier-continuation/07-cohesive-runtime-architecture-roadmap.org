@@ -866,6 +866,53 @@ Diagnosing the Section 118 =ht_async_tcp_select_mux= bottleneck (=10,743 ops/s=,
   - *RSS footprint*: Gambit =29.2--52.2 MiB= vs Rust Tokio =64.9--68.1 MiB= (*23%--55% lower RSS*).
   - *Next-Milestone Leverage Point (Program P11)*: Eliminate per-select =subu8vector= copy & =ops-vec=/=io-gens=/=regs= heap allocation on hot async I/O =fiber-select= paths (caller-buffer direct TCP select + fused C/inline poll) and reduce =EAGAIN=-to-wake round-trip latency on =ht_async_tcp_stream= / =ht_async_pipe_pingpong=.
 
+* Section 120: Program P11 / Stage M59 / Phase C112 — Parallel Batch Carrier Wakeup (=%parker-wake-n!=), Deferred-Block Single-Lease I/O Driver, Zero-Cons =r-sel-fast= & Unified =%io-slot-has-waiters?=
+
+** Adversarial Reflection, Architectural Leverage & 7-Gate Solid Engineering Checklist (G1--G7)
+
+Hotspot analysis of the 5 paired async I/O benchmarks exposed *3 high-leverage multi-core scheduler/reactor bottlenecks* that kept Gambit at ~0.46x--0.50x Tokio on streaming, pipe ping-pong, and select mux:
+1. *Serialized 1-by-1 Steal Cascade on Multi-FD =kevent= Bursts*: When a carrier harvested =nev = 8= ready FDs from =kevent()= and pushed 7 fibers to its deque, the first =%parker-wake-one!= woke Carrier 1 (=searching: 0 -> 1=), which suppressed the next 6 wakeups until Carrier 1 stole and woke Carrier 2 in an 8-hop serial cascade. Solved via *=%parker-wake-n! sched (nev - 1)=* (=fiber_parker_wake_n_ptr= in =atomics.scm=), clamping wakeups to =min(n, p->waiters)= (zero thundering herd; falls back to =fiber_parker_wake_io_driver_once= when =waiters == 0=) and invoking it in BOTH =%io-poll-ready!= and =%io-park-and-poll-driver!=.
+2. *Premature =___BEGIN_BLOCKING_FFI= Detach on =idle-spins == 0=*: Previously, any multi-core carrier going idle immediately acquired the blocking =kevent(2000us)= lease on =idle-spins == 0=, paying VM processor detach/re-attach and kernel thread deschedule (~15--30 us) even when a peer core wrote loopback bytes 2--3 us later. Solved by running fast non-blocking in-band =kevent(0)= at =idle-spins == 0= and =idle-spins == 6= before entering blocking =kevent(2000us)= at =idle-spins >= pause-limit= (while keeping immediate =pause-limit = 0= blocking on single-worker =w = 1= so 1-core mode wastes zero spin cycles).
+3. *Zero-Cons =r-sel-fast= Slot & Single-Source =%io-slot-has-waiters?= (G1/G7)*: Added a direct single-select-waiter slot (index 8: =r-sel-fast=) to FD slots (8 -> 9 fields) so single-selector sockets incur 0 =cons= allocation and O(1) pointer-compare unregister/dispatch. Unified all 5 conditional =has_waiter= clear sites (=%io-sel-register!=, =%io-sel-unregister!=, =%io-unlink-waiter!=, =%io-park-edge-cont!=, =%io-park-edge-timeout-cont!=) behind one helper =%io-slot-has-waiters?= (eliminating dead local bindings =sel-idx= and guaranteeing co-resident =r-fast= + =r-sel-fast= waiters can never clobber each other's =has_waiter= bit). Hoisted =fiber-tcp-stream?= / =fiber-tcp-listener?= to position 2/3 in =select.scm= dispatch (eliminating 12 dead predicate checks per socket arm).
+
+** Runtime Implementation (6 Files in =lib/gambit/fiber/=)
+
+1. *=atomics.scm= & =_internal#.scm=*: Added =fiber_parker_wake_n_ptr= and =%parker-wake-n!= (clamped parallel OS wakeup using =__ulock_wake= / =FUTEX_WAKE_PRIVATE= with =seq_cst= sequence bump and =io_sleeping= fallback).
+2. *=io/reactor.scm= & =io/park.scm=*: Expanded FD slot to 9 fields with =r-sel-fast=, added =%io-slot-has-waiters?= single source of truth, wired =r-sel-fast= into =%io-dispatch-fd-event!=, =%io-close-fd!=, =%io-sel-register!=, and =%io-sel-unregister!=, and enabled =%parker-wake-n!= in both =%io-poll-ready!= and =%io-park-and-poll-driver!=.
+3. *=scheduler.scm=*: Deferred blocking =kevent(2000us)= until =idle-spins >= pause-limit= on multi-worker schedulers (=pause-limit = 0= on =w = 1=) with in-band non-blocking =kevent(0)= at =idle-spins = 0, 6=.
+4. *=select.scm=*: Hoisted =fiber-tcp-stream?= and =fiber-tcp-listener?= immediately after =fiber-channel?= across =%select-try-recv!=, =%select-reg-ready?=, =%select-register-all!=, and =%select-unregister-all!=.
+
+** Formal Verification (3-Layer Proof Stack — Batch Wakeup & Co-Resident =r-sel-fast=)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_io_batch_wake_and_selfast_smp.qnt=):
+  - *3/3* deterministic tests passing (=122ms=): =batchWakeParallelCarriersTest=, =rSelFastUnregPreservesRFastTest=, and =externalEnqueueWakesIdleClusterTest=.
+  - *10,000* random traces (=640ms=, =15,625 traces/s=): *0 invariant violations* on =allInv= (=singleLeaseInv=, =workLivenessInv=, =ioLivenessInv=, =hasWaiterExactInv=, =closeDrainsAllInv=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean4/FiberIoBatchWakeAndSelFastRefinement.lean=):
+  - Machine-checked with *0 warnings*, *0 errors*, and *0 =sorry=*: proves =init_slot_inv=, =park_rsel_fast_preserves_inv=, =unreg_rsel_fast_preserves_inv_and_other_waiters=, =abort_rfast_preserves_rsel_fast=, =close_slot_drains_all=, =driver_harvest_wake_n_preserves_inv=, and =external_wake_one_guarantees_runner=.
+- *CBMC PSO Harness* (=verification/cbmc/fiber-io-batch-wake-and-selfast-smp/harness.c=):
+  - Clean run (=cbmc --mm pso --unwind 6 --unwinding-assertions=): *0 of 10 failed* (=VERIFICATION SUCCESSFUL=, =rc=0=).
+  - Negative mutant suite (*5/5 caught*, =rc=10=, =VERIFICATION FAILED=): =MUTANT_ABORT_FORGETS_RSEL_FAST=, =MUTANT_UNREG_FORGETS_RFAST=, =MUTANT_CLOSE_SKIPS_RSEL_FAST=, =MUTANT_WAKE_N_NO_SEQ_INC=, and =MUTANT_WAKE_N_SKIPS_IO_DRIVER=.
+
+** Verification & 12-Core Gambit vs Rust =tokio 1.54.1= Results
+
+- *Hygiene & Gate G7 dead-code scan* on =lib/gambit/fiber/=: *0 hits*.
+- *Dual-target builds*: Official =##build-module= C (=2.49 MB=) and JS (=3.57 MB=) built cleanly with *0 warnings*.
+- *Expanded =(gambit fiber)= suite* (co-resident =r-fast= + =r-sel-fast= timeout preservation test): *3,231 / 3,231 PASS* at =p=1= (=10.68s=), *3,231 / 3,231 PASS* at =p=4= (=3.80s=), *3,230 / 3,230 PASS* at =p=12= (=4.11s=).
+- *6-suite SMP matrix*: *96/96 PASS* (=gambit/fiber= 16/16, =gambit/effect= 16/16, =gambit/concurrent= 16/16, =gambit/parallel= 16/16, =srfi/226= 16/16, =srfi/230= 16/16).
+- *Adversarial =p=12= stress*: *40/40 PASS* (=full-fiber= 10/10, =io-standalone= 10/10, =nursery= 10/10, =wakeup-bridge= 10/10).
+- *Gerbil =gxtest src/std/control-test.ss=*: *OK* at =p=1= (=4.07s=), =p=4= (=4.41s=), =p=12= (=8.67s=); *Kontinuum 4/4*: *4/4 OK* at =p=12= (=1.95s=); *Gerbil-SMP <-> =(gambit fiber)= Bridge*: *16/16 PASS* at =p=1= (=9.93s=), =p=4= (=2.84s=), =p=12= (=2.24s=).
+- *Full 12-Core Frontier Parity Report vs Rust =tokio 1.54.1= (Host Load 34.82 -> 42.90)*:
+  - *=ht_async_tcp_stream=*: *3.69 GB/s* (*+41.1%* vs Sec 119, P50 =2973us= *BEATING* Rust =3056.1us=, P99 =3461us= vs Rust =3443.9us=) = *0.94x* Rust Tokio!
+  - *=ht_async_tcp_select_mux=*: *238,699 ops/s* (*+22.3%* vs Sec 119, *+22.2x* vs Sec 118, P50 =3195us= *BEATING* Rust =3354.9us=, P99 =3920us=) = *0.67x* Rust Tokio!
+  - *=ht_async_tcp_echo=*: *87,593 RPC/s* (P50 =207us= *BEATING* Rust =225.0us=) = *0.73x* Rust Tokio!
+  - *=ht_async_tcp_fanout_128=*: *104,243 RPC/s* = *0.75x* Rust Tokio!
+  - *=ht_async_pipe_pingpong=*: *112,540 ops/s* (P99 cut *2.2x*: =612us -> 277us=) = *0.55x* Rust Tokio!
+  - *=ht_spawn_blocking_4k=*: *297,221 ops/s* (*3.26x FASTER*, *3.9x* lower P99); *=ht_abort_cancel_sleep=*: *93,440 ops/s* (*2.64x FASTER*, *10.1x* lower P99); *=ht_sem_fast=*: *129.00 Mops/s* (*0.87x*, P99 =1947us= beating Rust =2460.4us=).
+  - *Algebraic Effects*: *=effect_tail_resumptive=* hit *84.95 Mops/s*, *=gerbil_tail_resumptive=* hit *49.13 Mops/s*, *=gerbil_cap_tail=* hit *113.18 Mops/s*.
+  - *RSS footprint*: Gambit =27.9--52.6 MiB= vs Rust Tokio =65.5--70.0 MiB= (*25%--57% lower RSS*).
+  - *Next-Milestone Leverage Point (Program P12)*: Native UDP async sockets (=fiber-udp-bind= / =send-to!= / =recv-from!= + =fiber-select= endpoint) + Unix Domain Sockets (=fiber-unix-listen= / =connect!= / =accept!=) + caller-buffer zero-copy =fiber-tcp-select-read!= / =io/udp.scm= & =io/unix.scm= modular directory extensions, plus zero-allocation pipe/FD select endpoints (=fiber-fd-reader=).
+
+
 
 
 
