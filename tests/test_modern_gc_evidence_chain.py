@@ -36,6 +36,7 @@ LEAN_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave31ValidatedR
 LEAN_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave32WarmMinorReclaimMajorHeadroomZeroSpillEnqAndFastNumStrRefinement.lean"
 LEAN_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave33BatchedGlobalRootDedicatedYieldSrfi230FastAndHoistedNumStrRefinement.lean"
 LEAN_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave34ScanFastChunkFifoSinglePassKeyAndIoModRefinement.lean"
+LEAN_WAVE35_PATH = ROOT / "dev/refactoring/modern-c/models/lean/Wave35CopyCacheNurseryCowTableOutlinedStealAndEvalModRefinement.lean"
 CBMC_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c"
 CBMC_DEEP_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c"
 CBMC_AMP4_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/amp4_refc_and_pacing_pso.c"
@@ -67,6 +68,7 @@ CBMC_WAVE31_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave31_validated
 CBMC_WAVE32_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave32_warm_minor_reclaim_major_headroom_zero_spill_enq_and_fast_num_str_pso.c"
 CBMC_WAVE33_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave33_batched_global_root_dedicated_yield_srfi230_fast_and_hoisted_num_str_pso.c"
 CBMC_WAVE34_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave34_scan_fast_chunk_fifo_single_pass_key_pso.c"
+CBMC_WAVE35_PATH = ROOT / "dev/refactoring/modern-c/models/cbmc/wave35_copy_cache_nursery_cow_table_outlined_steal_pso.c"
 MATRIX_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org"
 BLUEPRINT_ORG_PATH = ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
 ALGO_TEST_PATH = ROOT / "tests/test_amplification_algorithms.py"
@@ -2038,7 +2040,97 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w34["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w34["unifiedMulticoreMatrixAndStress"]["passed"], 220)
         self.assertEqual(w34["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 78)
+
+        # Wave 35: worker-cached copy reservation + cold outlining (-54.6% mark_array_slow),
+        # direct-hit elems[0] + single-pass local-nursery COW concurrent-table-set! (-48.1%),
+        # outlined ##thread-yield-steal! (-56.0%) + zero-spill rest fast-path,
+        # and lossless 8-module lib/_eval/*.scm modularization
+        lean_w35 = LEAN_WAVE35_PATH.read_text()
+        self.assertIsNone(re.search(r"\bsorry\b", lean_w35))
+        for thm in (
+            "cached_epoch_matches_live",
+            "cached_single_matches_live",
+            "cached_census_dest_matches_live",
+            "uninitialized_cache_falls_back_to_live",
+            "copy_charge_exceeds_frozen_census_fails_closed",
+            "copy_charge_within_census_admitted",
+            "small_copy_straight_line_exact",
+            "copy_refill_demand_positive",
+            "direct_hit_lookup_equiv_ref",
+            "direct_hit_find_idx_equiv_ref",
+            "cow_set_lookup_hit",
+            "cow_set_preserves_other_keys",
+            "cow_set_length_update",
+            "cow_set_length_insert",
+            "nursery_bump_disjoint_and_within_limit",
+            "unbounded_bucket_dispatch_exact",
+            "count_delta_zero_on_update",
+            "count_delta_zero_on_cas_fail",
+            "count_delta_one_on_insert_win",
+            "failed_cas_hp_strictly_monotonic",
+            "steal_miss_releases_all_locks",
+            "steal_hit_outlined_releases_all_locks",
+            "steal_scan_hops_bounded",
+            "rest_fast_path_independent_of_slow_locals",
+            "modular_concat_preserves_length",
+            "eval_eight_module_partition_sum",
+        ):
+            self.assertRegex(lean_w35, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w35 = CBMC_WAVE35_PATH.read_text()
+        for sym in ("MODEL_MAX_WORKERS", "MODEL_PROTOCOL", "__CPROVER_ASYNC_W"):
+            self.assertIn(sym, cbmc_w35)
+        for macro in ("MUTANT_1", "MUTANT_2", "MUTANT_3", "MUTANT_4", "MUTANT_5"):
+            self.assertIn(macro, cbmc_w35)
+            self.assertIn(macro, blueprint)
+
+        eval_orch_src = (ROOT / "vendor/gambit/lib/_eval.scm").read_text()
+        self.assertIn("round_census_dest_words_", collector_h_src)
+        for sym in (
+            "gc_copy_fatal_cold",
+            "reserve_copy_refill_slow",
+            "commit_copy_census_exceeded_cold",
+            "mark_still_obj_slow",
+            "wait_forw_in_progress_slow",
+        ):
+            self.assertIn(sym, copy_res_src)
+        self.assertIn("%ct-fixnum-set-fast!", conc_src)
+        self.assertIn("new_len <= 64", conc_src)
+        self.assertIn("##thread-yield-steal-local-switch!", smp_thr_src)
+        self.assertIn("##thread-yield-steal-switch!", smp_thr_src)
+        self.assertIn("EVAL_SOURCES =", lib_mk_src)
+        for eval_mod in (
+            "code-source.scm",
+            "cte.scm",
+            "utilities.scm",
+            "context-top.scm",
+            "comp-aux.scm",
+            "cprc-core.scm",
+            "cprc-procs.scm",
+            "interaction-env.scm",
+        ):
+            self.assertIn(f'(##include "_eval/{eval_mod}")', eval_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_eval" / eval_mod).is_file())
+
+        w35 = receipt["verificationResults"]["wave35CopyCacheNurseryCowTableOutlinedStealAndEvalMod"]
+        self.assertEqual(w35["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w35["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w35["lean4UnboundedNProof"]["theoremsProved"], 26)
+        self.assertEqual(w35["cbmcWave35ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w35["cbmcWave35ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w35["cbmcWave35ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w35["cbmcWave35PsoMutants"]["killed"], 5)
+        self.assertEqual(w35["losslessEvalModularization"]["smpExactCDiffLines"], 0)
+        self.assertEqual(w35["losslessEvalModularization"]["nonSmpExactCDiffLines"], 0)
+        self.assertEqual(w35["runtimeTsanQualification"]["passed"], 60)
+        self.assertEqual(w35["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w35["runtimeAsanUbsanQualification"]["passed"], 60)
+        self.assertEqual(w35["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w35["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w35["unifiedMulticoreMatrixAndStress"]["passed"], 224)
+        self.assertEqual(w35["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 80)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
