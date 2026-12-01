@@ -289,5 +289,75 @@
   (check "gerbil-rt-vectored-tcp-io" vectored-ok?)
   (check "gerbil-rt-shutdown-drain-zero-orphans" drain-ok?))
 
+;; 7. Native Async UDP (including 0-byte datagram) & Unix Domain Sockets inside Gerbil-SMP
+(let ((udp-ok? #f)
+      (unix-ok? #f)
+      (upath (string-append "/tmp/gerbil-fiber-unix-"
+                            (number->string (inexact->exact (floor (* (real-time) 10000))))
+                            ".sock")))
+  (with-catch (lambda (_e) (void)) (lambda () (delete-file upath)))
+  (fiber-run
+   (lambda ()
+     ;; UDP echo + 0-byte datagram non-EOF check
+     (with-fiber-udp-socket
+      "127.0.0.1" 0
+      (lambda (srv)
+        (with-fiber-udp-socket
+         "127.0.0.1" 0
+         (lambda (cli)
+           (let ((sport (fiber-udp-socket-port srv))
+                 (msg (u8vector 71 85 68 80)))
+             (fiber-with-nursery
+              (lambda (fn)
+                (let ((st (fiber-async
+                           (lambda ()
+                             (let ((b (make-u8vector 16 0)))
+                               (let-values (((n1 h1 p1) (fiber-udp-recv-from! srv b 0 16 5.0 'to)))
+                                 (fiber-udp-send-to! srv b h1 p1 0 n1 5.0 'to))
+                               (let-values (((n2 h2 p2) (fiber-udp-recv-from! srv b 0 16 5.0 'to)))
+                                 (fiber-udp-send-to! srv (make-u8vector 0) h2 p2 0 0 5.0 'to)
+                                 (and (= n2 0) (not (fiber-udp-socket-closed? srv))))))
+                           fn)))
+                  (let ((rb (make-u8vector 16 0)))
+                    (fiber-udp-send-to! cli msg "127.0.0.1" sport 0 4 5.0 'to)
+                    (let-values (((n1 _h1 _p1) (fiber-udp-recv-from! cli rb 0 16 5.0 'to)))
+                      (fiber-udp-send-to! cli (make-u8vector 0) "127.0.0.1" sport 0 0 5.0 'to)
+                      (let-values (((n2 _h2 _p2) (fiber-udp-recv-from! cli rb 0 16 5.0 'to)))
+                        (set! udp-ok?
+                          (and (= n1 4)
+                               (equal? msg (subu8vector rb 0 4))
+                               (= n2 0)
+                               (fiber-await st))))))))))))))
+     ;; Unix Domain Socket echo + vectored readv/writev + automatic path cleanup
+     (with-fiber-unix-listener
+      upath
+      (lambda (ln)
+        (let ((tx (vector (u8vector 10 20 30) (u8vector 40 50)))
+              (rx (vector (make-u8vector 3 0) (make-u8vector 2 0))))
+          (fiber-with-nursery
+           (lambda (fn)
+             (let ((srv (fiber-async
+                         (lambda ()
+                           (with-fiber-unix-stream
+                            (fiber-unix-accept! ln 5.0 'to)
+                            (lambda (s)
+                              (let ((n (fiber-unix-readv! s rx 5.0 'to)))
+                                (fiber-unix-write-all! s (u8vector n) 0 1 5.0 'to)))))
+                         fn)))
+               (with-fiber-unix-stream
+                (fiber-unix-connect! upath 5.0 'to)
+                (lambda (c)
+                  (let ((ack (make-u8vector 1 0)))
+                    (fiber-unix-writev! c tx 5.0 'to)
+                    (fiber-unix-read-exact! c ack 0 1 5.0 'to)
+                    (fiber-await srv)
+                    (set! unix-ok?
+                      (and (= (u8vector-ref ack 0) 5)
+                           (equal? tx rx))))))))))))
+     (set! unix-ok? (and unix-ok? (not (file-exists? upath)))))
+   workers: 4)
+  (check "gerbil-async-udp-echo-and-zero-dgram" udp-ok?)
+  (check "gerbil-async-unix-socket-echo-and-cleanup" unix-ok?))
+
 (displayln "GERBIL_FIBER_BRIDGE_TESTS: passed=" passed " failures=" failures)
 (when (> failures 0) (exit 1))

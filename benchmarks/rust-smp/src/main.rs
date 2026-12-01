@@ -1495,6 +1495,154 @@ fn measure_ht_async_tcp_select_mux(rt: &tokio::runtime::Runtime) -> RunSample {
 }
 
 // ---------------------------------------------------------------------------
+// 16b. ht_async_udp_echo — W lanes x 500 x 64B UDP recv_from/send_to echo
+//      1:1 match with Gambit fiber-udp-bind / recv-from! / send-to!
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_udp_echo(rt: &tokio::runtime::Runtime, workers: usize) -> RunSample {
+    let lanes = workers.max(1);
+    const ROUNDS: usize = 500;
+    const MSG_LEN: usize = 64;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let mut lane_hs = Vec::with_capacity(lanes);
+            for lane in 0..lanes {
+                lane_hs.push(tokio::spawn(async move {
+                    let srv = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .expect("udp bind srv");
+                    let sport = srv.local_addr().expect("udp local_addr");
+                    let cli = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .expect("udp bind cli");
+
+                    let responder = tokio::spawn(async move {
+                        let mut buf = [0u8; MSG_LEN];
+                        for _ in 0..ROUNDS {
+                            let (n, peer) = srv.recv_from(&mut buf).await.expect("udp srv recv");
+                            buf[0] = buf[0].wrapping_add(1);
+                            srv.send_to(&buf[..n], peer).await.expect("udp srv send");
+                        }
+                    });
+
+                    let mut tx = [0u8; MSG_LEN];
+                    let mut rx = [0u8; MSG_LEN];
+                    for (i, b) in tx.iter_mut().enumerate() {
+                        *b = ((lane + i) & 255) as u8;
+                    }
+                    let mut lats = Vec::with_capacity(ROUNDS);
+                    let mut acc = 0u64;
+                    for r in 0..ROUNDS {
+                        tx[0] = (r & 255) as u8;
+                        let rt0 = Instant::now();
+                        cli.send_to(&tx, sport).await.expect("udp cli send");
+                        let (n, _peer) = cli.recv_from(&mut rx).await.expect("udp cli recv");
+                        lats.push(rt0.elapsed().as_secs_f64() * 1_000_000.0);
+                        acc = acc.wrapping_add(rx[0] as u64 + n as u64);
+                    }
+                    responder.await.expect("udp responder join");
+                    (acc, lats)
+                }));
+            }
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(lanes * ROUNDS);
+            for h in lane_hs {
+                let (a, mut l) = h.await.expect("udp lane join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let total_ops = (lanes * ROUNDS) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 16c. ht_async_unix_echo — 32 concurrent Unix Domain Socket conns x 500 64B RPCs
+//      1:1 match with Gambit fiber-unix-listen / accept! / connect!
+// ---------------------------------------------------------------------------
+
+fn measure_ht_async_unix_echo(rt: &tokio::runtime::Runtime) -> RunSample {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const CONNS: usize = 32;
+    const RPCS: usize = 500;
+    const MSG_LEN: usize = 64;
+
+    measure_with_lats(|| {
+        rt.block_on(async move {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let path = format!("/tmp/rust-bench-unix-{pid}-{nanos}.sock");
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).expect("unix bind");
+
+            let srv = tokio::spawn(async move {
+                let mut hs = Vec::with_capacity(CONNS);
+                for _ in 0..CONNS {
+                    let (mut sock, _) = listener.accept().await.expect("unix accept");
+                    hs.push(tokio::spawn(async move {
+                        let mut buf = [0u8; MSG_LEN];
+                        loop {
+                            match sock.read_exact(&mut buf).await {
+                                Ok(_) => {
+                                    if sock.write_all(&buf).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+                }
+                for h in hs {
+                    let _ = h.await;
+                }
+            });
+
+            let mut clients = Vec::with_capacity(CONNS);
+            for cid in 0..CONNS {
+                let p = path.clone();
+                clients.push(tokio::spawn(async move {
+                    let mut sock = tokio::net::UnixStream::connect(&p).await.expect("unix connect");
+                    let mut tx = [0u8; MSG_LEN];
+                    let mut rx = [0u8; MSG_LEN];
+                    for (i, b) in tx.iter_mut().enumerate() {
+                        *b = ((cid + i) & 255) as u8;
+                    }
+                    let mut lats = Vec::with_capacity(RPCS);
+                    let mut acc = 0u64;
+                    for r in 0..RPCS {
+                        tx[0] = (r & 255) as u8;
+                        let rt0 = Instant::now();
+                        sock.write_all(&tx).await.expect("unix write");
+                        sock.read_exact(&mut rx).await.expect("unix read");
+                        lats.push(rt0.elapsed().as_secs_f64() * 1_000_000.0);
+                        acc = acc.wrapping_add(rx[0] as u64);
+                    }
+                    (acc, lats)
+                }));
+            }
+
+            let mut total_acc = 0u64;
+            let mut all_lats = Vec::with_capacity(CONNS * RPCS);
+            for c in clients {
+                let (a, mut l) = c.await.expect("unix client join");
+                total_acc = total_acc.wrapping_add(a);
+                all_lats.append(&mut l);
+            }
+            let _ = srv.await;
+            let _ = std::fs::remove_file(&path);
+            let total_ops = (CONNS * RPCS) as u64;
+            (total_acc, total_ops, all_lats)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 17. ht_spawn_blocking_4k — 64 batches x 64 tokio::task::spawn_blocking jobs
 // ---------------------------------------------------------------------------
 
@@ -1634,6 +1782,8 @@ fn main() {
         "ht_async_pipe_pingpong",
         "ht_async_tcp_fanout_128",
         "ht_async_tcp_select_mux",
+        "ht_async_udp_echo",
+        "ht_async_unix_echo",
         "ht_spawn_blocking_4k",
         "ht_sem_fast",
         "ht_abort_cancel_sleep",
@@ -1723,6 +1873,12 @@ fn main() {
                 "ht_async_tcp_select_mux" => {
                     let _ = measure_ht_async_tcp_select_mux(&rt);
                 }
+                "ht_async_udp_echo" => {
+                    let _ = measure_ht_async_udp_echo(&rt, args.workers.min(2));
+                }
+                "ht_async_unix_echo" => {
+                    let _ = measure_ht_async_unix_echo(&rt);
+                }
                 "ht_spawn_blocking_4k" => {
                     let _ = measure_ht_spawn_blocking_4k(&rt);
                 }
@@ -1762,6 +1918,8 @@ fn main() {
                     "ht_async_pipe_pingpong" => measure_ht_async_pipe_pingpong(&rt, args.workers),
                     "ht_async_tcp_fanout_128" => measure_ht_async_tcp_fanout_128(&rt),
                     "ht_async_tcp_select_mux" => measure_ht_async_tcp_select_mux(&rt),
+                    "ht_async_udp_echo" => measure_ht_async_udp_echo(&rt, args.workers),
+                    "ht_async_unix_echo" => measure_ht_async_unix_echo(&rt),
                     "ht_spawn_blocking_4k" => measure_ht_spawn_blocking_4k(&rt),
                     "ht_sem_fast" => measure_ht_sem_fast(&rt, args.workers),
                     "ht_abort_cancel_sleep" => measure_ht_abort_cancel_sleep(&rt),

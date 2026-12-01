@@ -266,7 +266,7 @@ def main() -> int:
     lines = [
         f"# Frontier {args.workers}-Core Gambit-SMP vs Gerbil-SMP vs Rust Tokio Report",
         "",
-        "## 1. Paired Fiber, Channel, Select, Async I/O (TCP/Pipe/Select), Blocking Offload & Cancellation Workloads",
+        "## 1. Paired Fiber, Channel, Select, Async I/O (TCP/UDP/Unix/Pipe/Select), Blocking Offload & Cancellation Workloads",
         "| Workload | Gambit ops/s | Gambit P50 | Gambit P99 | Gambit RSS | Rust ops/s | Rust P50 | Rust P99 | Rust RSS | Gambit/Rust |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]

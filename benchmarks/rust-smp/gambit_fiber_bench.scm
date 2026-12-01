@@ -752,6 +752,153 @@
       (report-result "ht_async_tcp_select_mux" w (* lanes 4 msgs-per-sock) elapsed samples s0 s1))))
 
 ;;;----------------------------------------------------------------------------
+;;; 7e. ht_async_udp_echo (1:1 match with Rust tokio::net::UdpSocket W x 500 x 64B)
+
+(define (bench-ht-async-udp-echo w)
+  (let* ((lanes (max 1 w))
+         (rounds 500)
+         (msg-len 64)
+         (samples (make-vector (fx* lanes rounds) 0))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (run-bench-fibers
+     (lambda ()
+       (with-nursery
+        (lambda (n)
+          (let lloop ((lane 0))
+            (if (fx< lane lanes)
+                (begin
+                  (fiber-spawn
+                   (lambda ()
+                     (with-fiber-udp-socket
+                      "127.0.0.1" 0
+                      (lambda (srv)
+                        (with-fiber-udp-socket
+                         "127.0.0.1" 0
+                         (lambda (cli)
+                           (let ((sport (fiber-udp-socket-port srv))
+                                 (base (fx* lane rounds)))
+                             (with-nursery
+                              (lambda (un)
+                                (fiber-spawn
+                                 (lambda ()
+                                   (let ((buf (make-u8vector msg-len 0)))
+                                     (let rlp ((i 0))
+                                       (if (fx< i rounds)
+                                           (begin
+                                             (call-with-values
+                                              (lambda () (fiber-udp-recv-from! srv buf 0 msg-len))
+                                              (lambda (k h p)
+                                                (u8vector-set! buf 0 (fxand (fx+ (u8vector-ref buf 0) 1) 255))
+                                                (fiber-udp-send-to! srv buf h p 0 k)))
+                                             (rlp (fx+ i 1)))))))
+                                 un)
+                                (fiber-spawn
+                                 (lambda ()
+                                   (let ((tx (make-u8vector msg-len 0))
+                                         (rx (make-u8vector msg-len 0)))
+                                     (let fill ((i 0))
+                                       (if (fx< i msg-len)
+                                           (begin
+                                             (u8vector-set! tx i (fxand (fx+ lane i) 255))
+                                             (fill (fx+ i 1)))))
+                                     (let ilp ((r 0))
+                                       (if (fx< r rounds)
+                                           (begin
+                                             (u8vector-set! tx 0 (fxand r 255))
+                                             (let ((rt0 (now-us)))
+                                               (fiber-udp-send-to! cli tx "127.0.0.1" sport 0 msg-len)
+                                               (call-with-values
+                                                (lambda () (fiber-udp-recv-from! cli rx 0 msg-len))
+                                                (lambda (k h p)
+                                                  (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))))
+                                             (ilp (fx+ r 1)))))))
+                                 un)))))))))
+                   n)
+                  (lloop (fx+ lane 1))))))))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_udp_echo" w (* lanes rounds) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
+;;; 7f. ht_async_unix_echo (1:1 match with Rust tokio::net::UnixStream 32 conns x 500 64B RPCs)
+
+(define (unix-read-exact! stream buf len)
+  (fx= (fiber-unix-read-exact! stream buf 0 len) len))
+
+(define (bench-ht-async-unix-echo w)
+  (let* ((conns 32)
+         (rpcs 500)
+         (msg-len 64)
+         (samples (make-vector (fx* conns rpcs) 0))
+         (upath (string-append "/tmp/gf-bench-unix-"
+                               (number->string (inexact->exact (floor (* (real-time) 10000))))
+                               ".sock"))
+         (s0 (##process-statistics))
+         (t0 (now-us)))
+    (with-exception-catcher (lambda (_) #!void) (lambda () (delete-file upath)))
+    (run-bench-fibers
+     (lambda ()
+       (with-fiber-unix-listener
+        upath
+        (lambda (listener)
+          (with-nursery
+           (lambda (n)
+             (fiber-spawn
+              (lambda ()
+                (with-nursery
+                 (lambda (sn)
+                   (let alp ((i 0))
+                     (if (fx< i conns)
+                         (let ((conn (fiber-unix-accept! listener)))
+                           (fiber-spawn
+                            (lambda ()
+                              (with-fiber-unix-stream
+                               conn
+                               (lambda (s)
+                                 (let ((buf (make-u8vector msg-len 0)))
+                                   (let elp ()
+                                     (if (unix-read-exact! s buf msg-len)
+                                         (begin
+                                           (fiber-unix-write-all! s buf 0 msg-len)
+                                           (elp))))))))
+                            sn)
+                           (alp (fx+ i 1))))))))
+              n)
+             (let clp ((cid 0))
+               (if (fx< cid conns)
+                   (begin
+                     (fiber-spawn
+                      (lambda ()
+                        (with-fiber-unix-stream
+                         (fiber-unix-connect! upath)
+                         (lambda (s)
+                           (let ((tx (make-u8vector msg-len 0))
+                                 (rx (make-u8vector msg-len 0))
+                                 (base (fx* cid rpcs)))
+                             (let fill ((i 0))
+                               (if (fx< i msg-len)
+                                   (begin
+                                     (u8vector-set! tx i (fxand (fx+ cid i) 255))
+                                     (fill (fx+ i 1)))))
+                             (let rlp ((r 0))
+                               (if (fx< r rpcs)
+                                   (begin
+                                     (u8vector-set! tx 0 (fxand r 255))
+                                     (let ((rt0 (now-us)))
+                                       (fiber-unix-write-all! s tx 0 msg-len)
+                                       (unix-read-exact! s rx msg-len)
+                                       (vector-set! samples (fx+ base r) (fx- (now-us) rt0)))
+                                     (rlp (fx+ r 1)))))))))
+                      n)
+                     (clp (fx+ cid 1))))))))))
+     w)
+    (let ((elapsed (fx- (now-us) t0))
+          (s1 (##process-statistics)))
+      (report-result "ht_async_unix_echo" w (* conns rpcs) elapsed samples s0 s1))))
+
+;;;----------------------------------------------------------------------------
 ;;; 8. ht_spawn_blocking_4k (1:1 match with Rust tokio::task::spawn_blocking 64x64)
 
 (define (bench-ht-spawn-blocking-4k w)
@@ -881,6 +1028,10 @@
   (bench-ht-async-tcp-fanout-128 workers)
   (##gc)
   (bench-ht-async-tcp-select-mux workers)
+  (##gc)
+  (bench-ht-async-udp-echo workers)
+  (##gc)
+  (bench-ht-async-unix-echo workers)
   (##gc)
   (bench-ht-spawn-blocking-4k workers)
   (##gc)
