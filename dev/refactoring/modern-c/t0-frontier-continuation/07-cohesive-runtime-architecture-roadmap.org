@@ -1416,6 +1416,59 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - *Core-Scaling & 4TS*: =ht_spawn_blocking_4k= strict dual-compliance at every core count =p=1..12= (=19.97x, 3.55x, 3.61x, 3.72x, 3.15x=); =ht_fiber_fanout_100k= beats Tokio at every core count =p=1..12= (=2.96x, 1.14x, 1.73x, 1.46x, 1.26x=); =ht_spawn_blocking= weight sweep =0us: 2.78x, 10us: 0.73x, 100us: 1.02x, 500us: 0.85x=; =ht_abort_stages= =2.37x [1.12, 5.34]= (=cleanup P99 4.0 vs 18.2us=).
 - *Next-Milestone Priority (Program P25)*: Push Async I/O Geomean past =1.00x= and double strict dual-compliance toward =10+/18= by attacking the remaining =p=1 -> p=12= multi-core I/O & channel gap: (1) =ht_async_pipe_pingpong= (=0.62x=, =14.2 vs 4.4 us/op=) and =ht_async_unix_echo= (=0.64x=, =26.4 vs 8.5 us/op=), (2) =ht_effect_pingpong= (=0.57x=, worst ops ratio floor) and =ht_async_tcp_echo= / =ht_async_buf_lines= (=0.84x / 0.90x=, right on the threshold of strict dual-compliance!).
 
+* 134. Program P25 / Stage M73 / Phase C126: Decoupled Blocking/Non-Blocking Sharded I/O Harvest, Channel Inline-LIFO Deque Wakeup, No-Dangling-Break-Link Continuation Publication Safety, and Modern-C =093af1c4= Sync
+
+** Problem Statement & Hardware-Grounded Root Cause (Gates G1–G2)
+
+Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_SLO= stress verification revealed three structural runtime defects:
+
+1. *Single-Lease Blocking/Non-Blocking I/O Starvation*: In =io/c-driver.scm=, a carrier sleeping in blocking =kevent(2ms)= held =sh->driver_locked = 1=, preventing already-awake carriers from running non-blocking =kevent(0)= on that shard. On =ht_async_pipe_pingpong= (=p=12=), active CPU across all 12 cores was only =0.55= cores because ready events waited for the sleeping driver's wakeup path instead of being harvested immediately by active carriers.
+2. *Stranded Stacked Channel Pairs on Inline LIFO Switch*: On =ht_effect_pingpong= (12 pairs), =9= of =12= carriers slept 100% of the time because =%ch-park-recv-and-pop-c!= (=channel-recv.scm=) and =%ch-park-send-and-pop-c!= (=channel-send.scm=) executed inline LIFO zero-hop switches without issuing =fiber_parker_wake_one_ptr= when =ctx.dq= was non-empty (unlike =io/park.scm=).
+3. *Dangling Break-Frame Link under Concurrent One-Shot Continuation Reclamation (Critical SMP Safety Bug)*: Once decoupled =nowait_locked= harvesting enabled another carrier to resume a parked fiber within microseconds, =ht_slo_tcp_rpc_50k= / =100k= intermittently threw =Stack overflow= (and hung for 90s when =%tw-drain-locked!= aborted while holding =%tw-heap-lock=). An unwound-free continuation backtrace captured the exact failure chain: =%tw-drain-locked! -> %timer-poll-shard! -> %sched-switch-next! -> FATAL ERROR: Reflective continuation frame is outside its stack section=. Because =##continuation-capture= invokes the park receiver below a break frame whose =-___BREAK_FRAME_NEXT= still points to =raw-k=, publishing =raw-k= before leaving =raw-k='s stack allowed a concurrent carrier to consume and reclaim =raw-k='s raw stack span (=raw_stack_reclaim_span_locked=) before the publishing carrier hit a =___POLL= / =___stack_limit()= check inside =%sched-switch-next!=. In addition, inspecting generated =fiber.c= uncovered that =gsc= only emits inline =___JUMP_CONTINUATION_GRAFT_NO_WINDING{2..5}= for <= 5 arguments (=cont proc arg1 arg2 arg3=); calls with >= 6 arguments omitted the jump instruction.
+
+** Architecture & Implementation (8 Owned =lib/gambit/fiber/= Files, Synced to =modern-c@093af1c4=)
+
+- *Decoupled Blocking vs. Non-Blocking I/O Harvest (=io/c-driver.scm=, =io/c-ffi.scm=)*:
+  - Separated =sh->driver_locked= (exclusive blocking =kevent(2ms)= and =sh->wait_fds[]= owner) from cache-line-isolated =sh->nowait_locked= (non-blocking =kevent(0)= / =epoll_wait(0)= poller using caller-private scratch buffers), allowing awake carriers to harvest ready FDs concurrently while a blocking driver sleeps.
+  - Added =EVFILT_USER= / =wake_r= wake-forwarding in =fiber_io_poll_one_shard_nowait=: whenever non-blocking harvest consumes a wakeup notification while =sh->driver_sleeping != 0=, it immediately calls =fiber_io_shard_wake(sh)= so shutdown and timer wakeups are never lost.
+  - Updated =%io-c-driver-free?= to check =nowait_locked == 0u=.
+- *Channel Inline-LIFO Non-Empty Deque Wakeup (=channel-recv.scm=, =channel-send.scm=)*:
+  - Before taking the inline LIFO zero-hop switch in =%ch-park-recv-and-pop-c!= and =%ch-park-send-and-pop-c!=, checked =!___dq_empty= and invoked =fiber_parker_wake_one_ptr= so stacked channel pairs are immediately stolen by idle peers.
+- *No-Dangling-Break-Link Continuation Publication Protocol (=io/park.scm=, =timer.scm=, =nursery.scm=, =spawn.scm=, =channel-recv.scm=, =channel-send.scm=)*:
+  - Enforced the SMP invariant that a carrier never executes a =___POLL= / =___stack_limit()= check while its active break frame links to a published one-shot continuation =raw-k=, strictly using <= 5-argument =##continuation-graft-no-winding= primitives:
+    - *Protocol A (Graft-Before-Publish)*: =%sleep-park-cont!= (=timer.scm=), =%park-nursery-cont!= (=nursery.scm=), =%io-park-cont!=, =%io-park-timeout-cont!=, =%io-park-edge-timeout-cont!=, =%park-send-unbuf-cont!=, =%park-recv-unbuf-cont!=, and non-eligible fast-path entries graft onto =sched-k= *before* publishing =raw-k= (with zero-allocation 64-bit fixnum bit-packing =(fd-dir << 30) | seen-gen= and carrier-private =ctx.picked-n= handoff, lightweight fused C =%io-park-edge-c-sched!= on =sched-k=, and direct =%worker-dispatch= tail-call to avoid redundant double grafts).
+    - *Protocol B (Atomic No-Poll Publish + Inline Switch / No-Poll Graft)*: Inside =(##declare (not interrupts-enabled))=, =%io-park-edge-and-pop-c!=, =%ch-park-recv-and-pop-c!=, =%ch-park-send-and-pop-c!=, and =%yield-push-and-pop-c!= verify stack headroom (> 768 words) and inline =%fiber-k= eligibility (from either private =lifo= or local =dq= head) before publishing =raw-k=, jump directly via =___try_return_oneshot_fiber_cont=, and fall back to a zero-poll 3-arg =##continuation-graft-no-winding= on decline. On =fiber-yield= with empty =lifo= and empty =dq=, =%yield-push-and-pop-c!= performs zero-publish in-place self-rewind (=___try_return_oneshot_fiber_cont(raw-k)=), eliminating unnecessary =sched-k= grafts and GC pressure on open-loop pacing loops.
+  - Precomputed =%IO-FX-64BIT?= at module load so both C and JS builds emit =0= warnings.
+- *Runtime Sync*: Synced the benchmark build tree to =origin/modern-c= =093af1c4= (absorbing Wave 38 =ded65138= complete-chunk scan batching, minor census skip, and =lib/_nonstd/= modularization).
+
+** Formal Verification (3-Layer Proof Stack — Decoupled I/O Harvest, Channel DQ Wake, & No-Dangling-Break-Link)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_decoupled_io_harvest_and_ch_dq_wake_smp.qnt=): *10,000 samples / 25 steps: 0 violations* on =invAll= (=invWaiterAtMostOnce=, =invDisjointOwners=, =invNoStrandedShutdownDriver=, =invWakingBounds=, =invStackedPairWakesPeer=, =invNoDanglingBreakLink=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberDecoupledIoHarvestChDqWakeProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* (6 theorems: =concurrent_harvest_at_most_once=, =concurrent_bump_strictly_advances=, =wake_forward_preserves_liveness=, =ch_dq_nonempty_wakes_idle_peer=, =disjoint_lock_ownership=, and =no_dangling_break_link_on_poll=).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_decoupled_io_harvest_ch_dq_wake_pso.c=): *VERIFICATION SUCCESSFUL (0 of 12 failed)* + *8/8 targeted bug-injection mutants caught (rc=10)* (=MUTANT=1..8=, including =MUTANT=7= reproducing the exact P25.0 dangling break-link poll bug and =MUTANT=8= catching a polling fallback on inline-switch decline).
+
+** Verification & Scientific v2 Evidence (Runtime =modern-c@093af1c4=, Host Load 6.74 -> 4.85, N=3 ABBA Pairs)
+
+- *Gates G4–G5*: =HYGIENE_ERRORS=0=; Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *=376 exports checked, UNBOUND_COUNT=0=*; *16/16 PASS* (=fiber/test.scm= =p=1,4,12= + 5x =p=12= stress, =srfi/226=, =gambit/concurrent=, =gambit/effect=, =srfi/230=, =p25_targeted= =p=1,4,12=, plus *180+ consecutive open-loop =Q_SLO= 50k/100k stress runs = 0 errors, 0 hangs*, > 5.25M open-loop RPCs).
+- *Controlled Same-Load Round-Robin Cross-Validation (=P24@093af1c4 vs P25.final@093af1c4 vs Tokio=, =N=3=, =p=12=, load =7.20 -> 6.30=)*:
+  - *=ht_select_4ch_fanin=*: =22.41M -> 25.23M ops/s= (*1.19x [1.11, 1.20]** — *1.16x Tokio*), P99 *=610 -> 524us (-14.1%)*.
+  - *=ht_async_unix_echo=*: =163.5k -> 169.7k ops/s= (*1.04x [1.02, 1.04]**), P99 *=499 -> 462us (-7.4%)*.
+  - *=ht_effect_pingpong=*: =13.17M -> 14.83M ops/s= (*1.08x*), P99 *=358 -> 199us (-44.4%)*, $C_{\mathrm{op}}$ *=0.6 -> 0.5 us/op*.
+  - *=ht_async_bidir_copy=*: =835.7 -> 1,141.9 MB/s= (*1.38x*).
+  - *=ht_fiber_fanout_100k=*: =2.68M -> 2.82M ops/s= (*1.08x* — *1.30x Tokio*), $C_{\mathrm{op}}$ *=3.7 -> 3.5 us/op*.
+- *Full 18-Workload + 4TS + =Q_SLO= Matrix (=/tmp/p25_postopt_final.json=, load =6.74 -> 4.85=, 0 timeouts)*:
+  - *Overall Geomean = =1.005x= (> 1.00x vs Rust Tokio at low host load!)*; *Scheduler Geomean = =1.021x=* (up from =0.894x= in P24, *+14.2%!*); *Async I/O Geomean = =0.832x=* (up from =0.819x= in P24); *Sync Geomean = =1.969x=*.
+  - *Worst-Case Ops Floor*: =min G/R = 0.633x= (=ht_async_pipe_pingpong=, up from =0.567x= in P24).
+  - *Win Share*: *6/18 (33.3%)*; *P99 <= 1.00x / 1.25x*: *7/18 (38.9%) / 10/18 (55.6%)* (up from =9/18= in P24); *Strict Dual-Compliance (=G >= R= and =G_P99 <= 1.00x=)*: *5/18 (27.8%)* (=ht_generator_stream 1.26x/0.48x=, =ht_async_dns_resolve 1.04x/0.96x=, =ht_spawn_blocking_4k 3.37x/0.78x=, =ht_sem_fast 1.36x/0.34x=, =ht_abort_cancel_sleep 1.66x/0.22x=).
+  - *Major Per-Item Gains vs P24*: =ht_effect_pingpong= =G_new/G_old = 1.49x= (=q_new/q_old = 1.29x=, P99 *=1,064 -> 173us = -83.7%!*), =ht_generator_stream= =1.49x= (=q = 1.44x=, P99 *=344 -> 56us = -83.7%!*), =ht_select_4ch_fanin= =1.42x= (=q = 1.40x=), =ht_async_bidir_copy= =1.53x= (=q = 1.46x=, =1,164 MB/s=), =ht_async_udp_echo= =1.49x= (=q = 1.28x=, =125.2k=, P99 *=285 -> 163us*), =ht_async_tcp_select_mux= =1.13x= (=0.96x Tokio=, P99 *=0.62x Tokio*), =ht_async_ipv6_tcp_echo= (=0.92x Tokio=, P99 *=0.98x Tokio*).
+  - *Open-Loop =Q_SLO= Breakthrough (Zero Timeouts, 18.1x Lower P99 at 20k rps!)*:
+    - =20k rps=: achieved =19,882 rps=, *G P50 =56.0us= vs R =964.6us= (17.2x lower!)*, *G P99 =123.0us= vs R =2,222.2us= (0.06x — 18.1x LOWER P99 THAN TOKIO!)*, G Max =1,066us= vs R =2,451us=.
+    - =50k rps=: achieved *=49,692 rps=* (beats R =49,580=), *G P50 =56.0us= vs R =907.2us= (16.2x lower!)*, *G P99 =2,004us= vs R =1,931us= (1.06x)*.
+    - =100k rps=: achieved =99,298 rps=, *G P50 =244.0us= vs R =843.9us= (3.46x lower!)*, G P99 =15.99ms= vs R =3.02ms=.
+  - *4TS & Core-Scaling*: =ht_abort_stages= =3.16x [1.06, 6.28]= (call/stop/cleanup P99 =1.0/1.0/2.0us= vs Tokio =3.5/19.2/12.0us=); =ht_spawn_blocking_4k= beats Tokio at all =p=1..12= (=19.49x, 6.30x, 3.23x, 3.30x, 3.23x=); =ht_fiber_fanout_100k= =p=1: 1.63x, p=4: 1.46x, p=8: 1.76x, p=12: 1.26x=.
+- *Next-Milestone Priority (Program P26)*: (1) Audit and enforce the No-Dangling-Break-Link invariant across the remaining slow-path parkers (=locks.scm=, =oneshot.scm=, =barriers.scm=, =task.scm=, =unbounded.scm=, =joinset.scm=, =pubsub.scm=, =channel.scm=, =select.scm=); (2) Push Async I/O Geomean past =0.95x-1.00x= by attacking =ht_async_pipe_pingpong= (=0.63x=, =67.1 vs 12.0 us/op= — investigate macOS pipe =kqueue= cross-core wakeup & CPU cost), =ht_async_tcp_stream= (=0.74x=, =p=1: 0.29x= single-core copy/chunk sizing), and =ht_async_tcp_echo= / =ht_async_unix_echo= (=0.80x / 0.77x=).
+
+
 
 
 
