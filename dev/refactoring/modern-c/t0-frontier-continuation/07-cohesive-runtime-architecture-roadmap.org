@@ -1233,6 +1233,37 @@ Program P16 delivers production Dual-Stack IPv6 networking, non-blocking DNS res
   - *P99 Parity Share (=G_P99 <= 1.25x R_P99=)*: *=5/18 -> 7/18=* (=ht_async_ipv6_tcp_echo 0.95x=, =ht_async_tcp_select_mux 0.43x=, =ht_async_udp_echo 1.19x=, =ht_async_bidir_copy 0.98x=, =ht_async_dns_resolve 0.67x=, =ht_sem_fast 1.24x=, =ht_abort_cancel_sleep 0.23x=).
 - *Next-Milestone Priority (Program P20)*: Attack remaining per-packet UDP/BufReader/Stream-copy overheads (=fiber-udp-recv-from!= fused C Dekker + zero-alloc =buf-reader= line scan + pooled 64 KiB stream buffers) and =ht_select_4ch_fanin= (=0.30x-0.61x=) wake-starvation tail to push both Async I/O and Scheduler Geomeans toward =1.00x=.
 
+* 129. Program P20 / Stage M68 / Phase C121 — Fused C Stream Copy, Zero-Alloc Direct-FD Buffered I/O, Fused UDP Dekker & Scientific Eval v2
+
+** Implementation Summary
+
+- *Fused C Non-Blocking Stream Copy & Single-Spawn Bidirectional Copy* (=io/c-ffi.scm=, =io/buf.scm=): Added =%io-c-fd-copy-nb!= executing up to 16 read/write chunks (capped at 1 MiB) inside one C frame with dual-FD Dekker snapshots (=src->r_gen= before =read()=, =dst->w_gen= before =send/write()=) and exact zero-loss/zero-duplication partial-write state (=s32vector(3): rem_pos, rem_len, written=) across =dst= =EAGAIN=. Raised default copy buffer =16 KiB -> 64 KiB= and switched =fiber-io-copy-bidirectional!= to single-spawn (spawning =b -> a= while running =a -> b= on the caller fiber inside =with-nursery=).
+- *Zero-Alloc Direct-FD Buffered I/O & Single-Pass ASCII Line Conversion* (=io/buf.scm=, =io/c-ffi.scm=): Eliminated all 5 per-call =(list 'fbr-*-to)= / =(list 'fbw-*-to)= heap allocations via private sentinel =%BUF-TO-TAG=; upgraded =%io-c-u8-slice->string= from 2 C calls + 2 scans to single-pass =make-string= + 1 C copy-with-ASCII-check (falling back to =utf8->string= only on non-ASCII); skipped =memchr= on empty buffer refills; added zero-alloc direct-FD refill (=%io-raw-src-read!=) and flush (=%io-raw-dst-write-all!=).
+- *Fused Single-C-Call Dekker UDP & IPv4 Cache Fast Path* (=io/udp.scm=, =io/c-ffi.scm=): Added =%io-c-udp-{send-to,send-to-ip4,send,recv,recv-from}-gen-nb= snapshotting =r_gen=/=w_gen= before the syscall and writing =seen-gen= into =ctx.picked-n= only on =EAGAIN=; leveraged the lock-free immutable =%fudp-peer-cache= IPv4 entry plus C ="127.0.0.1"= fast path to bypass =inet_pton=.
+- *Scientific Evaluation Framework v2* (=benchmarks/rust-smp/run_scientific_eval.py=): Added Dual-Compliance Rates (both =P99 <= 1.00x= and =<= 1.25x=), per-unit-work CPU cost $C_{\mathrm{op}}$ (=us/op= and =ms/GiB=) for both Gambit and Tokio, =--compare= exact decomposition ($G_{\mathrm{new}}/G_{\mathrm{old}} = (q_{\mathrm{new}}/q_{\mathrm{old}})\cdot(R_{\mathrm{new}}/R_{\mathrm{old}})$) with automatic =[REGRESS]= flags, and =--mode crossval= round-robin multi-overlay cross-validation.
+
+** Formal Verification (3-Layer Proof Stack — Fused Copy, Buffered I/O & UDP Dekker)
+
+- *Quint Model* (=dev/refactoring/modern-c/models/quint/fiber_fused_copy_buf_and_udp_dekker_smp.qnt=): *1 passing (65ms)* + *10,000 samples / 25 steps: 0 violations* on =invAll= (=invByteConservation=, =invShutWrFlushed=, =invBidirJoinBoth=, =invUdpNoLostEdge=, =invUdpCacheZeroTear=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberFusedCopyBufUdpDekkerProof.lean=): machine-checked *0 warnings, 0 errors, 0 =sorry=* proving =all_reachable_safe=.
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_fused_copy_buf_udp_dekker_pso.c=): *VERIFICATION SUCCESSFUL (0 of 12 failed)* + *6/6 targeted mutants caught (rc=10)* (=MUTANT_1..6=).
+
+** Verification & Scientific v2 Evidence (Host Load 62.94 -> 64.73, N=3 ABBA Pairs)
+
+- *Gate G4–G5*: Official =make -C lib/gambit/fiber clean-modules modules= C + JS *0 warnings*; Symbol-Closure Gate *1,387 / 1,387 globals bound (0 =#!unbound=)*; *27/27 PASS* (=p20_targeted= =p=1,4,12=, =fiber/test.scm= =p=1,4,12= + 5x =p=12= stress, =srfi/226= + =gambit/concurrent= + =gambit/effect= + =srfi/230= =p=1,4,12=, Gerbil =control-test.ss= =p=1,4,12=, Kontinuum *4/4 PASS*).
+- *Unit-Work CPU Cost ($C_{\mathrm{op}}$) Progress (Load-Invariant: P18 -> P19.1 -> P20)*:
+  - *=ht_async_bidir_copy=*: *=2,827.4 (P19.1) -> 2,278.9 (P20) ms/GiB (-19.4%)=* vs Tokio =1,902.3 ms/GiB=.
+  - *=ht_async_udp_echo=*: *=59.3 (P18) -> 45.6 (P19.1) -> 44.2 (P20) us/op (-25.5%)=*, =G/R = 0.97x=, P99 *=743us vs Tokio 887us (0.84x)=*.
+  - *=ht_async_unix_echo=*: *=21.4 (P18) -> 16.2 (P19.1) -> 13.9 (P20) us/op (-35.0%)=*.
+  - *=ht_async_buf_lines=*: *=49.5 (P18) -> 33.1 (P19.1) -> 33.0 (P20) us/op (-33.3%)=*, P20 vs P19.1 at same load =64=: =G_new/G_old = 1.26x=, P99 =2,411 -> 2,235us=.
+  - *=ht_async_pipe_pingpong=*: *=40.2 (P18) -> 16.9 (P19.1/P20) us/op (-58.0%)=*.
+  - *=ht_spawn_blocking_4k=*: *=22.3 -> 16.4 -> 11.6 us/op=* vs Tokio =23.8 us/op= (*2.05x lower CPU/job*), Strict Dual-Compliance (=2.17x= ops/s, =0.82x= P99).
+- *Strict Dual-Compliance (=G >= R= and =G_P99 <= 1.00x R_P99=)* under extreme host load (=62.9 -> 64.7=): *3/18 (16.7%)* (=ht_async_tcp_echo 1.25x / 0.75x=, =ht_spawn_blocking_4k 2.17x / 0.82x=, =ht_abort_cancel_sleep 7.84x / 0.01x=); =P99 <= 1.00x=: *5/18 (27.8%)*; =P99 <= 1.25x=: *7/18 (38.9%)*.
+- *Core-Scaling Diagnostic (=p=1..12=) — Key Architectural Finding for Program P21*:
+  - At =p=1..2=, Gambit's single-core path already matches or beats Tokio: =ht_async_tcp_echo= (=p=1: 1.01x, 15.4 vs 13.6 us/op=; =p=2: 1.57x, 17.4 vs 17.4 us/op=; =p=4: 1.61x=; =p=8: 1.27x & P99 0.79x=), =ht_async_buf_lines= (=p=1: 0.91x, 17.6 vs 14.5 us/op=; =p=2: 1.02x & P99 0.85x=), =ht_async_pipe_pingpong= (=p=1: 5.6 vs 5.3 us/op=, P50 =4us=).
+  - From =p=1 -> p=12=, Gambit's $C_{\mathrm{op}}$ inflates =+78%..+129%= (=pipe_pingpong: 5.6 -> 12.8 us/op=, P50 =4 -> 59us= linearly with =p=; =tcp_echo: 15.4 -> 31.3 us/op=; =buf_lines: 17.6 -> 31.4 us/op=) due to the single global =kqueue= driver funnel + single-deque fanout + cross-core stealing/parking, whereas Tokio stays flat (=4.4 us/op= on pipe).
+- *Next-Milestone Priority (Program P21)*: Eliminate the =p=4..12= multi-core I/O coordination wall via sharded/per-carrier =kqueue=/=epoll= event harvesting or direct affinity wakeup injection (=last_wid= inbox) so =ht_async_pipe_pingpong=, =ht_async_buf_lines=, and =ht_async_tcp_echo= preserve their =p=1..2= efficiency across =p=12=.
+
 
 
 

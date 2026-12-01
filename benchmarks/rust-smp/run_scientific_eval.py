@@ -14,6 +14,8 @@ Implements the complete methodology:
      sweep (20k, 50k, 100k req/s) measuring true end-to-end latency (t_done - t_sched).
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -117,11 +119,37 @@ SLO_WORKLOADS = [
 ]
 
 
-def run_gambit_single(wname: str, cores: int, timeout: int = 90) -> dict:
+BYTE_STREAM_WORKLOADS = {"ht_async_tcp_stream", "ht_async_bidir_copy"}
+
+CROSSVAL_WORKLOADS = [
+    "ht_async_buf_lines",
+    "ht_async_tcp_echo",
+    "ht_async_pipe_pingpong",
+    "ht_async_unix_echo",
+    "ht_async_udp_echo",
+    "ht_async_ipv6_tcp_echo",
+    "ht_async_bidir_copy",
+    "ht_async_tcp_stream",
+]
+
+
+def compute_unit_cpu(wname: str, run: dict) -> tuple[float, str, float]:
+    """Return (C_op_or_GiB, unit_label, completed_work) for one run."""
+    work_done = run["ops_s"] * run["work_s"]
+    if work_done <= 0.0:
+        return 0.0, ("ms/GiB" if wname in BYTE_STREAM_WORKLOADS else "us/op"), 0.0
+    if wname in BYTE_STREAM_WORKLOADS:
+        gib = work_done / (1024.0 ** 3)
+        return (run["cpu_s"] * 1e3 / max(gib, 1e-12)), "ms/GiB", work_done
+    return (run["cpu_s"] * 1e6 / work_done), "us/op", work_done
+
+
+def run_gambit_single(wname: str, cores: int, timeout: int = 90, overlay_dir: Path | None = None) -> dict:
     env = os.environ.copy()
     env["FIBER_WORKERS"] = str(cores)
     env["GAMBIT_BENCH_FILTER"] = wname
-    lib_dir = str(OVERLAY_LIB) if OVERLAY_LIB.is_dir() else str(GAMBIT_BUILD / "lib")
+    ovl = overlay_dir if overlay_dir is not None else OVERLAY_LIB
+    lib_dir = str(ovl) if ovl.is_dir() else str(GAMBIT_BUILD / "lib")
     cmd = [
         str(GAMBIT_GSI),
         f"-:p{cores},~~bin={GAMBIT_BUILD / 'bin'},~~include={GAMBIT_BUILD / 'include'},~~lib={lib_dir}",
@@ -241,6 +269,12 @@ def run_alternating_pairs(wname: str, cores: int, pairs: int) -> dict:
     p99_ratios = [g["p99_us"] / max(r["p99_us"], 1e-9) for g, r in zip(g_runs, r_runs)]
     med_ops, ci_lo, ci_hi = ratio_ci_95(ops_ratios)
     med_p99, p99_lo, p99_hi = ratio_ci_95(p99_ratios)
+    g_u = [compute_unit_cpu(wname, x) for x in g_runs]
+    r_u = [compute_unit_cpu(wname, x) for x in r_runs]
+    unit_lbl = g_u[0][1] if g_u else "us/op"
+    g_cunit_med = statistics.median([x[0] for x in g_u])
+    r_cunit_med = statistics.median([x[0] for x in r_u])
+    cunit_ratios = [gu[0] / max(ru[0], 1e-9) for gu, ru in zip(g_u, r_u) if gu[0] > 0 and ru[0] > 0]
     res = {
         "workload": wname,
         "cores": cores,
@@ -248,6 +282,8 @@ def run_alternating_pairs(wname: str, cores: int, pairs: int) -> dict:
         "pairs": pairs,
         "g_ops_med": statistics.median([x["ops_s"] for x in g_runs]),
         "r_ops_med": statistics.median([x["ops_s"] for x in r_runs]),
+        "g_work_done_med": statistics.median([x[2] for x in g_u]),
+        "r_work_done_med": statistics.median([x[2] for x in r_u]),
         "ops_ratio_med": med_ops,
         "ops_ratio_ci95": [ci_lo, ci_hi],
         "g_p50_med": statistics.median([x["p50_us"] for x in g_runs]),
@@ -258,6 +294,10 @@ def run_alternating_pairs(wname: str, cores: int, pairs: int) -> dict:
         "p99_ratio_ci95": [p99_lo, p99_hi],
         "g_cpu_med": statistics.median([x["cpu_s"] for x in g_runs]),
         "r_cpu_med": statistics.median([x["cpu_s"] for x in r_runs]),
+        "cpu_unit_label": unit_lbl,
+        "g_cpu_unit_med": g_cunit_med,
+        "r_cpu_unit_med": r_cunit_med,
+        "cpu_unit_ratio_med": statistics.median(cunit_ratios) if cunit_ratios else 0.0,
         "g_gcs_med": statistics.median([x["gcs"] for x in g_runs]),
         "g_gc_ms_med": statistics.median([x["gc_ms"] for x in g_runs]),
         "g_rss_max": max(x["rss_mib"] for x in g_runs),
@@ -277,30 +317,130 @@ def run_alternating_pairs(wname: str, cores: int, pairs: int) -> dict:
     return res
 
 
+def print_regression_comparison(old_path: Path, new_rows: list[dict]):
+    old_data = json.loads(old_path.read_text())
+    old_map = {r["workload"]: r for r in old_data.get("matrix", [])}
+    old_load = old_data.get("host_load_start", [0])[0]
+    print(f"\n=== Per-Item Regression & Exact Decomposition vs {old_path.name} (baseline load={old_load:.2f}) ===")
+    print(
+        f"{'Workload':<25} | {'G_new/G_old':>11} | {'R_new/R_old':>11} | {'q_new/q_old':>11} "
+        f"| {'G P99 old->new':>18} | {'G C_op old->new':>22} | {'Flag':<8}"
+    )
+    print("-" * 122)
+    regressions = []
+    for r in new_rows:
+        nm = r["workload"]
+        o = old_map.get(nm)
+        if not o:
+            continue
+        g_rel = r["g_ops_med"] / max(o["g_ops_med"], 1e-9)
+        r_rel = r["r_ops_med"] / max(o["r_ops_med"], 1e-9)
+        q_rel = r["ops_ratio_med"] / max(o["ops_ratio_med"], 1e-9)
+        o_cu = o.get("g_cpu_unit_med")
+        if o_cu is None:
+            o_cu_list = [compute_unit_cpu(nm, x)[0] for x in o.get("g_runs", [])]
+            o_cu = statistics.median(o_cu_list) if o_cu_list else 0.0
+        n_cu = r["g_cpu_unit_med"]
+        ul = r["cpu_unit_label"]
+        flag = ""
+        if g_rel < 0.90 or (r["g_p99_med"] > 1.35 * max(o["g_p99_med"], 1e-9) and r["p99_ratio_med"] > 1.25):
+            flag = "REGRESS"
+            regressions.append(nm)
+        print(
+            f"{nm:<25} | {g_rel:>10.2f}x | {r_rel:>10.2f}x | {q_rel:>10.2f}x "
+            f"| {o['g_p99_med']:>7.0f}->{r['g_p99_med']:>7.0f}u "
+            f"| {o_cu:>7.1f}->{n_cu:>7.1f} {ul:<6} | {flag:<8}"
+        )
+    print(f"  Regressions flagged: {len(regressions)} ({', '.join(regressions) if regressions else 'none'})")
+
+
+def run_crossval(specs: list[str], cores: int, pairs: int) -> dict:
+    """Strictly alternating round-robin cross-validation across multiple Gambit overlays & 1 Rust baseline."""
+    parsed = []
+    for s in specs:
+        lbl, path_s = s.split(":", 1)
+        parsed.append((lbl, Path(path_s)))
+    print(f"\n=== Controlled Round-Robin Cross-Validation ({', '.join(l for l, _ in parsed)} vs Tokio | p={cores}, N={pairs}) ===")
+    results = {}
+    for wname in CROSSVAL_WORKLOADS:
+        g_by = {lbl: [] for lbl, _ in parsed}
+        r_runs = []
+        loads = []
+        for i in range(pairs):
+            loads.append(os.getloadavg()[0])
+            order = [(lbl, ovl) for lbl, ovl in parsed] + [("Tokio", None)]
+            rot = i % len(order)
+            order = order[rot:] + order[:rot]
+            for lbl, ovl in order:
+                if lbl == "Tokio":
+                    r_runs.append(run_rust_single(wname, cores))
+                else:
+                    g_by[lbl].append(run_gambit_single(wname, cores, overlay_dir=ovl))
+        r_ops = statistics.median([x["ops_s"] for x in r_runs])
+        r_p99 = statistics.median([x["p99_us"] for x in r_runs])
+        r_cu, ul, r_wd = compute_unit_cpu(wname, r_runs[len(r_runs) // 2])
+        r_cu = statistics.median([compute_unit_cpu(wname, x)[0] for x in r_runs])
+        print(f"\n  [{wname}] (load={statistics.median(loads):.2f} | Tokio: {r_ops:,.0f} ops/s, P99={r_p99:.1f}us, C_op={r_cu:.2f} {ul})")
+        w_out = {"load_med": round(statistics.median(loads), 2), "tokio": {"ops_med": r_ops, "p99_med": r_p99, "c_op_med": r_cu, "unit": ul}}
+        base_runs = None
+        base_lbl = None
+        for lbl, _ in parsed:
+            runs = g_by[lbl]
+            ops_med = statistics.median([x["ops_s"] for x in runs])
+            p99_med = statistics.median([x["p99_us"] for x in runs])
+            cu_med = statistics.median([compute_unit_cpu(wname, x)[0] for x in runs])
+            gr, gr_lo, gr_hi = ratio_ci_95([g["ops_s"] / max(r["ops_s"], 1e-9) for g, r in zip(runs, r_runs)])
+            p99r = statistics.median([g["p99_us"] / max(r["p99_us"], 1e-9) for g, r in zip(runs, r_runs)])
+            extra = ""
+            if base_runs is None:
+                base_runs = runs
+                base_lbl = lbl
+            else:
+                rel, rel_lo, rel_hi = ratio_ci_95([b["ops_s"] / max(a["ops_s"], 1e-9) for a, b in zip(base_runs, runs)])
+                extra = f" | vs {base_lbl}: {rel:.2f}x [{rel_lo:.2f},{rel_hi:.2f}]"
+            w_out[lbl] = {"ops_med": ops_med, "p99_med": p99_med, "c_op_med": cu_med, "gr_med": gr, "gr_ci95": [gr_lo, gr_hi], "p99_ratio_med": p99r}
+            print(f"    {lbl:<8}: {ops_med:>13,.0f} ops/s | G/R={gr:>5.2f}x [{gr_lo:.2f},{gr_hi:.2f}] | P99={p99_med:>7.1f}u ({p99r:>4.2f}x) | C_op={cu_med:>7.2f} {ul}{extra}")
+        results[wname] = w_out
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pairs", type=int, default=3, help="Alternating pairs per workload")
     ap.add_argument("--cores", type=int, default=12)
-    ap.add_argument("--mode", choices=["all", "matrix", "attack", "scaling", "slo"], default="all")
+    ap.add_argument("--mode", choices=["all", "matrix", "attack", "scaling", "slo", "crossval"], default="all")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--compare", type=Path, default=None, help="Baseline JSON for exact per-item decomposition")
+    ap.add_argument("--crossval", nargs="+", default=None, help="LABEL:OVERLAY_DIR specs for --mode crossval")
     args = ap.parse_args()
 
     t_start = time.time()
     load_start = os.getloadavg()
     report = {
-        "schema": "scientific-eval.v1",
+        "schema": "scientific-eval.v2",
         "cores": args.cores,
         "pairs": args.pairs,
         "host_load_start": list(load_start),
     }
 
+    if args.mode == "crossval":
+        if not args.crossval:
+            raise SystemExit("--mode crossval requires --crossval LABEL:OVERLAY_DIR ...")
+        report["crossval"] = run_crossval(args.crossval, args.cores, args.pairs)
+        report["host_load_end"] = list(os.getloadavg())
+        report["elapsed_s"] = round(time.time() - t_start, 2)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
+        return
+
     if args.mode in ("all", "matrix"):
-        print(f"\n=== 1. Alternating-Pair 12-Core Semantic Parity Matrix (N={args.pairs} ABBA pairs) ===")
+        print(f"\n=== 1. Alternating-Pair {args.cores}-Core Semantic Parity Matrix (N={args.pairs} ABBA pairs) ===")
         print(
             f"{'Workload':<25} | {'Cat':<5} | {'Lat Unit':<13} | {'Gambit ops/s':>12} | {'Tokio ops/s':>12} "
-            f"| {'G/R [95% CI]':>20} | {'G P99':>8} | {'R P99':>8} | {'P99 G/R':>7} | {'GCs(ms)':>8} | {'CPU G/R':>9}"
+            f"| {'G/R [95% CI]':>20} | {'G P99':>8} | {'R P99':>8} | {'P99 G/R':>7} | {'GCs(ms)':>8} | {'C_op G/R':>18}"
         )
-        print("-" * 148)
+        print("-" * 160)
         rows = []
         by_cat = {"scheduler": [], "io": [], "sync": []}
         for cat, wname, lat_unit in CORE_WORKLOADS:
@@ -310,20 +450,24 @@ def main():
             rows.append(r)
             by_cat[cat].append(r)
             ci = r["ops_ratio_ci95"]
-            cpu_str = f"{r['g_cpu_med']:.2f}/{r['r_cpu_med']:.2f}"
+            cu_str = f"{r['g_cpu_unit_med']:.1f}/{r['r_cpu_unit_med']:.1f} {r['cpu_unit_label']}"
             gc_str = f"{int(r['g_gcs_med'])}({r['g_gc_ms_med']:.0f})"
             print(
                 f"{wname:<25} | {cat:<5} | {lat_unit:<13} | {r['g_ops_med']:>12,.0f} | {r['r_ops_med']:>12,.0f} "
                 f"| {r['ops_ratio_med']:>5.2f}x [{ci[0]:.2f},{ci[1]:.2f}] "
                 f"| {r['g_p99_med']:>7.1f}u | {r['r_p99_med']:>7.1f}u | {r['p99_ratio_med']:>6.2f}x "
-                f"| {gc_str:>8} | {cpu_str:>9}"
+                f"| {gc_str:>8} | {cu_str:>18}"
             )
         all_ratios = [r["ops_ratio_med"] for r in rows]
         all_p99 = [r["p99_ratio_med"] for r in rows]
         wins = sum(1 for x in all_ratios if x >= 1.0)
-        p99_ok = sum(1 for x in all_p99 if x <= 1.25)
+        p99_strict = sum(1 for x in all_p99 if x <= 1.00)
+        p99_parity = sum(1 for x in all_p99 if x <= 1.25)
+        dual_strict = [r["workload"] for r in rows if r["ops_ratio_med"] >= 1.0 and r["p99_ratio_med"] <= 1.00]
+        dual_parity = [r["workload"] for r in rows if r["ops_ratio_med"] >= 1.0 and r["p99_ratio_med"] <= 1.25]
         worst_ops = min(rows, key=lambda x: x["ops_ratio_med"])
         worst_p99 = max(rows, key=lambda x: x["p99_ratio_med"])
+        n_w = len(rows)
         kpis = {
             "overall_geomean": geomean(all_ratios),
             "scheduler_geomean": geomean([r["ops_ratio_med"] for r in by_cat["scheduler"]]),
@@ -333,22 +477,31 @@ def main():
             "worst_ops_ratio": worst_ops["ops_ratio_med"],
             "worst_p99_workload": worst_p99["workload"],
             "worst_p99_ratio": worst_p99["p99_ratio_med"],
-            "win_share": f"{wins}/{len(rows)}",
-            "p99_parity_share": f"{p99_ok}/{len(rows)}",
+            "win_share": f"{wins}/{n_w}",
+            "p99_strict_share": f"{p99_strict}/{n_w}",
+            "p99_parity_share": f"{p99_parity}/{n_w}",
+            "dual_strict_share": f"{len(dual_strict)}/{n_w}",
+            "dual_strict_workloads": dual_strict,
+            "dual_parity_share": f"{len(dual_parity)}/{n_w}",
+            "dual_parity_workloads": dual_parity,
         }
         report["matrix"] = rows
         report["kpis"] = kpis
-        print("\n--- 4 Anti-Masking KPIs (Alternating-Pair Isolated-Process) ---")
+        print("\n--- Anti-Masking KPIs + Dual-Compliance Rates (Alternating-Pair Isolated-Process) ---")
         print(
-            f"  1. Geomeans      : Overall={kpis['overall_geomean']:.3f}x | "
+            f"  1. Geomeans           : Overall={kpis['overall_geomean']:.3f}x | "
             f"Scheduler={kpis['scheduler_geomean']:.3f}x | Async I/O={kpis['io_geomean']:.3f}x | Sync={kpis['sync_geomean']:.3f}x"
         )
         print(
-            f"  2. Worst Ratios  : min G/R = {kpis['worst_ops_ratio']:.3f}x ({kpis['worst_ops_workload']}) | "
+            f"  2. Worst Ratios       : min G/R = {kpis['worst_ops_ratio']:.3f}x ({kpis['worst_ops_workload']}) | "
             f"max G_P99/R_P99 = {kpis['worst_p99_ratio']:.2f}x ({kpis['worst_p99_workload']})"
         )
-        print(f"  3. Win Share     : {kpis['win_share']} workloads (G >= R)")
-        print(f"  4. P99 Parity    : {kpis['p99_parity_share']} workloads (G_P99 <= 1.25x R_P99)")
+        print(f"  3. Win Share          : {kpis['win_share']} ({100*wins/n_w:.1f}%) (G_ops >= R_ops)")
+        print(f"  4. P99 <= 1.00x / 1.25x: {kpis['p99_strict_share']} ({100*p99_strict/n_w:.1f}%) | {kpis['p99_parity_share']} ({100*p99_parity/n_w:.1f}%)")
+        print(f"  5. Dual-Compliance <=1.00x: {kpis['dual_strict_share']} ({100*len(dual_strict)/n_w:.1f}%) [{', '.join(dual_strict)}]")
+        print(f"  6. Dual-Compliance <=1.25x: {kpis['dual_parity_share']} ({100*len(dual_parity)/n_w:.1f}%) [{', '.join(dual_parity)}]")
+        if args.compare and args.compare.exists():
+            print_regression_comparison(args.compare, rows)
 
     if args.mode in ("all", "attack"):
         print(f"\n=== 2. Adversarial Attack on Top 2 Wins (N={args.pairs} ABBA pairs) ===")
