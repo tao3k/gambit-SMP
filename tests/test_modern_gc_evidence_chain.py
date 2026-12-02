@@ -2602,7 +2602,114 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w40["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w40["unifiedMulticoreMatrixAndStress"]["passed"], 244)
         self.assertEqual(w40["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 91)
+
+        # Wave 41: Per-half physical page residency (pages_dirty_mask) +
+        # nursery-aligned warm_keep + parametric clamp(4*P,8,64) spare pool,
+        # 128B cache-line barrier isolation + zero-RMW Dekker SYNC_SEND_MSG,
+        # closed-tail single-transaction FAA MPMC lf-queue (ct_p == 448),
+        # and lossless 10-fragment lib/_os_tty/*.inc modularization (0-byte diff).
+        mem_state_src = (ROOT / "vendor/gambit/include/_gambit/memory_state.h.in").read_text()
+        lifecycle_h_src = (ROOT / "vendor/gambit/lib/lifecycle.h").read_text()
+        sync_ops_src = (ROOT / "vendor/gambit/lib/_setup/sync-ops.inc").read_text()
+        mov_sec_src = (ROOT / "vendor/gambit/lib/_mem/movable-sections.inc").read_text()
+        self.assertIn("___VOLATILE unsigned char pages_dirty_mask;", mem_state_src)
+        self.assertIn("msection_mark_half_dirty", mov_sec_src)
+        self.assertIn("msection_note_claim_dirty", mov_sec_src)
+        self.assertIn("#define ___GC_MSECTION_SPARE_MAX 64", mov_sec_src)
+        self.assertIn("gc_smp_active_young_sections(", mov_sec_src)
+        self.assertIn("char sync_bar_gen_pad0[128];", lifecycle_h_src)
+        self.assertIn("char fast_bar_split_pad[128];", lifecycle_h_src)
+        self.assertIn("__atomic_store_n(&ps->field, (val), __ATOMIC_SEQ_CST)", sync_ops_src)
+        self.assertIn("__atomic_load_n(wt_p, __ATOMIC_SEQ_CST)", sync_ops_src)
+        self.assertIn("if (t == 448)", conc_scm_src)
+        self.assertIn("if (t0 >= 448)", conc_scm_src)
+
+        os_tty_orch_src = (ROOT / "vendor/gambit/lib/os_tty.c").read_text()
+        self.assertIn("OS_TTY_SOURCES =", lib_mk_src)
+        for os_tty_frag in (
+            "extensible-string.inc",
+            "device-raw-io.inc",
+            "lineeditor-input-decoder.inc",
+            "lineeditor-history.inc",
+            "lineeditor-terminal-output.inc",
+            "lineeditor-cursor-io.inc",
+            "lineeditor-editing.inc",
+            "lineeditor-completion-events.inc",
+            "device-lifecycle.inc",
+            "module-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_tty/{os_tty_frag}"', os_tty_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_tty" / os_tty_frag).is_file())
+
+        w41 = receipt["verificationResults"]["wave41PageResidencyDekkerBarrierClosedTailLfqAndOsTtyMod"]
+        lean_w41 = (ROOT / w41["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w41, re.M))
+        for thm in (
+            "freshSection_sound",
+            "activate_sound",
+            "softReclaim_sound",
+            "softReclaim_skips_only_when_clean",
+            "softReclaim_preserves_hardBit",
+            "hardReclaim_sound",
+            "hardReclaim_leaves_zero_residency",
+            "applyPageTrace_sound",
+            "wiping_mask_on_spare_pop_unsound",
+            "warmKeep_major_zero",
+            "warmKeep_bounded_heap_zero",
+            "warmKeep_covers_active_nursery",
+            "sparePoolCap_explicit_contract_zero",
+            "sparePoolCap_bounds",
+            "sparePoolCap_parametric_growth",
+            "dekker_no_lost_wakeup",
+            "send_zero_rmw_when_no_waiters",
+            "dekker_seq_bump_breaks_futex_sleep",
+            "barrier_cache_line_disjoint",
+            "closed_tail_implies_all_tickets_issued",
+            "consumer_closed_tail_faa_never_overreads",
+            "producer_close_latch_enables_fast_path",
+            "consumer_refresh_latches_closed_tail",
+            "lfqPhysSlot_bounds",
+            "lfqPhysSlot_injective",
+            "osTty_fragment_count",
+            "osTty_total_lines_conserved",
+            "cumulative_modularized_lines_wave41",
+        ):
+            self.assertRegex(lean_w41, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w41 = (ROOT / w41["cbmcWave41ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_WIPE_DIRTY_MASK_ON_SPARE_POP",
+            "MUTANT_HARD_RECLAIM_SKIPPED_AFTER_SOFT",
+            "MUTANT_DEKKER_DROP_SEQ_CST_SEND",
+            "MUTANT_DEKKER_SKIP_SEQ_BUMP",
+            "MUTANT_BARRIER_DROP_WAITER_WAKE",
+            "MUTANT_LFQ_EARLY_CLOSED_TAIL_LATCH",
+            "__CPROVER_ASYNC_1",
+        ):
+            self.assertIn(sym, cbmc_w41)
+            if sym.startswith("MUTANT_"):
+                self.assertIn(sym, blueprint)
+        self.assertEqual(w41["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w41["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w41["lean4UnboundedNProof"]["theoremsProved"], 32)
+        self.assertEqual(w41["lean4UnboundedNProof"]["cumulativeLean4Files"], 23)
+        self.assertEqual(w41["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 570)
+        self.assertEqual(w41["cbmcWave41ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w41["cbmcWave41ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w41["cbmcWave41ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w41["cbmcWave41PsoMutants"]["killed"], 6)
+        self.assertEqual(w41["losslessOsTtyModularization"]["osTtyObjDisasmDiffBytes"], 0)
+        self.assertEqual(w41["losslessOsTtyModularization"]["cumulativeModularizedRuntimeLines"], 74150)
+        self.assertEqual(w41["runtimeTsanQualification"]["passed"], 72)
+        self.assertEqual(w41["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w41["runtimeAsanUbsanQualification"]["passed"], 72)
+        self.assertEqual(w41["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w41["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w41["unifiedMulticoreMatrixAndStress"]["passed"], 248)
+        self.assertEqual(w41["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 93)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
