@@ -421,6 +421,19 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3y] missing required Model-37 HermeticTestEngine construct `{req}`"
                 )
 
+    # Rule 3z (M5 Workspace Daemon Static Model-38 Binding):
+    #   - std/make/daemon.ss must acquire an exclusive workspace flock (LOCK_EX) to prevent
+    #     split-brain, use native kernel watch (kqueue EVFILT_VNODE / inotify IN_Q_OVERFLOW),
+    #     recover via full stat rescan on overflow/revoke, enforce monotonic epoch gating against
+    #     stale queued events, and cancel+drain active epochs (broker-physical-running == 0)
+    #     before publishing the next epoch or releasing client disconnect.
+    if rel_path == "std/make/daemon.ss":
+        for req in ("flock", "LOCK_EX", "EVFILT_VNODE", "EV_EOF", "NOTE_REVOKE", "IN_Q_OVERFLOW", "broker-physical-running", "make-thread-group", "compiler-graph-build!", "hermetic-test-run!", "memo-evict-values!", "##gc", "##process-statistics"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3z] missing required Model-38 WorkspaceDaemon construct `{req}`"
+                )
+
     return errors
 
 
