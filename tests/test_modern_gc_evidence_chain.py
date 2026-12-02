@@ -3259,7 +3259,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
         progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
 
-        tc1_src = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text()
+        tc1_dir = ROOT / "vendor/gambit/gsc/_t-c-1"
+        tc1_src = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(tc1_dir.glob("*.scm")))
+            if tc1_dir.is_dir() else ""
+        )
         conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
         kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
         kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
@@ -3379,7 +3383,151 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w47["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w47["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 504)
         self.assertEqual(w47["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 106)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 106)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave48_zero_call_rest_key_fast_path_work_park_and_tc1_modularization(self) -> None:
+        """Wave 48: zero-call fast/slow split for all 3 rest/key kernel hosts (-45% to -83.5% insns),
+        pure zero-call ___rest_fast_grant_fits_pure, direct-include conc_primitives.h Section 5 pack/unpack
+        + Section 6 single-word Dekker work-park controller, Lean 4 (20 thms / 691 cumulative),
+        direct-include CBMC PSO (12/12 + 6/6 / 42 cumulative), and lossless 0-byte-diff first compiler
+        module gsc/_t-c-1.scm modularization (3,203 lines -> 107,873 cumulative modularized lines)."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        life_h_src = (ROOT / "vendor/gambit/lib/lifecycle.h").read_text()
+        conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
+        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        tc1_orch = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text()
+        gsc_mk_src = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 52. Wave 48:", blueprint)
+        self.assertIn("Root Cause 26 (Wave 48 — Completed)", progress)
+        self.assertIn("Root Cause 27 (Wave 49+", progress)
+
+        # P1: pure zero-call grant + small key parser + 3 fast/slow rest/key hosts
+        self.assertIn("___rest_fast_grant_fits_pure_inline", life_h_src)
+        self.assertIn("#define ___rest_fast_grant_fits_pure(", life_h_src)
+        self.assertIn("___parse_key_args_small", kernel_cdecls_src)
+        for proc in (
+            "(define-prim (##kernel-handler-get-rest-slow)",
+            "(define-prim (##kernel-handler-get-key-slow)",
+            "(define-prim (##kernel-handler-get-key-rest-slow)",
+            "(define-prim (##kernel-handler-get-rest)",
+            "(define-prim (##kernel-handler-get-key)",
+            "(define-prim (##kernel-handler-get-key-rest)",
+        ):
+            self.assertIn(proc, kernel_handlers_src)
+        self.assertIn("___rest_fast_grant_fits_pure", kernel_handlers_src)
+        self.assertIn("___conc_rest_key_pack", kernel_handlers_src)
+        self.assertIn("___conc_rest_key_unpack_req", kernel_handlers_src)
+        self.assertIn("___conc_rest_key_unpack_dsssl", kernel_handlers_src)
+
+        # P2: Shared conc_primitives.h Section 5 pack/unpack + Section 6 Dekker work-park controller
+        for sym in (
+            "___conc_rest_key_pack",
+            "___conc_rest_key_unpack_req",
+            "___conc_rest_key_unpack_dsssl",
+            "___conc_work_notify_one",
+            "___conc_work_notify_all",
+            "___conc_work_park_prepare",
+            "___conc_work_park_cancel",
+            "___conc_work_park_commit",
+        ):
+            self.assertIn(sym, conc_hdr_src)
+
+        # P4: Lossless 0-byte-diff first core compiler module gsc/_t-c-1.scm modularization
+        self.assertIn("T_C_1_SOURCES =", gsc_mk_src)
+        self.assertIn("_t-c-1.c: $(T_C_1_SOURCES)", gsc_mk_src)
+        for frag in (
+            "target-params.scm",
+            "heap-objects.scm",
+            "host-planner.scm",
+            "dump-emit.scm",
+            "c-code-writer.scm",
+        ):
+            self.assertIn(f'(##include "_t-c-1/{frag}")', tc1_orch)
+            self.assertTrue((ROOT / "vendor/gambit/gsc/_t-c-1" / frag).is_file())
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w48 = receipt["verificationResults"]["wave48ZeroCallRestKeyFastPathWorkParkAndTc1Modularization"]
+        lean_w48 = (ROOT / w48["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w48, re.M))
+        for thm in (
+            "split_rest_fast_slow_exact_equiv",
+            "pure_grant_never_admits_open_hooks",
+            "pure_grant_never_admits_observation_probe",
+            "pure_grant_sound_heap_and_stack_bounds",
+            "key_rest_small_stack_slots_within_pure_cap",
+            "rest_key_pack_unpack_req_exact",
+            "rest_key_pack_unpack_dsssl_exact",
+            "rest_key_pack_injective",
+            "rest_key_pack_12bit_range_no_overflow",
+            "park_word_fields_exact",
+            "notify_advances_epoch_preserves_parked",
+            "notify_zero_syscall_when_no_parkers",
+            "park_prepare_increments_parked_preserves_epoch",
+            "park_cancel_restores_exact_word",
+            "park_commit_decrements_parked_preserving_new_epoch",
+            "dekker_work_park_zero_lost_wakeup",
+            "parker_accounting_balanced",
+            "gsc_tc1_modularization_line_conservation",
+            "zero_call_fast_hosts_preserve_fifteen_kernel_roles",
+            "wave48_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w48, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w48 = (ROOT / w48["cbmcWave48DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w48)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID == 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w48)
+
+        self.assertEqual(w48["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w48["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w48["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w48["lean4UnboundedNProof"]["cumulativeLean4Files"], 30)
+        self.assertEqual(w48["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 691)
+        self.assertEqual(w48["cbmcWave48DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w48["cbmcWave48DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w48["cbmcWave48DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w48["cbmcWave48DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w48["cbmcWave48DirectIncludeProductionPso"]["cumulativeCbmcModels"], 42)
+        self.assertEqual(w48["cbmcWave48PsoMutants"]["killed"], 6)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["kernelPhysicalHostsCount"], 481)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["kernelRoleLabelsBijectionCount"], 15)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetRestInsnsAfter"], 228)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetKeyInsnsAfter"], 264)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetKeyRestInsnsAfter"], 358)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetRestFrameBytesAfter"], 160)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetKeyFrameBytesAfter"], 160)
+        self.assertEqual(w48["zeroCallRestKeyFastHostsAndWorkPark"]["handlerGetKeyRestFrameBytesAfter"], 192)
+        self.assertEqual(w48["losslessGscTc1CompilerModularization"]["tc1ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w48["losslessGscTc1CompilerModularization"]["tc1ObjDisasmLinesVerified"], 101780)
+        self.assertEqual(w48["losslessGscTc1CompilerModularization"]["cumulativeModularizedLines"], 107873)
+        self.assertEqual(w48["runtimeAsanUbsanQualification"]["passed"], 86)
+        self.assertEqual(w48["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w48["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w48["runtimeTsanQualification"]["passed"], 86)
+        self.assertEqual(w48["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w48["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w48["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 508)
+        self.assertEqual(w48["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 108)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
