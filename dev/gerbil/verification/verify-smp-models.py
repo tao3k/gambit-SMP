@@ -1629,7 +1629,7 @@ def verify_tlc_profile(
 
 
 def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParams, m0_samples: int = 200000) -> bool:
-    """Run exhaustive TLC + all 32 Red-Team controls + deep 2x-oversub sims (default 200k/model = 1.2M traces) for Models 33-38."""
+    """Run exhaustive TLC + all 39 Red-Team controls + deep 2x-oversub sims (default 200k/model = 1.4M traces) for Models 33-39."""
     ok = True
     m33_qnt = instantiate_model(tmp_dir, "memo_dice_epoch_invalidation", {}, "m0")
     m34_qnt = instantiate_model(tmp_dir, "oneshot_effect_fiber_scheduler", {"N_FIBERS": 3}, "m0")
@@ -1637,6 +1637,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m36_qnt = instantiate_model(tmp_dir, "unified_resource_broker_pipeline", {"MAX_CPU": 2, "N_PARENTS": 3}, "m0")
     m37_qnt = instantiate_model(tmp_dir, "hermetic_test_action_and_sandbox", {}, "m0")
     m38_qnt = instantiate_model(tmp_dir, "daemon_watch_coalescing_and_drop_recovery", {}, "m0")
+    m39_qnt = instantiate_model(tmp_dir, "compiler_graph_cas_cutoff", {"N_WORKERS": 2}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1683,6 +1684,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_OrphanChildOnClientDisconnect",
             "initBug_StaleEventOverwritesRescan",
         ]),
+        (m39_qnt, "M39_compiler_graph_cas_cutoff[tlc,w=2]", [
+            "initBug_KeyIgnoresMacroPhase1",
+            "initBug_KeyIgnoresCompilerAbi",
+            "initBug_UnblockBeforeSsiMaterialized",
+            "initBug_KeyIgnoresStaticInclude",
+            "initBug_CutoffOnMacroBodyChange",
+            "initBug_PublishPartialModuleOutputs",
+            "initBug_UnblockMacroBeforePhi1Ready",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1705,6 +1715,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("unified_resource_broker_pipeline", {"MAX_CPU": 6, "N_PARENTS": oversub_n}, f"M36_resource_broker[{sim.label},cpu=6,p={oversub_n},{tag_k}]", 180),
         ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},{tag_k}]", 120),
         ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},{tag_k}]", 120),
+        ("compiler_graph_cas_cutoff", {"N_WORKERS": oversub_n}, f"M39_compiler_cas_cutoff[{sim.label},w={oversub_n},{tag_k}]", 120),
     ]
 
     def _run_sim_item(spec):
@@ -1811,8 +1822,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (6 * args.samples) // 1000
-            print(f"ALL_6_M0_BUILD_TEST_MODELS_32_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (7 * args.samples) // 1000
+            print(f"ALL_7_BUILD_TEST_MODELS_39_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

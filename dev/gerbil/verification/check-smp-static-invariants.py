@@ -398,6 +398,17 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3w] missing required Model-36 Broker construct `{req}`"
                 )
 
+    # Rule 3x (M3 Multi-Phase CompilerGraph Static Model-39 Binding):
+    #   - std/make/compiler-graph.ss must bind gerbil-version-string + system-type-string into
+    #     its Merkle key, separate interface-digest from macro-digest, fan out via memo-need-all,
+    #     run compile-module with parallel: #f under B4 Broker, and materialize CAS hits before return.
+    if rel_path == "std/make/compiler-graph.ss":
+        for req in ("gerbil-version-string", "interface-digest", "macro-digest", "memo-need-all", "call-with-compilation-output", "gsc-compile-dynamic-file", "cas-materialize-manifest!", "cas-publish-manifest!", "broker-memo-hooks"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3x] missing required Model-39 CompilerGraph construct `{req}`"
+                )
+
     return errors
 
 
