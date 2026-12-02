@@ -1787,3 +1787,41 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - Interpreted =.data/srfi-oneshot-continuations/bench-oneshot.scm= (=N=3= ABBA): native =call/1cc= *=896 -> 676 ns/op (1.33x)=*, native one-shot composable *=1104 -> 1068 ns/op (1.03x)=*.
   - Matched 2-second macOS =sample= on =call/1cc=: all 4 macro-inlined helpers completely vanished (=0= samples), =___H___kernel= (=##dynamic-env-bind=) dropped =77 -> 33= raw (*-73% per op* at =1.57x= throughput), =___gc_write_barrier_slow_val= dropped *-34% per op*, and =_platform_memset= stayed at *=0=* samples.
 - *Next-Milestone Priority (Program P34)*: (1) Profile =lib/_mem/heap-sections.inc= =raw_marks= lazy clearing (avoiding 32 KiB =memset= on =raw_live_spans 1 -> 0 -> 1= transitions) as an architectural note for GC-owner coordination; (2) Investigate remaining =ht_async_pipe_pingpong= (=14.3 vs 6.9 us/op=) and =ht_async_unix_echo= (=20.4 vs 10.7 us/op=) kqueue/syscall path in =lib/gambit/fiber/io/=.
+
+* 143. Program P34 (Stage M82 / Phase C135): Native =(gambit effect)= Zero-Closure Direct Scoped Handler/Capability Entry, Same-Msection-Anchored Tail-Resume (Zero 32 KiB =memset= Thrash), Direct =macro-denv-set= Tail Handlers, & Hygienic Macro Inlining (=deep-handler-only= =2.36x=, 12-Thread =deep-perform= =2.07x=, =tail-nested= =1.97x=, =deep-multi-perform= =1.57x=)
+
+** Gate G1 =(gambit effect)= Audit & CPU Sampling Baseline
+
+- Audited and macOS-=sample=-profiled native =(gambit effect)= on =origin/modern-c@4585e78b=, revealing *four root causes* responsible for =deep-handler-only= running =4.6x= slower than P33 =(srfi 226)= =prompt-only= (=808= vs =163 ns/op=) and top-level =tail-handler-perform= running =5.4x= slower than nested tail handlers (=302= vs =56 ns/op=):
+  1. =_platform_memset= was the *#1 CPU hotspot* (=73= samples in 1s on =deep-perform-resume=): =handler.scm= and =capability.scm= created deep =pframe=s with =handler = #f=, causing =%mc-return1= -> =%mc-try-reclaim-return!= to drop =claim->raw_live_spans= =1 -> 0= and zero =claim->raw_marks=, forcing a 32 KiB =memset= in =___publish_raw_stack_span= on every handler entry; likewise =%tail-resume-dispatch!= dropped =raw_live_spans= =1 -> 0= once Minor GC evacuated =escape-k= off the active stack msection.
+  2. =handler.scm:193=, =capability.scm:161=, and =generator.scm:395= still wrapped scoped continuation capture inside =(##dynamic-env-bind tdenv (lambda () ...))=, allocating a thunk closure, an extra stack frame, and *8 redundant mature =denv-cache1/2/3= write barriers*.
+  3. Top-level tail-resumptive =with-handler= (=handler.scm:176=) and =call-with-tail-capability= (=capability.scm:81=) called =(macro-dynamic-bind exception-handler cleanup-eh (lambda () ...))=, allocating an extra body closure + 8 mature =denv-cache= write barriers even though =exception-handler= leaves =denv.local= unchanged.
+  4. =%tc-fast= (=14-15= samples) remained out-of-line, =%st-rewind-frame-set!= wrote into mature =%tc-state= slot 6 on every =resume=, =%return-oneshot-same-denv!= repeated a mature =thread.denv= write barrier already performed inside =___try_return_oneshot_fiber_cont=, and =generator.scm= (=gen-yield=: =89= =___gc_write_barrier_slow_val= samples, =80= =%gen-install-pframe!= samples) performed 23 unconditional stores into mature =pframe=/=mc-cell=/=h-cell=/=st= slots per yield.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/effect_direct_scoped_handler_and_tail_resume_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=invAll= covering =invDenvRestoredExact=, =invParamCacheCoherent=, =invNoMemsetThrashOnEffect=, =invTailResumeSound=, =invTailHandlerExceptionSafe=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/EffectDirectScopedHandlerTailResumeProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across all 7 inductive transitions and =all_reachable_inv=.
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/effect_direct_scoped_handler_and_tail_resume_pso.c=): *VERIFICATION SUCCESSFUL (0 of 17 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT_DESTRUCTIVE_RECLAIM_ON_EFFECT_HANDLER=, =MUTANT_TAIL_RESUME_SKIP_DENV_LOCAL_CHECK=, =MUTANT_TAIL_RESUME_SKIP_BREAK_CHECK=, =MUTANT_TAIL_HANDLER_SKIP_DENV_RESTORE=, =MUTANT_TAIL_HANDLER_SKIP_CONTINUABLE_RESTORE=, =MUTANT_SCOPED_HANDLER_OVERWRITE_CACHE=).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P33 vs P34 ABBA Results
+
+- *Modified Files in =lib/gambit/effect/=* (6 files, =+209 / -143=, net =+66= LOC):
+  - =_internal#.scm= & =types.scm=: added 4 hygienic compile-time macros (=%tc-fast=, =%st-restore-mbh!=, =%mc-ensure-tramp-denv-fast=, =%mc-rebase-cont-denv-from-pframe-fast=), added inline =%tc-state= trampoline cache slot accessors (slots 7--10), and removed the duplicate =thread.denv= write barrier in =%return-oneshot-same-denv!=.
+  - =handler.scm= & =capability.scm=: zero-closure direct scoped entry (=%install-handler-cont-scoped!=, =%install-cap-cont-scoped!=) installing =tdenv= directly without =##dynamic-env-bind=, non-destructive =pframe= (=handler = #t=) eliminating =raw_live_spans 1 -> 0= =memset= thrash, direct =macro-denv-set= swap for top-level tail-resumptive handlers & tail capabilities, and =%st-restore-mbh!= across all =perform= fast paths.
+  - =resume.scm=: 3-arg register-only =%tail-resume-dispatch!= (zero stack spill, zero =%st-rewind-frame-set!= mature write barrier; =%resume-nontail-oneshot!= recovers =frame= from =(car (%st-handlers st))=) checking exact handler tail position + =denv= =local/dynwind/interrupt-mask/ports= compatibility across =old-denv= vs =tdenv= and guarding =___try_return_oneshot_fiber_cont= with the O(1) same-half-msection anchor predicate (=esc_top > sub_top && esc_top - sub_top < half_words=, guaranteeing =raw_live_spans >= 2= so in-place rewind never drops to 0, while falling cleanly to non-destructive =##continuation-return= after GC evacuates =escape-k=).
+  - =generator.scm=: zero-closure direct scoped generator init, plus =eq?=-guarded mature-slot store elision in =%gen-yield-swap-cont!= and =%gen-install-pframe!=.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=ERR_WARN_COUNT=0=* (both =effect@gambit409008@C/effect.o1= and =@js/effect.o1= verified); Export Binding Audit *=18 runtime exports + 5 macros, UNBOUND=0=*; =HYGIENE_ERRORS=0=.
+  - =(gambit effect)=: =p=1= *707/707*, =p=4= *707/707*, *10/10 consecutive =p=12= 707/707* (including =core.scm:296= O(1) in-place stack-rewind verification >= 180/200).
+  - Regression suites: =(srfi 226)= =p=12= *470/470*, =(gambit fiber)= =p=12= *3775/3775*, =(gambit concurrent)= =p=4= *79/79*, =.data/srfi-oneshot-continuations= =test-native-gambit= *41/41* + =examples/algebraic-effects=.
+- *Gate G6 Interleaved P33 vs P34 ABBA Benchmarks (N=5 median, =p=12= compiled)*:
+  - =deep-handler-only=: *=920.9 -> 390.0 ns/op (2.36x, -57.7%)=*.
+  - =deep-perform-resume=: *=1888.6 -> 1357.9 ns/op (1.39x, -28.1%)=*.
+  - =deep-multi-perform=: *=1472.4 -> 939.0 ns/op (1.57x, -36.2%)=*.
+  - =suspend-cap-perform=: *=1795.2 -> 1642.9 ns/op (1.09x, -8.5%)=*.
+  - =tail-handler-perform=: *=840.4 -> 538.0 ns/op (1.56x, -36.0%)=*.
+  - =tail-nested-perform=: *=180.2 -> 91.4 ns/op (1.97x, -49.3%)=*.
+  - Compiled 12-thread SMP =smp12-deep-perform=: *=1.23 -> 2.56 Mops/s (2.07x)=*; =smp12-gen-yield=: *=6.90 -> 8.02 Mops/s (1.16x)=*.
+  - Matched 1-second macOS =sample=: on =deep-perform-resume=, =_platform_memset= dropped *=73 -> 0=* (*-100%*), =___H___kernel= (=##dynamic-env-bind=) dropped *=14 -> 0=* (*-100%*), and =%tc-fast= dropped *=14 -> 0=* (*-100%*); on =gen-yield=, =%gen-install-pframe!= dropped *=80 -> 34=* (*-57.5%*), =%return-oneshot-same-denv!= dropped *=49 -> 23=* (*-53.1%*), and =%tc-fast= dropped *=15 -> 0=* (*-100%*).
+- *Next-Milestone Priority (Program P35)*: Profile and optimize the remaining Scientific v2 I/O lagging workloads (=ht_async_pipe_pingpong= =0.663x=, =ht_async_tcp_stream= =0.774x=, =ht_async_unix_echo= =0.786x=) in =lib/gambit/fiber/io/= (=c-driver.scm= + =fd.scm= + =park.scm=) and run a full Scientific v2 re-evaluation to push overall geomean above =1.15x= and win share above =13/18=.
