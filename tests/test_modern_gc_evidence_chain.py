@@ -2806,7 +2806,110 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w42["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w42["unifiedMulticoreMatrixAndStress"]["passed"], 252)
         self.assertEqual(w42["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 95)
+
+        # Wave 43: Zero-dereference 2-entry MRU + radix mature-skip & single-expansion
+        # scan_complete_heap_chunk (-54.7% insns) + leaf-elided census_array,
+        # mature-first zero-header-load write barrier, private-chunk zero-atomic
+        # scan_bits publishing (ldset: 1 -> 0) + monotonic last_card elision +
+        # epoch-safe 2-entry MRU, and lossless 0-byte-diff os_setup.c / os_files.c
+        # modularization (cumulative 94,629 modularized runtime lines).
+        self.assertIn("scan_word_batch_validate_partial", obj_scan_src)
+        self.assertIn("mskip1", obj_scan_src)
+        self.assertIn("mature_radix_lookup_ro", obj_scan_src)
+        self.assertIn("___sFOREIGN", copy_plan_src)
+        self.assertIn("mskip1", copy_plan_src)
+        self.assertIn("wb_find_mature_section", gen_src)
+        self.assertIn("compute_private_scan_word_lo", copy_res_src)
+        self.assertIn("private_scan_word_lo", copy_res_src)
+        self.assertIn("publish_boundary_scan_ready_cold", copy_res_src)
+        self.assertIn("afs.last_card", copy_res_src)
+        self.assertIn("mature_skip_bases_[1]", copy_res_src)
+
+        os_setup_orch_src = (ROOT / "vendor/gambit/lib/os_setup.c").read_text()
+        self.assertIn("OS_SETUP_SOURCES =", lib_mk_src)
+        for os_setup_frag in (
+            "posix-fd-and-stats.inc",
+            "network-address-info.inc",
+            "network-host-and-services.inc",
+            "file-times-and-stat.inc",
+            "user-group-and-pid.inc",
+            "sys-info-and-module-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_setup/{os_setup_frag}"', os_setup_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_setup" / os_setup_frag).is_file())
+
+        os_files_orch_src = (ROOT / "vendor/gambit/lib/os_files.c").read_text()
+        self.assertIn("OS_FILES_SOURCES =", lib_mk_src)
+        for os_files_frag in (
+            "classic-macos-paths.inc",
+            "long-path-and-windows.inc",
+            "path-expansion-and-map.inc",
+            "filesystem-ops.inc",
+            "module-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_files/{os_files_frag}"', os_files_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_files" / os_files_frag).is_file())
+
+        w43 = receipt["verificationResults"]["wave43ZeroDerefScanMatureFirstWbPrivateScanBitsAndOsMod"]
+        lean_w43 = (ROOT / w43["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w43, re.M))
+        for thm in (
+            "p1_mru2_radix_exact_equiv",
+            "p1_mru2_update_preserves_inv",
+            "p1_unified_word_batch_exact",
+            "p1_leaf_subtype_scan_noop",
+            "p1_census_elide_leaf_exact_equiv",
+            "p2_mature_disjoint_from_perm_and_still",
+            "p2_mature_first_wb_exact_equiv",
+            "p2_escaped_young_skips_val_classification",
+            "p3_private_scan_word_lo_disjoint",
+            "p3_private_word_no_concurrent_overlap",
+            "p3_monotonic_card_start_elision",
+            "p4_os_setup_and_os_files_total",
+            "p4_cumulative_modularized_lines_wave43",
+            "wave43_combined_invariant",
+        ):
+            self.assertRegex(lean_w43, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w43 = (ROOT / w43["cbmcWave43ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_DROP_CHUNK_RELEASE_FENCE",
+            "MUTANT_STALE_LAST_CARD_ACROSS_REFILL",
+            "MUTANT_SKIP_EVACUATING_MATURE_IN_MRU",
+            "MUTANT_ELIDE_BOXVALUES_IN_CENSUS",
+            "MUTANT_WB_SKIP_CARD_ON_MATURE_TO_YOUNG",
+            "MUTANT_DROP_BOUNDARY_ATOMIC",
+            "__CPROVER_ASYNC_1",
+        ):
+            self.assertIn(sym, cbmc_w43)
+            if sym.startswith("MUTANT_"):
+                self.assertIn(sym, blueprint)
+        self.assertEqual(w43["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w43["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w43["lean4UnboundedNProof"]["theoremsProved"], 14)
+        self.assertEqual(w43["lean4UnboundedNProof"]["cumulativeLean4Files"], 25)
+        self.assertEqual(w43["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 597)
+        self.assertEqual(w43["cbmcWave43ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w43["cbmcWave43ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w43["cbmcWave43ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w43["cbmcWave43PsoMutants"]["killed"], 6)
+        self.assertEqual(w43["losslessOsSetupAndOsFilesModularization"]["osSetupObjDisasmDiffBytes"], 0)
+        self.assertEqual(w43["losslessOsSetupAndOsFilesModularization"]["osFilesObjDisasmDiffBytes"], 0)
+        self.assertEqual(w43["losslessOsSetupAndOsFilesModularization"]["cumulativeModularizedRuntimeLines"], 94629)
+        self.assertEqual(w43["arm64AndSanitizerAudits"]["scanCompleteHeapChunkInsnsBefore"], 2096)
+        self.assertEqual(w43["arm64AndSanitizerAudits"]["scanCompleteHeapChunkInsnsAfter"], 950)
+        self.assertEqual(w43["arm64AndSanitizerAudits"]["markArraySlowHotLdsetAfter"], 0)
+        self.assertEqual(w43["arm64AndSanitizerAudits"]["markCellsSlowHotLdsetAfter"], 0)
+        self.assertEqual(w43["runtimeTsanQualification"]["passed"], 76)
+        self.assertEqual(w43["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w43["runtimeAsanUbsanQualification"]["passed"], 76)
+        self.assertEqual(w43["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w43["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w43["unifiedMulticoreMatrixAndStress"]["passed"], 256)
+        self.assertEqual(w43["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 97)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
