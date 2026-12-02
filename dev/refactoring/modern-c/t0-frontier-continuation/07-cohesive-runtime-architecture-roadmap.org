@@ -2149,3 +2149,53 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =watch-1w= (1.5M send+changed): CPU *=0.0592 -> 0.0514s (1.15x, 6/7 wins)=*; Wall *=0.0597 -> 0.0520s (1.15x, 5/7 wins)=*.
   - =unbounded-1w= (1.5M ops): CPU *=0.0994 -> 0.0931s (1.07x)=*; Wall *=0.0980 -> 0.0925s (1.06x)=*.
 - *Next-Milestone Priority (Program P42)*: Profile =fiber-barrier= (=barrier-8w= =25226 ns/op=), =fiber-notify= (=notify-fanout8-12w= =6455 ns/op=), =fiber-condvar=, =fiber-latch=, =fiber-rate-limiter=, and =fiber-join-set= completion queue under 12-core SMP contention.
+
+* Section 151: Program P42 (Stage M90 / Phase C143) — Hybrid Zero-Alloc Unboxed =fiber-rate-limiter=, GC-Safe Generation-Aware SMP Spin =fiber-barrier=, Waiter-Aware TTAS =fiber-mutex=, & Idle-Spin =fiber-notify= / =%return-oneshot!= =fiber-condvar=
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Baseline 10-workload profiling across remaining synchronization primitives on P41 HEAD (=0d77a8a7=) exposed four primary bottlenecks:
+  1. =fiber-rate-limiter= (=ratelimit-1w= =214 ns/op=, =ratelimit-12w= =3570 ns/op CPU / 1206 ns/op Wall=): every =fiber-rate-limiter-try-acquire!= / =acquire!= wrapped a Scheme closure inside =with-fiber-mutex= + =with-finally=, called boxed =(real-time)= inside the mutex critical section, and allocated 4 boxed flonums per refill.
+  2. =fiber-barrier= (=barrier-4w= =23271 ns/op CPU / 3871 ns/op Wall=, =barrier-8w= =41441 ns/op CPU / 6900 ns/op Wall=): followers immediately performed =##continuation-capture= and parked even when peer workers on idle SMP cores completed the generation within a few microseconds.
+  3. =fiber-mutex= & =fiber-notify= (=mutex-8w= =3098 ns/op CPU=, =notify-pp-12w= =759 ns/op=): immediate continuation capture on short unqueued critical sections or cross-core notifications without a bounded idle SMP micro-spin.
+  4. =fiber-condvar= (=condvar-pp-12w= =2665 ns/op CPU=): =%cv-wait-park-on-sched!= still used generic =##continuation-return= instead of =%return-oneshot!= and =fiber-condvar-wait!= invoked full type-checked mutex wrappers.
+- Two critical runtime invariants were also empirically confirmed during Gate G6 tuning:
+  - C-side =##c-code= MUST NEVER execute an unbounded =while (CAS)= spinlock on any lock that a Scheme caller can hold across a heap allocation (which triggers Gambit's stop-the-world GC barrier); replacing unbounded =bar.lock= acquisition in =%bar-arrive-spin-c!= with a bounded 32-attempt try-lock falling back to GC-safe Scheme =%spin-lock!= eliminated a GC-barrier deadlock and reduced unbounded C spinlocks across the entire =(gambit fiber)= library to zero.
+  - Adding TTAS spin to =fiber-rwlock= writers/readers regressed =rwlock-8r2w= (=0.59x=) because writer spinning delays setting the =has_waiters= fairness bit (=bit 1=), letting active readers starve the writer; =fiber-rwlock= was kept strictly at P41's immediate writer-fair queuing.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_p42_ratelimit_spinbar_ttas_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=inv_all= covering =inv_bar_conservation=, =inv_bar_no_stale_park=, =inv_rl_bounds=, =inv_mtx_exclusion=, =inv_rw_exclusion=, =inv_rw_fairness=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberP42RatelimitSpinbarTtasProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 11 theorems (=bar_arrive_follower_preserves=, =bar_arrive_leader_preserves=, =bar_bail_park_same_gen_preserves=, =bar_bail_park_next_gen_exits=, =bar_timeout_refund_preserves=, =rl_refill_bounded=, =rl_consume_bounded=, =mtx_ttas_cas_exclusion=, =rw_reader_ttas_respects_writer_fairness=, =rw_writer_ttas_requires_quiescent=, =rw_mutex_exclusion=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/fiber_p42_ratelimit_spinbar_ttas_pso.c=): *VERIFICATION SUCCESSFUL (0 of 11 failed, =--mm pso=)* + *8/8 targeted negative mutants caught (rc=10)* (=MUTANT=1..8=: spin-barrier bail-to-park double decrement, omitted =gen == my_gen= check, leader bumping =gen= before resetting =remaining= under PSO, rate-limiter missing burst clamp, rate-limiter negative consume, rwlock reader TTAS ignoring =has_waiters= bit, mutex TTAS blind store instead of =CAS(0->1)=, and hybrid rate-limiter fast-path release blind-storing =0= instead of =CAS(1->0)= stranding queued waiters).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P41 vs P42 ABBA Results
+
+- *Modified Files (=lib/gambit/fiber/= — 6 files)*:
+  - =atomics.scm=: added =<time.h>= + =static inline double fiber_monotonic_secs(void)= using =clock_gettime(CLOCK_MONOTONIC, &ts)=.
+  - =_internal#.scm=: exported =%fmtx-spin-lock-c!=, =%bar-arrive-spin-c!=, =%bar-park-gen-on-sched!=, =%bar-park-gen-cont!=, =%fnot-spin-consume-c!=, and hybrid rate-limiter helpers (=%frl-mtx=, =%frl-state=, =%frl-init-time-c!=, =%frl-try-acquire-c!=, =%frl-try-acquire-locked-c!=, =%frl-refill-need-locked-c!=, =%frl-available-locked-c!=).
+  - =locks.scm=:
+    - Rewrote =fiber-rate-limiter= to pair a =fiber-mutex= (128B-padded waiter-bit word + FIFO queue) with an unboxed 4-double =f64vector= =[rate, burst, tokens, last_mono]=; =%frl-try-acquire-c!= reads =fiber_monotonic_secs()= OUTSIDE the critical section, acquires via bounded 8-iter =CAS(0->1)= with immediate bail when =state == 3= (waiters queued), updates unboxed tokens in ~3 ns, and releases via =CAS(1->0)= (delegating to =%fmtx-unlock-checked!= if waiters arrived), eliminating closures, =with-finally=, and flonum boxing on both uncontended and contended paths.
+    - Added waiter-aware bounded SMP idle TTAS micro-spin =%fmtx-spin-lock-c!= (16-iter max, breaking immediately on =state == 3= or local work) to =fiber-mutex-lock!=.
+  - =barriers.scm=:
+    - Added GC-safe bounded-try-lock generation-aware SMP idle spin arrival =%bar-arrive-spin-c!= (32-attempt try-lock, 128-iter =gen != my_gen= spin with local-work bail) and generation-checked bail-to-park =%bar-park-gen-on-sched!= / =%bar-park-gen-cont!= (no double decrement) to =fiber-barrier-wait!=.
+    - Updated =%cv-wait-park-on-sched!= to use =%return-oneshot!= and =fiber-condvar-wait!= to use unchecked internal mutex helpers.
+  - =oneshot.scm=: added bounded SMP idle TTAS micro-spin =%fnot-spin-consume-c!= before continuation capture in =fiber-notify-wait!=.
+  - =test/cancel-and-locals.scm=: added SMP stress suites #27 (6-party 200-round spin-barrier + timed refund conservation) and #28 (6-worker unboxed hybrid rate-limiter + waiter-aware TTAS mutex contention; +12 assertions).
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=BUILD_P42_ERR_WARN=0=* (both =@C/fiber.o1= 3.1 MB and =@js/fiber.o1= 4.4 MB verified); =UNBOUND=0=; =HYGIENE_ERRORS=0=; zero unbounded C spinloops.
+  - =(gambit fiber)=: =p=1= *3877/3877*, =p=4= *3875/3875*, *5/5 consecutive =p=12= ALL PASSED* (=3874, 3806, 3874, 3877, 3876=).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+  - Scientific v2 (=gambit_fiber_bench.o1=, =p=12=): all 20 workloads clean with zero errors.
+- *Gate G6 Interleaved P41 vs P42 ABBA Benchmarks (N=7 median, compiled =p=12=, CPU + Wall)*:
+  - =ratelimit-acq-1w= (500k ops): CPU *=0.3164 -> 0.0233s (13.56x, 7/7 wins)=*; Wall *=0.9809 -> 0.0235s (41.78x, 7/7 wins)=*.
+  - =ratelimit-1w= (500k ops): CPU *=0.3040 -> 0.0241s (12.61x, 7/7 wins)=*; Wall *=0.7462 -> 0.0260s (28.75x, 7/7 wins)=*.
+  - =ratelimit-12w= (12 workers, 360k ops): CPU *=0.4565 -> 0.1849s (2.47x, 7/7 wins)=*; Wall *=1.2575 -> 0.3431s (3.67x, 7/7 wins)=*.
+  - =barrier-4w= (4 parties, 20k rounds): CPU *=0.2514 -> 0.1105s (2.27x, 7/7 wins)=*; Wall *=0.0628 -> 0.0428s (1.46x, 7/7 wins)=*.
+  - =barrier-8w= (8 parties, 10k rounds): CPU *=0.3097 -> 0.2605s (1.19x, 5/7 wins)=*; Wall *=0.0740 -> 0.0629s (1.18x, 6/7 wins)=*.
+  - =condvar-pp-12w= (40k ping-pong): CPU *=0.0411 -> 0.0301s (1.36x, 5/7 wins)=*; Wall *=0.0431 -> 0.0310s (1.39x, 6/7 wins)=*.
+  - =notify-pp-12w= (50k ping-pong): CPU *=0.0500 -> 0.0373s (1.34x, 6/7 wins)=*; Wall *=0.0727 -> 0.0639s (1.14x, 4/7 wins)=*.
+  - =mutex-8w= (8 workers, 200k ops): CPU *=0.0856 -> 0.0748s (1.14x, 6/7 wins)=*; Wall 5/7 wins.
+  - =mutex-1w= (2M ops): CPU *=0.0637 -> 0.0564s (1.13x, 6/7 wins)=*; Wall *=0.1989 -> 0.0647s (3.08x, 7/7 wins)=*.
+  - =rwlock-8r2w= (8 readers + 2 writers): CPU *=0.2298 -> 0.1870s (1.23x, 5/7 wins)=*; Wall *=0.0623 -> 0.0570s (1.09x, 4/7 wins)=* (regression fully eliminated by preserving P41 immediate writer-fair queuing).
+- *Next-Milestone Priority (Program P43)*: Profile =fiber-latch= (=latch-8w=), =fiber-join-set= completion queue & structured spawn-join, =fiber-once= fast path, =fiber-semaphore= contended multi-permit handoff, and =fiber-timer= wheel/heap under 12-core SMP contention.
