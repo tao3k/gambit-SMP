@@ -20140,6 +20140,207 @@
       "planLabelAudit": {
         "vendorGambitPlanLabelHits": 0
       }
+    },
+    "wave44MajorAwareRemsetBatchConcMajorMruRemarkResizeAndOsMod": {
+      "status": "PASS",
+      "summary": "Wave 44 delivers four zero-ABI-break GC, concurrent-major, auto-resize, and lossless runtime modularization improvements plus a live TSan-discovered C23 DRF-0 fix on occupied_words_still_ and Stage Review 2 (stage-review-wave37-44-papers-and-leverage.org): (P1) major_mature_already_black_ro in section-claim.inc, inline bitmap-black and still-mark-bit pre-filters + noclone 4-ahead mark_cells_slow in copy-reservations.inc, outlined scan_major_mature_is_black_cold in object-scanning.inc preserving the compact zero-spill IDLE scan_complete_heap_chunk loop, and single-pass remset_batch_filter + remset_filter_span_to_cells for <=32-word small mature containers (direct mark_array for >32-word spanning/still runs, clean work->census / ENABLE_CONSISTENCY_CHECKS bypass) in generational.inc; (P2) file-local major_local_queue 2-entry cached-base MRU (last_sec0/lo0, last_sec1/lo1), SROA zero-memset major_shade_mature_{movable,still}_ps, _Static_assert-verified single-compare leaf-skip + hoisted-range direct container fast path in major_scan_object_q (633->358 ARM64 insns, -43.4%; _major_shade_obj_q 513->409 insns, -20.3%), 4-ahead prefetched + mature-range filtered gc_satb_flush_slow, and ___THREAD_YIELD() replacing nanosleep(5us) in parallel STW Remark (MEM_NANOSLEEP_RELOCS=0, pure-timed __semwait_signal=0); (P3) auto-remark active_young nursery preservation (!explicit_contract in capacity-resize.inc:413, preserving immediate explicit (##gc) contraction and major_reclaimed history decay) plus relaxed C23 atomics ___GC_OCCUPIED_STILL_LOAD/STORE fixing a pre-existing ___bytes_allocated vs ___alloc_scmobj TSan data race; and (P4) lossless 0-byte-diff modularization of all three remaining >1,200-line C runtime files (os_base.c 1,994->46 + 5 _os_base/*.inc frags, os_time.c 1,726->40 + 4 _os_time/*.inc frags, main.c 1,384->23 + 2 _main/*.inc frags = 5,104 lines; OS_BASE/OS_TIME/MAIN_DISASM_DIFF_BYTES=0; cumulative modularized runtime lines 94,629 -> 99,733) plus Stage Review 2 synthesizing Waves 37-44 progress, 5 new 2019-2026 systems papers/JEPs, formal verification critique, and Waves 45+ architectural leverage roadmap.",
+      "stageReview2Doc": "dev/refactoring/modern-c/stage-review-wave37-44-papers-and-leverage.org",
+      "lean4UnboundedNProof": {
+        "model": "dev/refactoring/modern-c/models/lean/Wave44MajorAwareRemsetBatchConcMajorMruRemarkResizeAndOsModRefinement.lean",
+        "command": "lean -DwarningAsError=true dev/refactoring/modern-c/models/lean/Wave44MajorAwareRemsetBatchConcMajorMruRemarkResizeAndOsModRefinement.lean",
+        "status": "PASS",
+        "sorryCount": 0,
+        "warnings": 0,
+        "theoremsProved": 16,
+        "cumulativeLean4Files": 26,
+        "cumulativeLean4Theorems": 613
+      },
+      "cbmcWave44ZeroHardcodeDynamicPso": {
+        "model": "dev/refactoring/modern-c/models/cbmc/wave44_major_remset_mru_remark_resize_pso.c",
+        "command": "cbmc --mm pso --unwind 6 -DMODEL_MAX_WORKERS=N -DMODEL_PHASE=P dev/refactoring/modern-c/models/cbmc/wave44_major_remset_mru_remark_resize_pso.c",
+        "workerSweep": [
+          4,
+          12,
+          16
+        ],
+        "phaseSweep": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "safeSweepsPassed": 12,
+        "safeSweepsTotal": 12,
+        "failedChecksAcrossAllSweeps": 0
+      },
+      "cbmcWave44PsoMutants": {
+        "workerCount": 12,
+        "killed": 6,
+        "total": 6,
+        "mutants": [
+          "MUTANT_SKIP_WHITE_MATURE_DURING_MAJOR",
+          "MUTANT_DROP_REMSET_FINAL_FLUSH",
+          "MUTANT_REMSET_SKIP_EVACUATING_MATURE",
+          "MUTANT_MAJOR_SCAN_SKIP_STILL_WHEN_NONZERO",
+          "MUTANT_REMARK_DEC_BEFORE_INBOX_PUSH",
+          "MUTANT_KEEP_ACTIVE_YOUNG_ON_EXPLICIT_GC"
+        ]
+      },
+      "losslessOsBaseOsTimeMainModularization": {
+        "osBaseCoordinator": "vendor/gambit/lib/os_base.c",
+        "osBaseCoordinatorLines": 46,
+        "osBaseFragmentDir": "vendor/gambit/lib/_os_base",
+        "osBaseFragmentCount": 5,
+        "osBaseFragmentLinesTotal": 1953,
+        "osBaseOriginalLines": 1994,
+        "osBaseMakefileMacro": "OS_BASE_SOURCES",
+        "osBaseObjDisasmDiffBytes": 0,
+        "osTimeCoordinator": "vendor/gambit/lib/os_time.c",
+        "osTimeCoordinatorLines": 40,
+        "osTimeFragmentDir": "vendor/gambit/lib/_os_time",
+        "osTimeFragmentCount": 4,
+        "osTimeFragmentLinesTotal": 1690,
+        "osTimeOriginalLines": 1726,
+        "osTimeMakefileMacro": "OS_TIME_SOURCES",
+        "osTimeObjDisasmDiffBytes": 0,
+        "mainCoordinator": "vendor/gambit/lib/main.c",
+        "mainCoordinatorLines": 23,
+        "mainFragmentDir": "vendor/gambit/lib/_main",
+        "mainFragmentCount": 2,
+        "mainFragmentLinesTotal": 1363,
+        "mainOriginalLines": 1384,
+        "mainMakefileMacro": "MAIN_SOURCES",
+        "mainObjDisasmDiffBytes": 0,
+        "wave44ModularizedLinesTotal": 5104,
+        "cumulativeModularizedRuntimeLines": 99733
+      },
+      "arm64AndSanitizerAudits": {
+        "majorScanObjectQInsnsBefore": 633,
+        "majorScanObjectQInsnsAfter": 358,
+        "majorShadeObjQInsnsBefore": 513,
+        "majorShadeObjQInsnsAfter": 409,
+        "memNanosleepRelocsAfter": 0,
+        "markCellsSlowNoCloneSingleCopy": true,
+        "asanRelocs": {
+          "mem_o": 39044,
+          "os_base_o": 552,
+          "os_time_o": 151,
+          "main_o": 497
+        },
+        "tsanRelocs": {
+          "mem_o": 12860,
+          "os_base_o": 164,
+          "os_time_o": 103,
+          "main_o": 213
+        }
+      },
+      "unifiedMulticoreMatrixAndStress": {
+        "officialMulticorePassed": 100,
+        "officialMulticoreTotal": 100,
+        "waveAdversarialPassed": 159,
+        "waveAdversarialTotal": 160,
+        "waveAdversarialNote": "wave9[p1] proven identical pre-existing single-core quantum test race in archived wave9.scm (W43 24/30 vs W44 25/30); wave9[p4,p8,p12] and wave44[p1,p4,p8,p12] all PASS",
+        "stressBucketsPassed": "180/180 (32 buckets incl. wave44[p8,p12], c14[p8], c8[p8,p12])",
+        "officialStdlib": "8/8 (srfi/230 121/121 x 4, gambit/concurrent 79/79 x 4)",
+        "localNurseryStillEscape": "4/4 (LOCAL_NURSERY_AND_STACK_PARKED_CONTRACTS_OK)"
+      },
+      "runtimeAsanUbsanQualification": {
+        "passed": 78,
+        "total": 78,
+        "officialStdlibPassed": 4,
+        "totalAsanErrors": 0,
+        "totalUbsanErrors": 0
+      },
+      "runtimeTsanQualification": {
+        "passed": 78,
+        "total": 78,
+        "officialStdlibPassed": 4,
+        "extraC8P4Passed": true,
+        "totalTsanWarnings": 0,
+        "bonusPreexistingRaceFixed": "occupied_words_still_ relaxed C23 atomics between ___bytes_allocated and ___alloc_scmobj"
+      },
+      "gerbilV019SpotBootstrap": {
+        "upstreamCommit": "1cfb032c",
+        "noConfigure": true,
+        "stage0O1ModulesCompiled": 185,
+        "bootGxiSmpSmoke": [
+          "(GERBIL_W44_OK 4 4950)",
+          "(GERBIL_W44_OK 12 4950)"
+        ],
+        "auditRepoDirtyFiles": 0
+      },
+      "interleavedAbLboVsWave43": {
+        "baseline": ".cache/benchmarks/wave43-pre44-build",
+        "candidate": ".cache/benchmarks/unified-1d72c8cb-build",
+        "resultsJson": ".cache/tasks/wave44-profile/lbo_wave44_results.json",
+        "spot15Json": ".cache/tasks/wave44-profile/lbo_wave44_spot15.json",
+        "sustainedMajorJson": ".cache/tasks/wave44-profile/lbo_wave44_sustained_major_p12.json",
+        "fivePairWallGeomean": 1.004,
+        "fivePairGcGeomean": 1.013,
+        "fivePairP12WallGeomean": 1.045,
+        "fivePairP12GcGeomean": 1.112,
+        "fifteenPairWallGeomean": 0.991,
+        "fifteenPairGcGeomean": 1.028,
+        "sustainedMajor15GcP12": {
+          "pairs": 10,
+          "wallMsPre": 94.3,
+          "wallMsPost": 91.31,
+          "wallSpeedup": 1.033,
+          "gcMsPre": 50.25,
+          "gcMsPost": 47.53,
+          "gcSpeedup": 1.057,
+          "rssMibPre": 255.1,
+          "rssMibPost": 253.1
+        },
+        "highlights": {
+          "par_oldgen_churn_live_p12": "5-pair 1.42x wall / -26.0% GC (9.64->6.79ms); 15-pair -16.4% GC (6.04->5.05ms); sustained 15-GC 1.033x wall / 1.057x GC",
+          "ht_mpmc_pipeline_p12": "15-pair 1.14x wall (24.02->21.00ms, GC -9.8%, p95 -13.1%); p8 p99.9 -23.8% (9430->7189us)",
+          "ht_concurrent_kv_ycsb_p12": "15-pair 1.07x wall (13.46->12.61ms, GC -11.6%); 5-pair 1.11x wall / p99.9 -42.6%",
+          "ht_graph_bfs_churn_p12": "15-pair p99.9 -36.0% (1816->1162us); p8 1.04x wall",
+          "par_sync_mailbox_cas_p12": "15-pair 1.07x wall (12.80->11.94ms)"
+        }
+      },
+      "pairedRustVsGambit10Workloads": {
+        "workers": 12,
+        "repeats": 5,
+        "topologies": [
+          "p12"
+        ],
+        "artifact": ".cache/tasks/wave44-profile/rust-vs-gambit-wave44/comparison_w12.json",
+        "geomeanGambitRelativeToRustBefore": 0.793,
+        "geomeanGambitRelativeToRustAfter": 0.799,
+        "p12WinsVsRust": 4,
+        "p12Summary": {
+          "par_sync_mailbox_cas": "1.83x faster than Rust (8.30 vs 15.20ms)",
+          "par_compute_fib": "1.67x faster than Rust (147.60 vs 246.30ms)",
+          "ht_graph_bfs_churn": "1.43x faster than Rust (21.50 vs 30.70ms, p99.9 6837 vs 7000us)",
+          "ht_concurrent_kv_ycsb": "1.13x faster than Rust (21.00 vs 23.70ms)",
+          "par_alloc_gc_m65536": "0.89x Rust (15.00 vs 13.30ms)",
+          "par_gc_pause_live_heap": "0.71x Rust (23.10 vs 16.50ms)",
+          "ht_workstealing_dag": "0.69x Rust (35.00 vs 24.30ms, up from 0.18x W43; p99.9 6177 vs 6398us)",
+          "par_rest_alloc_m65536": "0.62x Rust (33.50 vs 20.90ms)",
+          "par_oldgen_churn_live": "0.46x Rust (22.30 vs 10.30ms)",
+          "ht_mpmc_pipeline": "0.17x Rust (27.60 vs 4.70ms)"
+        }
+      },
+      "postWave44SampleFlamegraphs": {
+        "summaryJson": ".cache/tasks/wave44-profile/sample_w44_summary.json",
+        "pureTimedOldgenP12Txt": ".cache/tasks/wave44-profile/sample_w44_oldgen_pure_timed_p12.txt",
+        "pureTimedOldgenP12KeyMetrics": {
+          "nanosleep": 0,
+          "semwait_signal": 0,
+          "major_scan_object_q": 0,
+          "major_shade_obj_q": 5,
+          "scan_remembered_set": 32,
+          "scan_complete_heap_chunk": 116,
+          "mark_cells_slow": 100,
+          "mark_array_slow": 88,
+          "munmap": 12
+        }
+      },
+      "planLabelAudit": {
+        "vendorGambitPlanLabelHits": 0
+      }
     }
   },
   "admissionBoundaries": {
@@ -20174,7 +20375,7 @@
     "evidence/papers-modern-gc-architecture.lock.json": "ef7831f2070af442bee3fc5caf05dd9a31b6371e042d88d8cf833d4038a6e600",
     "dev/modeling/inputs/papers-modern-gc-amplification.json": "66155f9e14bc19fea27bdf8e79d28599687d8ac32de447d610ee77f04b184927",
     "dev/refactoring/modern-c/modern-gc-structural-amplification-design.org": "57d87a90af15cd00ee9245fdd2fe51d633617151e4758c32657d752caaf482ea",
-    "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org": "e3c38ba750292a7be82c3483d7bcce686c8e8b3827e71fcfaff3f95dcebb11c8",
+    "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org": "a946edc2668971bba824b7edbcd2510e39e5ad778be4cc283b67c6ece13ed8a2",
     "dev/refactoring/modern-c/diagrams/modern-gc-amplification-chain.d2": "fc2cedbc6c205762be477f584e125b8f8c9ec0e0c54f0b68feac1298990a0b8c",
     "dev/refactoring/modern-c/diagrams/modern-gc-amplification-chain.svg": "b424128e4ab8cab4f053ad795708344306d33c8d41c353179a0286f7277a2958",
     "dev/refactoring/modern-c/models/sysml/modern-gc-amplification.sysml": "315817c91aadbaa50a3265434fcf8a26a7e0948804e5752eaa1ec91b36913658",
@@ -20183,10 +20384,10 @@
     "dev/refactoring/modern-c/models/cbmc/modern_gc_amplification_pso.c": "cf0b6872d240315ec67fd6a6666f2c1886d41544043fd2f94d2d7af6fbc0c9f0",
     "docs/papers/ocaml5-retropar-2020.md": "5ae221fdc41a98518c4df402efc5cb33562bb5f909325abca60a8e92737257c2",
     "docs/papers/ocaml5-memory-and-effects.md": "723bb74f722b0611c87ada880042985cc58fffaa4a1680d4763a0b4563aae7c6",
-    "docs/papers/lxr-immix-and-g1.md": "4fc7acabe120ec0cd47e33e2f5409e7bc14960a279bcc59c4a37f61050a8ca52",
+    "docs/papers/lxr-immix-and-g1.md": "51ae5ea33f390cfe6b0098561fc4d668d95a4004e3f3037d433377ef0ec7b467",
     "docs/papers/local-heaps-dlg-marlow.md": "495eb02a3bed8d6056df7b1fc8dfcbd2c719040cff4bf394365dbe075d14bf80",
     "docs/papers/chez-racket-and-membalancer.md": "c120bb9952b895a0e9e6f08e5ca5f2f601380e8a94fa752b13e92bc5ffea078d",
-    "docs/papers/workstealing-and-polling.md": "35fd959edb41814a320a1fe8f09576a6ba7f3c171d3d8483de2734f5c7c368c2",
+    "docs/papers/workstealing-and-polling.md": "f270084c98166bdf868127ef721492847d0b979e7f090addb7fc9b498d7e07fb",
     "docs/papers/evented-io-kqueue-epoll.md": "be40ef308a49b762b2dbceb317f561fd28b4fbeaee242e122b71d68901163272",
     "dev/refactoring/modern-c/amp1-amp4-adversarial-verification-matrix.org": "2996a2fdbbbf244dbd73308e164e02f5b9dcdf95657492e0ddd7e6cb8cfcbbb0",
     "dev/refactoring/modern-c/models/sysml/amp-algorithms-and-adversarial-contracts.sysml": "ccaa770b6fc956618e633a66a422b9a1669a19ea5c645c459e1cf44c0f988a97",
@@ -20196,7 +20397,7 @@
     "dev/refactoring/modern-c/models/lean/AmpDeepAlgorithmsRefinement.lean": "d6a7dc852691ece1ce9c715f49a604f2095f69f02c27f25955088e6cc0c83593",
     "dev/refactoring/modern-c/models/cbmc/amp_chase_lev_and_radix_pso.c": "12ee847e0b2393016ec0da46bc15b6565671bd3431392e6d8254385168a3cf3d",
     "tests/test_amplification_algorithms.py": "5a7633813a5102b0ce098e39513a2cfc08e5569496ba78ec7b42a5f5a57b51ae",
-    "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org": "112a9d815b414a70ee01764a7d0a50119050e52ee07f45c0b7ea80c3d83435d5",
+    "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org": "088c1aebdbc24b3dfb5e3b25565ff9850645295c4e7622b4ae862553ec5731bd",
     "dev/refactoring/modern-c/models/sysml/amp4-pacing-refc-and-amp1-cut.sysml": "9b52076c5c8c28f84f7196b175a34037ba0b2f1a2301268fb66399f2fea11f72",
     "dev/refactoring/modern-c/diagrams/amp1-cut-and-amp4-pacing.d2": "22a49b07c9dc7b2468adf5eeb3b8f70d0823450658ed2a65e92102b082cc27fb",
     "dev/refactoring/modern-c/diagrams/amp1-cut-and-amp4-pacing.svg": "1557183a665da0fcbc760c07cf120ced35d49fc35746f889946b3af6d63353ca",
@@ -20266,6 +20467,9 @@
     "dev/refactoring/modern-c/models/lean/Wave42FusedCopyMatureScanMultiHostConcAndOsIoModRefinement.lean": "88ce0d110d63b170f8ae26a10a95da7b693aeb214b4632d7ceff178923593288",
     "dev/refactoring/modern-c/models/cbmc/wave42_fused_copy_mature_scan_conc_pso.c": "96a978d210b218775e7bd376fc18523c79cfc5e836d9c4fcde008f0f232f7e6d",
     "dev/refactoring/modern-c/models/lean/Wave43ZeroDerefScanMatureFirstWbPrivateScanBitsAndOsModRefinement.lean": "d78e4cd4a54668b79f1456ae7cc115760bd3f633307a72f6ff631160d43532fa",
-    "dev/refactoring/modern-c/models/cbmc/wave43_zero_deref_scan_wb_private_bits_pso.c": "e3f2dd32226e351ce6acffc2db51c41a451a4e0cb0e3b30f5be03051d2702cd2"
+    "dev/refactoring/modern-c/models/cbmc/wave43_zero_deref_scan_wb_private_bits_pso.c": "e3f2dd32226e351ce6acffc2db51c41a451a4e0cb0e3b30f5be03051d2702cd2",
+    "dev/refactoring/modern-c/models/lean/Wave44MajorAwareRemsetBatchConcMajorMruRemarkResizeAndOsModRefinement.lean": "2d69ef2e745a855e9d1b864239eea438dd45962a6f1f1e1eb3ddc4a128d57161",
+    "dev/refactoring/modern-c/models/cbmc/wave44_major_remset_mru_remark_resize_pso.c": "87a776a7818f2aa049852e871ad9314cb2787a828b54a413ebe5fb65fe601614",
+    "dev/refactoring/modern-c/stage-review-wave37-44-papers-and-leverage.org": "db9ce9983062f2643c7d3b994b684c1df9e35a43d436603f751cfa4e579f3602"
   }
 }

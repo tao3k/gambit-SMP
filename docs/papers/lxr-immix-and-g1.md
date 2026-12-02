@@ -53,3 +53,14 @@ These are repository-owned analysis notes, not the papers' full text.
 - **Non-import boundaries**:
   - Do **not** adopt G1's dual SATB + XOR cross-region remset barrier (12.4% overhead) or Shenandoah/ZGC's LVB read barrier (severe LBO cycle tax and C-FFI incompatibility).
   - Do **not** assume LXR's Java 32 KiB block / 256 B line constants are optimal for Gambit's `msection` word geometry without native profiling.
+
+## 2024–2026 Systems Literature Extensions (Wave 44 Stage Review 2 Synthesis)
+
+- **OpenJDK JEP 475 (JDK 24, Late Barrier Expansion) & JEP 522 (JDK 26, G1 Two Card Tables)**:
+  - Late barrier expansion compresses JIT write-barrier sequences (`~50 -> ~12` insns) and enables compiler-level barrier elision on initializing stores to freshly allocated young objects before any safepoint.
+  - Two card tables completely decouple mutator card marks from concurrent refinement, eliminating card-table locks and store-load fences on mutator write barriers—directly validating Gambit's relaxed single-byte card store and motivating future `gsc` initializing-store barrier elision.
+- **MaPLe / MPL Disentangled Local Heaps (Westrick, Arora, & Acar — PLDI'20, ICFP'22, POPL'24)**:
+  - Fork-join subtrees allocate into disentangled per-task/per-core local heaps and collect them *independently without VM-wide STW barriers* whenever escape/entanglement bits remain clear, pointing to the next architectural leap beyond Gambit's existing `local-nursery.inc` and `try_local_young_still_gc`.
+- **Iris / iGPS / iRC11 / Cosmo (POPL'20) / Iris-Lean & Diaframe (2024–2025)**:
+  - View-based weak-memory concurrent separation logic (increasingly mechanized in Lean 4) provides the roadmap for upgrading our verification stack from abstract Lean 4 state-machine refinement + CBMC `--mm pso` toward ARMv8-exact weak-memory concurrency proofs and `#include`-shared production-C CBMC harnesses (see `dev/refactoring/modern-c/stage-review-wave37-44-papers-and-leverage.org`).
+

@@ -1227,7 +1227,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         heap_sec_src = (ROOT / "vendor/gambit/lib/_mem/heap-sections.inc").read_text()
         loc_nurs_src = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
         obj_alloc_src = (ROOT / "vendor/gambit/lib/_mem/object-allocation.inc").read_text()
-        os_time_c = (ROOT / "vendor/gambit/lib/os_time.c").read_text()
+        os_time_c = "\n".join(
+            [(ROOT / "vendor/gambit/lib/os_time.c").read_text()]
+            + [p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_os_time").glob("*.inc"))]
+        )
         os_time_h = (ROOT / "vendor/gambit/lib/os_time.h").read_text()
         setup_c = (ROOT / "vendor/gambit/lib/setup.c").read_text() + "\n" + "\n".join(
             p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_setup").glob("*.inc"))
@@ -2909,7 +2912,103 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w43["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w43["unifiedMulticoreMatrixAndStress"]["passed"], 256)
         self.assertEqual(w43["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 97)
+
+        os_base_orch_src = (ROOT / "vendor/gambit/lib/os_base.c").read_text()
+        self.assertIn("OS_BASE_SOURCES =", lib_mk_src)
+        for os_base_frag in (
+            "stdio-and-memory.inc",
+            "program-startup.inc",
+            "error-numbers.inc",
+            "error-formatting.inc",
+            "fp-intr-and-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_base/{os_base_frag}"', os_base_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_base" / os_base_frag).is_file())
+
+        os_time_orch_src = (ROOT / "vendor/gambit/lib/os_time.c").read_text()
+        self.assertIn("OS_TIME_SOURCES =", lib_mk_src)
+        for os_time_frag in (
+            "time-ops.inc",
+            "time-setup-and-process.inc",
+            "heartbeat-interrupt.inc",
+            "module-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_time/{os_time_frag}"', os_time_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_time" / os_time_frag).is_file())
+
+        main_orch_src = (ROOT / "vendor/gambit/lib/main.c").read_text()
+        self.assertIn("MAIN_SOURCES =", lib_mk_src)
+        for main_frag in (
+            "option-helpers.inc",
+            "main-entry.inc",
+        ):
+            self.assertIn(f'#include "_main/{main_frag}"', main_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_main" / main_frag).is_file())
+
+        w44 = receipt["verificationResults"]["wave44MajorAwareRemsetBatchConcMajorMruRemarkResizeAndOsMod"]
+        self.assertTrue((ROOT / w44["stageReview2Doc"]).is_file())
+        self.assertIn("stage-review-wave37-44-papers-and-leverage.org", blueprint)
+        lean_w44 = (ROOT / w44["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w44, re.M))
+        for thm in (
+            "p1_bitmap_black_skip_equiv",
+            "p1_monotonic_relaxed_bitmap_read_sound",
+            "batchCollect_eq_filterMap",
+            "p1_remset_batch_filter_exact_coverage",
+            "p1_remset_leaf_subtype_noop",
+            "p1_remset_census_bypass_exact",
+            "p2_major_mru2_cached_base_exact",
+            "p2_major_scan_subtype_partition_exact",
+            "p2_major_scan_hoisted_range_filter_sound",
+            "p2_remark_yield_preserves_quiescence_liveness",
+            "p3_explicit_contract_always_drops_active_young_and_spares",
+            "p3_auto_remark_preserves_active_young_and_avoids_thrash",
+            "p3_bounded_heap_always_clamped_and_no_spare",
+            "p4_os_base_os_time_main_line_conservation",
+            "p4_cumulative_modularized_lines_wave44",
+            "wave44_combined_invariant",
+        ):
+            self.assertRegex(lean_w44, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w44 = (ROOT / w44["cbmcWave44ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_SKIP_WHITE_MATURE_DURING_MAJOR",
+            "MUTANT_DROP_REMSET_FINAL_FLUSH",
+            "MUTANT_REMSET_SKIP_EVACUATING_MATURE",
+            "MUTANT_MAJOR_SCAN_SKIP_STILL_WHEN_NONZERO",
+            "MUTANT_REMARK_DEC_BEFORE_INBOX_PUSH",
+            "MUTANT_KEEP_ACTIVE_YOUNG_ON_EXPLICIT_GC",
+            "__CPROVER_ASYNC_1",
+        ):
+            self.assertIn(sym, cbmc_w44)
+            if sym.startswith("MUTANT_"):
+                self.assertIn(sym, blueprint)
+        self.assertEqual(w44["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w44["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w44["lean4UnboundedNProof"]["theoremsProved"], 16)
+        self.assertEqual(w44["lean4UnboundedNProof"]["cumulativeLean4Files"], 26)
+        self.assertEqual(w44["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 613)
+        self.assertEqual(w44["cbmcWave44ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w44["cbmcWave44ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w44["cbmcWave44ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w44["cbmcWave44PsoMutants"]["killed"], 6)
+        self.assertEqual(w44["losslessOsBaseOsTimeMainModularization"]["osBaseObjDisasmDiffBytes"], 0)
+        self.assertEqual(w44["losslessOsBaseOsTimeMainModularization"]["osTimeObjDisasmDiffBytes"], 0)
+        self.assertEqual(w44["losslessOsBaseOsTimeMainModularization"]["mainObjDisasmDiffBytes"], 0)
+        self.assertEqual(w44["losslessOsBaseOsTimeMainModularization"]["cumulativeModularizedRuntimeLines"], 99733)
+        self.assertEqual(w44["arm64AndSanitizerAudits"]["majorScanObjectQInsnsBefore"], 633)
+        self.assertEqual(w44["arm64AndSanitizerAudits"]["majorScanObjectQInsnsAfter"], 358)
+        self.assertEqual(w44["arm64AndSanitizerAudits"]["memNanosleepRelocsAfter"], 0)
+        self.assertEqual(w44["runtimeTsanQualification"]["passed"], 78)
+        self.assertEqual(w44["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w44["runtimeAsanUbsanQualification"]["passed"], 78)
+        self.assertEqual(w44["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w44["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w44["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w44["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 100)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
