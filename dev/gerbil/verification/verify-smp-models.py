@@ -1640,6 +1640,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m39_qnt = instantiate_model(tmp_dir, "compiler_graph_cas_cutoff", {"N_WORKERS": 2}, "m0")
     m40_qnt = instantiate_model(tmp_dir, "workspace_pkg_dag_and_exe_cas", {"N_WORKERS": 2, "CPU_CAP": 1}, "m0")
     m41_qnt = instantiate_model(tmp_dir, "cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": 2}, "m0")
+    m42_qnt = instantiate_model(tmp_dir, "exe_object_cas_and_readthrough_mirror", {"N_WORKERS": 2}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1715,6 +1716,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_MonorepoDaemonNoFlock",
             "initBug_RemoteEvictBreaksLocalLease",
         ]),
+        (m42_qnt, "M42_exe_object_cas_and_readthrough_mirror[tlc,w=2]", [
+            "initBug_ExeObjKeyIgnoresScmChange",
+            "initBug_ExeObjKeyIgnoresCompilerFlags",
+            "initBug_ExeObjNonAtomicPairPublish",
+            "initBug_ExeObjTempCleanupMutatesCache",
+            "initBug_ReadThroughSkipRemoteVerify",
+            "initBug_WriteThroughManifestBeforeBlobs",
+            "initBug_AutoDiscoverAcceptsCycle",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1740,6 +1750,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("compiler_graph_cas_cutoff", {"N_WORKERS": oversub_n}, f"M39_compiler_cas_cutoff[{sim.label},w={oversub_n},{tag_k}]", 120),
         ("workspace_pkg_dag_and_exe_cas", {"N_WORKERS": oversub_n, "CPU_CAP": 6}, f"M40_workspace_pkg_exe_cas[{sim.label},w={oversub_n},cpu=6,{tag_k}]", 140),
         ("cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": oversub_n}, f"M41_cas_sync_monorepo[{sim.label},w={oversub_n},{tag_k}]", 140),
+        ("exe_object_cas_and_readthrough_mirror", {"N_WORKERS": oversub_n}, f"M42_exe_obj_readthrough[{sim.label},w={oversub_n},{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):
@@ -1846,8 +1857,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (9 * args.samples) // 1000
-            print(f"ALL_9_BUILD_TEST_MODELS_55_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (10 * args.samples) // 1000
+            print(f"ALL_10_BUILD_TEST_MODELS_62_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

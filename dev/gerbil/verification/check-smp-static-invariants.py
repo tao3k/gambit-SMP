@@ -474,6 +474,38 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ab] missing required Model-41 Monorepo Daemon construct `{req}`"
                 )
 
+    # Rule 3ac: Model 42 (exe_object_cas_and_readthrough_mirror.qnt) binding:
+    #   - driver.ss must expose the stage0-safe `exe-obj-cache:` callback hook in compile-exe;
+    #   - compiler-graph.ss must provide `cg-make-exe-obj-cache-hook` with direct .scm hashing
+    #     and atomic (.c, .o) CAS pair commit;
+    #   - cas.ss must provide transparent read-through (`remote-store`) and write-through
+    #     (`write-through?`) mirror support verified via zero-trust SHA-256;
+    #   - workspace.ss must expose zero-config `workspace-discover-packages` &
+    #     `open-discovered-workspace` validated via Kahn's cycle check.
+    if rel_path == "gerbil/compiler/driver.ss":
+        if "exe-obj-cache:" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ac] missing required Model-42 `exe-obj-cache:` hook"
+            )
+    if rel_path == "std/make/compiler-graph.ss":
+        for req in ("cg-make-exe-obj-cache-hook", "exe-obj-cache:", "read-file-u8vector"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ac] missing required Model-42 per-object exe CAS construct `{req}`"
+                )
+    if rel_path == "std/make/cas.ss":
+        for req in ("remote-store", "write-through?", "cas-lookup-manifest-local", "remote-hits:"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ac] missing required Model-42 read-through/write-through CAS construct `{req}`"
+                )
+    if rel_path == "std/make/workspace.ss":
+        for req in ("workspace-discover-packages", "open-discovered-workspace", "wg-parse-build-script-static"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ac] missing required Model-42 auto-discovery construct `{req}`"
+                )
+
     return errors
 
 
