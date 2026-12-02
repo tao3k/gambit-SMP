@@ -380,6 +380,24 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"inside `MemoEngine-mx` (resolve/create entry before acquiring MemoEngine-mx)"
                 )
 
+    # Rule 3w (M2 CAS & Broker Static Model-35/36 Binding):
+    #   - std/make/cas.ss must use sharded tables (+cas-shards+), atomic tmp+rename,
+    #     read-only chmod (0444/0555), clonefile/hardlink materialization, and active-leases GC guard.
+    #   - std/make/broker.ss must build on native :std/sync/semaphore + :std/os/process,
+    #     enforce exact-once CAS lease release, and expose broker-memo-hooks capacity delegation.
+    if rel_path == "std/make/cas.ss":
+        for req in ("+cas-shards+", "ffi_cas_clonefile", "ffi_cas_link", "ffi_cas_chmod", "active-leases", "rename-file"):
+            if req not in text:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3w] missing required Model-35 CAS construct `{req}`"
+                )
+    if rel_path == "std/make/broker.ss":
+        for req in ("make-semaphore", "semaphore-acquire!", "semaphore-release!", "start-process!", "broker-memo-hooks", "atomic-fxbox-compare-and-swap!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3w] missing required Model-36 Broker construct `{req}`"
+                )
+
     return errors
 
 
