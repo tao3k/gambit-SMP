@@ -1961,3 +1961,43 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =226-promote-mshot=: CPU *=740.0 -> 690.3 ns/op (1.07x, 6/7 wins)=*; =eff-deep-handler= *=1.05x (6/7)=*; =226-call1cc= *=1.03x (6/7)=*; =smp12-tail-cap= *=1.03x (5/7)=*; =226-1shot-comp= *=1.02x (6/7)=*; =eff-tail-handler= *=1.01x (5/7)=*.
   - Matched 1-second macOS =sample= verification: =##call-with-values= *=30/26/10 -> 0=* (*-100%*), =%mc-return-vals= *=57/43/35/33 -> 0=* (*-100%*), =%invoke-noncomp-thunk= *=126 -> 0=* (=return-to-1shot=) and *=118 -> 0=* (=call-in-1shot-noncomp=), =%invoke-composable-thunk= *=31 -> 0=*, =%mc-rebase-cont-denv= *=20 -> 0=*, =%mc-diff-list= *=17 -> 0=*.
 - *Next-Milestone Priority (Program P38)*: Investigate eliminating =%rebind-noncomp-pframe= frame-clone allocations (=25--33= samples on =call/1cc= / =return-to-1shot= / =call-in-1shot=) when the active prompt frame is already single-owner or =eh-scope= already holds the outer handler, and evaluate inline =%mc-frame-type= allocation inside =(srfi 226)= itself plus =%make-one-shot-closure= single-slot cell capture.
+
+* Section 147: Program P38 (Stage M86 / Phase C139) — Zero-Clone Same-Trampoline =%rebind-noncomp-pframe= Elision, Sparse DRF-0/SATB =%osc-clear-consumed!=, & Inline SRFI-226 Extraction/Freeze Macros
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Post-P37 =sample= profiles and compiled =226.c= GVM jump counts on P37 HEAD (=e089f868=) identified five concrete bottlenecks inside =lib/srfi/226/=:
+  1. =%rebind-noncomp-pframe= (=33= samples in =return-to-1shot=, =25= samples in =call-in-1shot-noncomp=) unconditionally cloned a fresh 9-slot =%mc-frame=, allocated a new =cons= cell, and wrote into mature =%tc-state.mc= (triggering =___gc_write_barrier_slow_val=) on every non-composable continuation invocation — even when =sub-k='s active exception handler =sub-eh= was already =eq?= to the active prompt's trampoline (or enclosing trampoline for nested =eh-scope = #f= prompts).
+  2. =%osc-clear-consumed!= in =state.scm= unconditionally issued five consecutive ARM64 =__ATOMIC_RELEASE= (=stlr=) store-release barriers on =f[3/4/5/7/9]= even though 4 of the 5 slots (=prefix=, =marks=, =handlers=, =denv-delta=) are already ='()= / =#f= on 99.9% of one-shot invocations, contributing heavily to =%call-in-one-shot-cell-fast= (=98= samples) and =%invoke-one-shot-cell= (=61= samples).
+  3. =%extract-one-shot-cell= / =%extract-any-cont-cell= emitted =20= out-of-line GVM jumps in =226.c=, and =%freeze-mc-frame!= emitted =7= out-of-line jumps; capture sites also called varargs =%make-one-shot-cell= instead of direct 9-arg =%make-one-shot-cell-9=.
+  4. =call-with-composable-continuation=, =call-with-non-composable-continuation=, and =call-with-one-shot-composable-continuation= called =%mc-relativize-prefix-denv= and =%mc-pack-denv-delta= even when =prefix= was ='()=.
+  5. Promoted =MULTISHOT_COW= composable invocations in =%invoke-one-shot-cell= hopped through 5-arg =%invoke-composable-cell= (=17= samples in =promote-mshot=) instead of directly capturing =%composable-replay-1!=.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/srfi226_zero_clone_rebind_and_sparse_osc_clear_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=AllInvariants= covering =InvRebindUnwindTargetExact=, =InvConsumedZeroPinning=, =InvPromotedPreservesSubK=, =InvSatbNeverMissed=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Srfi226ZeroCloneRebindSparseOscClearProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 4 theorems (=rebind_fast_top_unwind_exact=, =rebind_fast_nested_unwind_exact=, =sparse_clear_equiv_full_clear=, =empty_prefix_pack_delta_identity=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/srfi226_zero_clone_rebind_and_sparse_osc_clear_pso.c=): *VERIFICATION SUCCESSFUL (0 of 28 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT=1..6=: cross-trampoline top rebind elision, cross-trampoline nested ='replay= elision, non-trampoline user EH misclassified as trampoline, skipped clear of non-empty =prefix=, skipped SATB write barrier on non-empty =marks=, and skipped =sub-k= clearing).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P37 vs P38 ABBA Results
+
+- *Modified Files in =lib/srfi/226/=* (4 files, =+269 / -93=, net =+176= LOC including =+82= LOC of targeted same-trampoline & cross-trampoline unwind tests):
+  - =_internal#.scm=: added compile-time inline macros =%rebind-noncomp-pframe-for-cont= (zero-clone elision when =sub-eh == orig-scope= on top-level scoped prompts or =orig-scope == #f= & =sub-eh == cur-eh= is a trampoline on nested prompts, falling back to =%rebind-noncomp-pframe= otherwise), =%freeze-mc-frame-fast!=, =%extract-one-shot-cell-fast=, and =%extract-any-cont-cell-fast=.
+  - =state.scm=: updated =%osc-clear-consumed!= to always release-store =f[3]= (=sub-k=) to =#f= while skipping redundant =__ATOMIC_RELEASE= stores and SATB write barriers on =f[4/5/7/9]= whenever already ='()= / =#f= (preserving 100% DRF-0 and SATB soundness on both C and JS targets).
+  - =cont.scm=: switched =%commit-noncomp-oneshot-fast-1!=, =%commit-noncomp-and-return!=, =%commit-noncomp-thunk-fast!=, and =%invoke-noncomp-thunk= to =%rebind-noncomp-pframe-for-cont= (skipping =%st-mc-set!= mature write barriers when =bound-pframe == cur-pframe=); switched capture sites to direct 9-arg =%make-one-shot-cell-9=, =%freeze-mc-frame-fast!=, and empty-prefix =denv-delta= bypass; switched public inspectors and =call-in-*= / =return-to*= entry points to inline =%extract-*-fast=; dispatched 0/1-arg promoted =MULTISHOT_COW= composable calls in =%invoke-one-shot-cell= directly to =##continuation-capture %composable-replay-1!=.
+  - =test/unwind-and-marks.scm=: added 4 targeted same-trampoline & cross-trampoline top-level and nested-prompt =call/1cc= exception-unwind tests verifying exact outer catcher routing and prompt teardown.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=ERR_WARN_226=0=* (both =@C= and =@js= =226.o1= verified); =JUMPS_FREEZE= *=7 -> 2=*, =JUMPS_EXTRACT= *=20 -> 5=*; =HYGIENE_ERRORS=0=.
+  - =(srfi 226)=: =p=1= *500/500*, =p=4= *500/500*, *10/10 consecutive =p=12= 508/508*.
+  - Cross-library suites: =(gambit effect)= =p=12= *718/718*, =(gambit fiber)= =p=12= *3776/3776*, =(gambit concurrent)= =p=4= *79/79*, =(srfi 230)= =p=4= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Gate G6 Interleaved P37 vs P38 ABBA Benchmarks (N=7 median, compiled =p=1= & =p=12=, CPU + Wall)*:
+  - =call-in-1shot-nc=: CPU *=450.9 -> 385.2 ns/op (1.17x, -14.6%, 7/7 wins; cumulative 1.59x vs P36)=*; Wall *=1211.2 -> 900.8 ns/op (1.34x, 7/7 wins)=*.
+  - =call1cc=: CPU *=422.6 -> 367.6 ns/op (1.15x, -13.0%, 7/7 wins)=*; Wall *=921.8 -> 848.7 ns/op (1.09x)=*.
+  - =smp12-return-to-1s= (12 threads): CPU *=696.8 -> 626.4 ns/op (1.11x, 7/7 wins; cumulative 1.40x vs P36)=*; Wall *=291.6 -> 233.7 ns/op (1.25x, 7/7 wins)=*.
+  - =noncomp-mshot=: CPU *=456.7 -> 411.4 ns/op (1.11x, 6/7 wins)=*; Wall *=1104.6 -> 852.5 ns/op (1.30x)=*.
+  - =return-to-1shot=: CPU *=405.5 -> 370.8 ns/op (1.09x, 7/7 wins; cumulative 1.39x vs P36)=*; Wall *=855.9 -> 823.7 ns/op (1.04x)=*.
+  - =smp12-call1cc= (12 threads): CPU *=704.6 -> 649.4 ns/op (1.08x, 7/7 wins)=*; Wall *=240.9 -> 201.7 ns/op (1.19x, 7/7 wins)=*.
+  - =nested-call1cc=: CPU *=378.4 -> 354.6 ns/op (1.07x, 7/7 wins)=*; Wall *=776.2 -> 698.3 ns/op (1.11x)=*.
+  - =call-in-1shot-c=: CPU *=531.6 -> 504.0 ns/op (1.05x, 7/7 wins)=*; =promote-mshot= *=1.04x CPU (7/7) / 1.18x Wall (6/7)=*; =1shot-comp= *=1.01x (5/7)=*; =mshot-comp= *=0.98x CPU / 1.10x Wall=*.
+  - Matched 1-second macOS =sample= on =call-in-1shot-nc=: =%rebind-noncomp-pframe= *=25 -> 0=* (*-100%*), =%call-in-one-shot-cell-fast= *=98 -> 76 (-22.4%)=*, =%commit-noncomp-thunk-fast!= *=48 -> 37 (-22.9%)=*.
+- *Next-Milestone Priority (Program P39)*: Profile remaining GC write-barrier & stack-capture overhead in =lib/srfi/226/= and =lib/gambit/fiber/= (specifically =%prompt-cont-scoped!=, =%capture-1cc-noncomp-fast!=, and fiber-integrated effect/mark propagation under 12-core SMP workloads).
