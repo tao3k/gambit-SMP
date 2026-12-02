@@ -1480,3 +1480,49 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
 
 
 
+
+* Section 135: Program P26 / Stage M74 / Phase C127 — Driver-Sleeping-Gated Decoupled I/O Harvest, Pre-Block Green-Thread Yield & Full-Library 48/48 No-Dangling-Break-Link Hardening
+
+** Gate G1 Hardware Diagnosis (Runtime Synced to =origin/modern-c@ac53c515=)
+
+1. *Single-Core & Shared-Processor =ht_async_tcp_stream= Starvation (=50.6%= Wall Time in =kevent(2ms)=)*:
+   - macOS =sample(1)= profiling on =ht_async_tcp_stream= (=w=1=) revealed =202 / 399= samples (=50.6%=) asleep in =fiber_io_reactor_wait_owned -> kevent(2ms)=, while Rust Tokio spent only =8= samples in =kevent= and a raw single-thread C =kqueue= baseline finished 8 streams x 2 MiB in =7.7-9.2ms= (=2,172 MB/s=, =31us= in =kevent=).
+   - Phase-timestamp instrumentation proved that Gambit's actual 16 MiB TCP transfer completed in *=8.90ms=* (matching Tokio), but =fiber-runtime-block-on= stalled for *=+8.2 to +12.8ms=* AFTER the root fiber called =%ep-wake-all!=: because =%io-park-and-poll-driver!= entered =___BEGIN_BLOCKING_FFI -> kevent(2ms)= without calling =(thread-yield!)= (unlike the non-I/O parker path in =scheduler.scm=), the carrier looped through 4--6 blocking =kevent(2ms)= timeouts starving =T_main= on the shared VM processor until Gambit's heartbeat preemption timer fired. Running the exact same 1-worker test on =-:p2= eliminated the gap immediately (=lclose 9,133us -> done 9,286us=).
+2. *Darwin Kernel =kqlock= Contention on =ht_async_pipe_pingpong= (=1,879= vs Tokio =132= =kevent= Samples)*:
+   - Side-by-side =sample(1)= on =ht_async_pipe_pingpong= (=w=12=) showed Gambit spending =1,879= samples in =kevent= (=14.2x= Tokio's =132=), predominantly in =fiber_io_poll_one_shard_nowait= firing =kevent(0)= on shards where a blocking driver was ALREADY asleep inside =kevent(2ms)= (=driver_sleeping == 1=), contending with =write()= and =read()= on Darwin's per-kqueue spinlock and driving $C_{\mathrm{op}}$ up to =67.1 us/op=.
+3. *Full-Library Continuation-Capture Audit*:
+   - Exhaustive AST/grep audit of every =##continuation-capture= site in =(gambit fiber)= identified all *36 remaining unhardened parkers* across 9 files (=barriers.scm=, =channel.scm=, =joinset.scm=, =locks.scm=, =oneshot.scm=, =pubsub.scm=, =select.scm=, =task.scm=, =unbounded.scm=) alongside the 12 hot-path parkers hardened in P25 (=48= total).
+
+** Architecture & Implementation (13 Owned Fiber Files)
+
+1. *Driver-Sleeping-Gated Decoupled =nowait= Harvest* (=io/c-driver.scm=, =io/c-ffi.scm=):
+   - Gated =fiber_io_poll_one_shard_nowait= and =%io-c-driver-free?= on =sh->driver_sleeping == 0u= while keeping =nowait_locked= decoupled from =driver_locked= so active carriers skip redundant =kevent(0)= calls while a blocking driver is asleep in the kernel, yet still harvest immediately during =___END_BLOCKING_FFI= / Scheme dispatch (=driver_locked == 1 && driver_sleeping == 0=). Preserved =saw_wake= =EVFILT_USER=/=wake_r= wake-forwarding for the narrow PSO entry race.
+2. *Pre-Block Green-Thread Yield & Deduplicated Idle Yield* (=io/reactor.scm=, =scheduler.scm=):
+   - Added =(thread-yield!)= + work/quiescence re-check at the entry of =%io-park-and-poll-driver!= strictly BEFORE acquiring =driver_locked=, and guarded the fallback =(thread-yield!)= in =scheduler.scm= with =(if (not ior) (thread-yield!))= to eliminate double-yielding on idle carriers.
+3. *Complete 48/48 Full-Library No-Dangling-Break-Link Hardening* (=barriers.scm=, =channel.scm=, =joinset.scm=, =locks.scm=, =oneshot.scm=, =pubsub.scm=, =select.scm=, =task.scm=, =unbounded.scm=):
+   - Hardened all 34 slow-path parkers with Protocol A (graft onto =sched-k= BEFORE publishing =raw-k=, packing extra arguments so every =##continuation-graft-no-winding= call strictly satisfies arity =<= 5= to avoid the =gsc= >5-arg jump-omission bug).
+   - Hardened the 2 remaining hot C-path parkers (=%send-recv-direct-cont!= in =channel.scm= and =%select-ch4-fast-park-cont!= in =select.scm=) with Protocol B (=(##declare (not interrupts-enabled))= with zero =___POLL= between publication and inline jump or =<= 5=-arg no-poll graft onto =sched-k=).
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked Before Code Edits)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_driver_sleep_gated_nowait_and_preblock_yield_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=688ms=, =invAll= covering =invDisjointOwners=, =invAtMostOnceResume=, =invShutdownWakePreserved=, =invNoMainStarvation=, =invNoLockAcrossYield=, =invNoDanglingBreakLink=, =invGraftAritySafe=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberDriverSleepGatedNowaitPreblockYieldProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 6 machine-checked theorems (=sleep_gates_nowait=, =decoupled_progress_after_wake=, =narrow_race_wake_forward=, =preblock_yield_prevents_starvation=, =full_library_no_dangling_break_link=, =library_parker_coverage=).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_driver_sleep_gated_nowait_and_preblock_yield_pso.c=): *VERIFICATION SUCCESSFUL (0 of 12 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT_1..6=).
+
+** Verification & Scientific v2 Evidence (Runtime =modern-c@ac53c515=, Host Load 5.21 -> 5.42, N=3 ABBA Pairs)
+
+- *Gates G4--G5*: Static audit *=SAFE_PARKERS=48, UNSAFE_PARKERS=0, GRAFT_ARITY_GT5=0, HYGIENE_ERRORS=0=*; Official =make -C lib/gambit/fiber clean-modules modules= C + JS *=0 warnings=*; Symbol-Closure Gate *=376 exports checked, UNBOUND_COUNT=0=*; =p26_targeted= (=p=1,4,12= — 6 back-to-back =p=1= TCP streams in =2.76ms= total!), =fiber/test/test.scm= (=p=1,4,12= + 5x =p=12= stress), =srfi/226=, =gambit/concurrent=, =gambit/effect=, =srfi/230= *100% PASS*; *=Q_SLO= 50x consecutive 50k/100k stress = 50/50 PASS (0 errors, 0 hangs)*.
+- *Controlled Same-Load Round-Robin Cross-Validation (=P25@9351f68e vs P26 vs Tokio=, =modern-c@ac53c515=, =N=3=, load =5.81 -> 5.75=)*:
+  - *=ht_async_tcp_stream= (=w=1=)*: =948.9 -> 2,248.1 MB/s= (*2.37x causal speedup over P25!*, =0.37x -> 0.87x= Tokio).
+  - *=ht_async_tcp_stream= (=w=12=)*: =2,135 -> 2,199 MB/s= (*1.03x*), CPU *=0.0148 -> 0.0130s (-12.2%)*, P99 *=6,527 -> 6,297us*.
+  - *=ht_async_pipe_pingpong= (=w=12=)*: =159.4k -> 160.5k ops/s= (*1.01x*), P99 *=140 -> 137us*, CPU *=0.7207 -> 0.6783s (-5.9%)*.
+  - *=ht_async_unix_echo= (=w=12=)*: =167.0k -> 170.6k ops/s= (*1.02x*), P99 *=457 -> 450us*, CPU *=0.9754 -> 0.9464s (-3.0%)*.
+- *Full 18-Workload + 4TS + Scaling + =Q_SLO= Scientific v2 Matrix (=/tmp/p26_postopt_final.json=, load =5.21 -> 5.42=, 0 timeouts)*:
+  - *Overall Geomean = =1.091x=* (up from =1.005x= in P25, *+8.6%, all-time high!*); *Async I/O Geomean = =0.881x=* (up from =0.832x=, *+5.9%, all-time high!*); *Scheduler Geomean = =0.996x=*; *Sync Geomean = =2.705x=*.
+  - *P99 <= 1.25x Compliance*: *11/18 (61.1%)* (up from =10/18 = 55.6%= in P25, *all-time high!*); *Win Share*: *6/18 (33.3%)*; *Dual-Compliance (<=1.00x / <=1.25x)*: *3/18 (16.7%) / 5/18 (27.8%)*.
+  - *Async I/O Standouts*: =ht_async_tcp_stream= (=p=1= *=2,462 MB/s = 0.97x Tokio=* with P99 *=5,505us=* beating Tokio =6,011us=, up from =0.29x= in P25!; =p=12= *=5,311 MB/s = 0.91x Tokio=*, P99 *=1.03x=*, $C_{\mathrm{op}}$ *=801 vs 895 ms/GiB=*), =ht_async_tcp_fanout_128= (*=0.97x=* up from =0.76x=), =ht_async_tcp_select_mux= (*=1.00x=*, P99 *=0.50x=* = 2.0x lower P99 than Tokio!), =ht_async_tcp_echo= (*=0.91x=* up from =0.81x=, P99 *=1.77x=* down from =2.35x=), =ht_async_buf_lines= (*=0.93x=*, P99 *=1.12x=*), =ht_async_bidir_copy= (*=0.91x=*, P99 *=0.98x=* beating Tokio, $C_{\mathrm{op}}$ *=2,506 vs 3,115 ms/GiB = -19.6%=*), =ht_async_pipe_pingpong= ($C_{\mathrm{op}}$ *=59.0 vs 67.1 us/op = -12.1%=*), =ht_async_unix_echo= (*=p=4: 382,233 ops/s = 1.16x Tokio!=*, =p=12= $C_{\mathrm{op}}$ *=59.2 vs 67.4 us/op = -12.2%=*).
+  - *Open-Loop =Q_SLO= Breakthrough (Beats Tokio P99 at BOTH 20k and 50k rps!)*:
+    - =20k rps=: achieved =19,874 rps=, *G P50 =57.0us= vs R =1,002.9us= (17.6x lower!)*, *G P99 =294.0us= vs R =2,342.6us= (0.13x — 8.0x lower P99 than Tokio!)*.
+    - =50k rps=: achieved =49,493 rps=, *G P50 =63.0us= vs R =903.1us= (14.3x lower!)*, *G P99 =939.0us= vs R =1,941.8us= (0.43x — 2.3x lower P99 than Tokio, down from 2,004us in P25!)*, G Max =1,595us= vs R =2,330us=.
+    - =100k rps=: achieved =99,075 rps=, *G P50 =255.0us= vs R =818.9us= (3.21x lower!)*.
+- *Next-Milestone Priority (Program P27)*: (1) Attack the remaining 12-core =kqueue= & cross-core continuation-migration bottleneck exposed by =ht_async_unix_echo= (=p=4: 1.16x Tokio= dropping to =p=12: 0.69x=, $C_{\mathrm{op}}$ =59.2 vs 15.9 us/op=) and =ht_async_pipe_pingpong= (=0.62x=, $C_{\mathrm{op}}$ =59.0 vs 8.1 us/op=), where 10+ active carriers still poll =kevent(0)= while =driver_sleeping == 0= and cross-core stealing contends on =lock_source_stack_frame= — explore single-driver / rate-limited =nowait= polling + FD-to-carrier lane affinity; (2) Attack =ht_fiber_fanout_100k= P99 (=3.91x=) and =ht_select_4ch_fanin= P99 (=5.24x=) to convert throughput leads into strict dual-compliance wins.
