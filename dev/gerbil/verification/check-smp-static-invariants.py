@@ -449,10 +449,29 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3aa] missing required Model-40 WorkspaceGraph construct `{req}`"
                 )
     if rel_path == "std/make/compiler-graph.ss":
-        for req in ("compiler-graph-build-exes!", "compiler-graph-pkg-digests", "compile-exe", "broker-with-credit"):
+        for req in ("compiler-graph-build-exes!", "compiler-graph-pkg-digests", "compile-exe", "broker-with-credit", "execute-pending-compile-jobs!", "abort-pending-compile-jobs!"):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3aa] missing required Model-40 Executable CAS construct `{req}`"
+                    f"src/{rel_path}: [Rule 3aa/3ab] missing required Model-40/41 Executable CAS construct `{req}`"
+                )
+
+    # Rule 3ab (M7 Zero-Trust Remote CAS Sync & Monorepo Multi-Root Daemon Model-41 Binding):
+    #   - std/make/cas.ss must provide verified remote sync (`cas-sync-push!`, `cas-sync-pull!`,
+    #     `cas-copy-verified-blob!`, `cas-transfer-manifest!`) verifying SHA-256 on every pulled blob
+    #     before publishing manifests atomically last.
+    #   - std/make/daemon.ss must support multi-package `workspace-graph` attachment watching all
+    #     package roots (`workspace-graph-package-roots`) under one exclusive flock.
+    if rel_path == "std/make/cas.ss":
+        for req in ("cas-list-manifests", "cas-copy-verified-blob!", "cas-transfer-manifest!", "cas-sync-push!", "cas-sync-pull!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ab] missing required Model-41 Remote CAS Sync construct `{req}`"
+                )
+    if rel_path == "std/make/daemon.ss":
+        for req in ("workspace-graph-package-roots", "workspace-graph-build!", "workspace-graph-advance-epoch!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ab] missing required Model-41 Monorepo Daemon construct `{req}`"
                 )
 
     return errors
