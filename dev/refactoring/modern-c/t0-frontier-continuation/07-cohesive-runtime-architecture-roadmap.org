@@ -2102,3 +2102,50 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =with-flocal-1w=: CPU *=0.2235 -> 0.1971s (1.13x, 7/7 wins)=*; Wall *=0.5995 -> 0.5885s (1.02x, 4/7 wins)=*.
   - =spawn-prompt-4w=: Wall *=0.1249 -> 0.0540s (2.31x, 5/7 wins)=*; CPU *=0.1249 -> 0.1350s (0.92x, 3/7)=*.
 - *Next-Milestone Priority (Program P41)*: Apply the same zero-convoy Dekker waiter queue + fused single-C fast paths to =fiber-watch-changed!= / =fiber-watch-wait-for!= under multi-subscriber SMP fan-out, and profile =fiber-oneshot=, =fiber-notify=, =fiber-unbounded-channel=, =fiber-join-set=, and =fiber-pool= under 12-core SMP contention.
+
+* Section 150: Program P41 (Stage M89 / Phase C142) — Zero-Convoy Dekker =fiber-watch= Waiter Queue, Fused =fiber-watch-send-replace!=, Wait-Free LSE =ldaddal= =fiber-unbounded-channel= Admission, & Lock-Free Packed =fiber-pool=
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Baseline 15-workload profiling across remaining =(gambit fiber)= primitives on P40 HEAD (=4b24368e=) exposed three major multi-core SMP bottlenecks:
+  1. =fiber-watch= multi-subscriber fan-out (=watch-fanout8-12w= =5047 ns/op=, =watch-waitfor8-12w= =9005 ns/op=): =fiber-watch-changed!= and =%fwatch-wait-next-deadline!= (backing =fiber-watch-wait-for!=) still parked under =with-fiber-mutex= + =fiber-condvar-wait!=, forcing all waking subscribers to re-acquire the writer mutex =w.mtx= and causing the same producer-subscriber mutex convoy eliminated from =fiber-broadcast= in Program P40; meanwhile =fiber-watch-send-replace!= still expanded multiple intermediate =___group_demand_enter= blocks and mutable boxes.
+  2. =fiber-unbounded-channel= MPSC contention (=unbounded-mpsc-12w= =5315 ns/op CPU / 888 ns/op Wall=): 8 concurrent producers hammered a Scheme CAS loop (=%uch-admit-send!=) on =ch.state= with zero backoff, failing repeatedly under contention while the consumer parked on =rx-lock= without a bounded SMP idle micro-spin.
+  3. =fiber-pool= submission & worker dispatch (=pool-12w= =9935 ns/op CPU / 3695 ns/op Wall=): every =fiber-pool-submit!= / =try-submit!= acquired a global spinlock =%fpool-lock=, allocated a heap box =open?=, and wrapped even non-blocking sends in 2 =with-finally= closures, while each pool worker allocated 2 closures + 2 boxes (=ok?=, =out=) per job around =with-exception-catcher=.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_p41_watch_dekker_unbounded_ldadd_pool_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=inv_all= covering =inv_watch_sel_cnt=, =inv_watch_no_lost_wake=, =inv_watch_close_drain=, =inv_uch_conservation=, =inv_uch_no_premature_eof=, =inv_pool_conservation=, =inv_pool_safe_qch_close=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberP41WatchDekkerUnboundedLdaddPoolProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 14 theorems (=watch_sel_register_preserves=, =watch_wait_park_preserves=, =watch_wait_unlink_preserves=, =watch_wake_all_preserves=, =watch_dekker_no_lost_wake=, =watch_close_never_hides_unseen_update=, =uch_pack_closed_bit=, =uch_pack_len_shift=, =uch_ldadd4_preserves_flags=, =uch_ldadd4_rollback_preserves_state=, =uch_rollback_wake_trigger=, =pool_ldadd2_preserves_closed=, =pool_close_drain_no_admission=, =sentinel_err_wrap_exact=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/fiber_p41_watch_dekker_unbounded_ldadd_pool_pso.c=): *VERIFICATION SUCCESSFUL (0 of 13 failed, =--mm pso=)* + *7/7 targeted negative mutants caught (rc=10)* (=MUTANT=1..7=: omitted Dekker =seq_cst= fence in =fiber-watch= parker under PSO, stale snapshot published after =w.state= under PSO, skipped post-close =snap= re-read dropping unseen update before EOF, =fiber-unbounded-channel= =ldadd= skipping closed-bit check, omitted =sub(4)= rollback leaking =len > 0=, =fiber-pool= =ldadd(+2)= skipping closed-bit rollback leaking =pending > 0=, and =fiber-pool-close!= closing =qch= before =pending= drains to 0).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P40 vs P41 ABBA Results
+
+- *Modified Files (=lib/gambit/fiber/= — 5 files; =joinset.scm= kept unchanged after ABBA showed mixed 1-worker variance)*:
+  - =_internal#.scm=: exported new watch Dekker/replace helpers, unbounded =ldaddal=/spin helpers, and packed =fiber-pool= helpers.
+  - =pubsub.scm=:
+    - Added lock-free fiber waiter list =wait-q= (slot 9, sharing =sel-lock=/=sel-cnt= with exact invariant =sel-cnt == |sel-rx| + |wait-q|=) to =fiber-watch=.
+    - Added bounded SMP idle micro-spin =%fwatch-spin-wait-c!= and zero-closure Dekker fiber parkers (=%fwatch-park-on-sched!=, =%fwatch-park-timeout-on-sched!=, =%fwatch-unlink-waiter!=) woken outside =w.mtx= by =%fwatch-wake-selects!=, powering both =fiber-watch-changed!= and =%fwatch-wait-next-deadline!= (=fiber-watch-wait-for!=) on fiber workers while retaining =w.cv= for non-fiber OS threads.
+    - Added fused single-C uncontended =%fwatch-send-replace-fast-c!= for =fiber-watch-send-replace!= (reversing a preliminary Scheme-side =0.52x= split-block regression to a =1.29x 7/7= win).
+  - =unbounded.scm=:
+    - Replaced Scheme CAS loops with single-instruction LSE =ldaddal= (=%uch-admit-send-fast-c!=, =%uch-admit-send-n-fast-c!=) + closed-bit rollback (=fetch_sub= waking receivers if rollback drops =len 1 -> 0=).
+    - Added bounded SMP idle micro-spin =%uch-spin-wait-c!= before parking in both =fiber-unbounded-recv!= and =fiber-unbounded-recv-batch!=.
+  - =pool.scm=:
+    - Replaced =(lock, closed, pending)= with a single 128B-padded packed atomic =state = (pending << 1) | closed= with lock-free =ldaddal= admission (=%fpool-admit-c!=) and CAS-winner drain in =fiber-pool-close!=.
+    - Added zero-=with-finally= non-blocking fast path (=fiber-try-send!= first, =%with-finally-1= fallback only when queue full) in =fiber-pool-submit!= / =submit-timeout!=, direct zero-=with-finally= in =fiber-pool-try-submit!=, and zero-closure static sentinel =%fpool-err-wrap= in the pool worker loop.
+  - =test/cancel-and-locals.scm=: added 3 SMP stress & isolation suites (+23 assertions) covering 8-subscriber =fiber-watch= Dekker fan-out/wait-for/timeout-unlink/close-drain, 20-round concurrent =unbounded-send!= vs =close!= =ldadd= rollback, and 10-round concurrent =fiber-pool-submit!= vs =close!= + sentinel error-tag isolation.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=BUILD_P41_ERR_WARN=0=* (both =@C/fiber.o1= and =@js/fiber.o1= verified); =UNBOUND=0=; =HYGIENE_ERRORS=0=.
+  - =(gambit fiber)=: =p=1= *3865/3865*, =p=4= *3865/3865*, *5/5 consecutive =p=12= ALL PASSED* (=3862--3865= tests each).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=4= *79/79*, =(srfi 230)= =p=4= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+  - Scientific v2 (=gambit_fiber_bench.o1=, =p=12=): zero regressions across all 20 workloads (=lexa_cap_tail= =252.6M ops/s=, =ht_sem_fast= =247.8M ops/s=, =ht_generator_stream_batch16= =112.7M ops/s=, =ht_select_4ch_fanin= =32.1M ops/s=, =ht_effect_pingpong= =12.8M ops/s=).
+- *Gate G6 Interleaved P40 vs P41 ABBA Benchmarks (N=7 median, compiled =p=12=, CPU + Wall)*:
+  - =watch-waitfor8-12w= (1 prod + 8 =wait-for!= subs, 100k updates): CPU *=0.5957 -> 0.0999s (5.96x, 7/7 wins)=*; Wall *=0.6884 -> 0.0227s (30.30x, 7/7 wins)=*.
+  - =watch-fanout8-12w= (1 prod + 8 =changed!= subs, 100k updates): CPU *=0.5567 -> 0.1401s (3.97x, 7/7 wins)=*; Wall *=0.6101 -> 0.0289s (21.10x, 7/7 wins)=*.
+  - =unbounded-mpsc-12w= (8 prods -> 1 cons, 320k msgs): CPU *=0.4518 -> 0.1936s (2.33x, 7/7 wins)=*; Wall *=0.0815 -> 0.0465s (1.75x, 7/7 wins)=*.
+  - =watch-replace-1w= (2M ops): CPU *=0.0548 -> 0.0424s (1.29x, 7/7 wins)=*; Wall *=0.0538 -> 0.0418s (1.29x, 7/7 wins)=*.
+  - =unbounded-batch-12w= (8 prods -> 1 cons, batch 16): CPU *=0.1716 -> 0.1333s (1.29x)=*.
+  - =pool-12w= (8 pool workers, 32k jobs): CPU *=0.1303 -> 0.1263s (1.03x)=*; Wall *=0.0502 -> 0.0359s (1.40x, 6/7 wins)=*.
+  - =pool-try-1w= (40k jobs): CPU *=0.0372 -> 0.0307s (1.21x, 5/7 wins)=*; Wall *=0.0407 -> 0.0318s (1.28x, 5/7 wins)=*.
+  - =watch-1w= (1.5M send+changed): CPU *=0.0592 -> 0.0514s (1.15x, 6/7 wins)=*; Wall *=0.0597 -> 0.0520s (1.15x, 5/7 wins)=*.
+  - =unbounded-1w= (1.5M ops): CPU *=0.0994 -> 0.0931s (1.07x)=*; Wall *=0.0980 -> 0.0925s (1.06x)=*.
+- *Next-Milestone Priority (Program P42)*: Profile =fiber-barrier= (=barrier-8w= =25226 ns/op=), =fiber-notify= (=notify-fanout8-12w= =6455 ns/op=), =fiber-condvar=, =fiber-latch=, =fiber-rate-limiter=, and =fiber-join-set= completion queue under 12-core SMP contention.
