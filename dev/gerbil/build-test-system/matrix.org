@@ -1,0 +1,40 @@
+#+TITLE: Frontier Gerbil Build and Test System — Verification and Benefit Matrix
+#+SETUPFILE: ../../modeling/org/setup.org
+#+CATEGORY: toolchain
+
+* RESEARCH SysML-to-Quint Correspondence and Conditional Benefit Matrix
+:PROPERTIES:
+:CUSTOM_ID: gerbil-build-test-system-matrix
+:AUTHORITY: GerbilBuildTestSystem
+:STATUS: m0-verified-native-open
+:END:
+
+Derived from [[file:models/sysml/gerbil-build-test-system.sysml][SysML v2]] and
+explained in [[file:design.org][the architecture design]].
+SysML validation checks structural resolution only (=sysml -strict -validate dev=
+passed with 0 errors); behavioral safety and adversarial negative controls are
+explored in Quint Models 33–38 under [[file:../../verification/models/][dev/gerbil/verification/models/]]
+(6/6 exhaustive TLC =[POS-PROVEN]=, 30/30 Red-Team =[NEG-CAUGHT]=, 300,000 deep
+2x-oversub traces =[SIM-OK]=). Native implementation gates remain OPEN until M1–M5.
+
+#+NAME: subsystem-verification-matrix
+| Subsystem | Native Gerbil/Gambit Substrate | Target Capability | Added Engineering Cost | Quint Model (Gerbil =etc/models/=) | Red-Team Controls | Simulation Bar | Native Gate Status |
+|---+---|---+---|---+---|---+---|
+| B1_SnapshotVFS | =digest-db=, =:std/crypto/digest=, =:std/os/kqueue= (=EVFILT_VNODE=), =:std/os/inotify= | Epoch-immutable VFS, 1s race-window guard, negative =ENOENT= & dir tracking | Persistent DB locking & kernel watch fd management | Model 33 (=memo_dice_epoch_invalidation.qnt=), Model 38 | 5 + 4 | Exhaustive TLC + 50,000 traces | OPEN (M1/M5) |
+| B2_EffectMemoEngine | =:std/control= (Koka tail fast-path + atomic one-shot =EffectContinuation= + SRFI-226 marks + =spawn/control=) | Direct-style dynamic Memo/DICE, Verifying Traces, Early Cutoff, dynamic cycle detection | One-shot linear-consumption invariants & effect hooks in expander | Model 33, Model 34 (=oneshot_effect_fiber_scheduler.qnt=) | 5 + 5 | Exhaustive TLC + 50,000 traces | OPEN (M1) |
+| B3_ContentAddressedStore | =$GERBIL_PATH/cache/cas=, POSIX atomic rename, APFS =clonefile= / hardlink | Bit-exact artifact reuse, instant git branch switch, lease-safe LRU GC, remote-ready digests | Staging dirs, lease table, GC sweep coordination | Model 35 (=cas_atomic_commit_and_gc.qnt=) | 5 | Exhaustive TLC + 50,000 traces | OPEN (M2) |
+| B4_SMPResourceBroker | =:std/sync/semaphore=, =:std/sync/atomic=, =GERBIL_BUILD_CORES= (sole knob) | Global weighted CPU/mem budget across expand/gsc/cc/link/test; credit delegation on suspend | Priority queue + physical-drain child tracking | Model 36 (=unified_resource_broker_pipeline.qnt=) | 5 | Exhaustive TLC + 50,000 traces | OPEN (M2) |
+| B5_MultiPhaseCompilerGraph | Isolated expander/optimizer sessions + 7 pure actions (=A1..A7=) + lazy =~1= | =phi=0= unblocks after =A2= (=.ssi=/=.ssxi=); lazy =~1= skips unused macro C builds; unifies make/libgerbil/bundle/gxpkg | Fine-grained action manifests & =phi>=1= closure resolution | Model 33, Model 36 | Shared | Exhaustive TLC + 50,000 traces | OPEN (M3) |
+| B6_HermeticTestEngine | =:std/actor/nursery= warm workers + =:std/os/process-native= isolated subprocess | Dependency-sliced tests as CAS actions; <10ms pure suite latency; auto-isolated OS-global capabilities; never caches failures | Capability tag propagation & worker crash quarantine | Model 37 (=hermetic_test_action_and_sandbox.qnt=) | 5 | Exhaustive TLC + 50,000 traces | OPEN (M4) |
+| B7_WorkspaceDaemon | =:std/sync/nursery=, =:std/os/socket=, =:std/os/flock=, =kqueue=/=inotify= | Dual-mode one-shot CLI (CI-clean) + =-w= resident daemon (<100ms edit-to-test); overflow full-rescan recovery | Debounce coalescing, epoch cancel/drain, socket RPC | Model 38 (=daemon_watch_coalescing_and_drop_recovery.qnt=) | 5 | Exhaustive TLC + 50,000 traces | OPEN (M5) |
+
+* RESEARCH Engineering Iron Laws Verification Mapping
+:PROPERTIES:
+:CUSTOM_ID: iron-laws-matrix
+:END:
+
+| Iron Law | Requirement | Mechanical Enforcement Gate |
+|---+---|---+---|
+| Rule 4a — Zero Hardcoding | No hardcoded module/test allowlists, host paths, or core constants | =etc/check-smp-static-invariants.py= Rule 4a + capability tags on provider modules |
+| Rule 4b — Native Semantics / Zero Extra Env Vars | Only =GERBIL_BUILD_CORES= regulates default-on multi-core concurrency; CAS lives under =$GERBIL_PATH/cache/cas= | =etc/check-smp-static-invariants.py= Rule 4b (=ALLOWED_GERBIL_BUILD_ENVS=) |
+| Rule 4c — Zero Defensive Bloat | No blanket exception-swallowing catch-all wrappers in core build/test paths | =etc/check-smp-static-invariants.py= Rule 4c |
