@@ -3244,7 +3244,142 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w46["runtimeTsanQualification"]["totalTsanWarnings"], 0)
         self.assertEqual(w46["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w46["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 104)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 104)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave47_kernel_multihost_rest_key_conc_and_module_modularization(self) -> None:
+        """Wave 47: 10/10 core multi-host _kernel (478 hosts + dedicated rest/key hosts),
+        direct-include conc_primitives.h Section 5 (single-mod yield, key mask/hint, rest grant, BWoS),
+        Lean 4 (20 thms / 671 cumulative), direct-include CBMC PSO (12/12 + 6/6 / 41 cumulative),
+        and lossless 0-byte-diff final _module.scm modularization (10/10 core .scm + 14/14 C = 104,670 lines)."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        tc1_src = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text()
+        conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
+        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        module_orch = (ROOT / "vendor/gambit/lib/_module.scm").read_text()
+        lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+
+        self.assertIn("* 51. Wave 47:", blueprint)
+        self.assertIn("Root Cause 25 (Wave 47 — Completed)", progress)
+
+        # P1: gsc C_TAG_ procedure-host gate + _kernel procedure-host + dedicated rest/key hosts
+        self.assertIn("(define (targ-c-tag-obj? x)", tc1_src)
+        self.assertIn("(every? targ-c-tag-obj? c-objs)", tc1_src)
+        self.assertIn('#include "conc_primitives.h"', kernel_cdecls_src)
+        self.assertIn("procedure-host)", kernel_cdecls_src)
+        self.assertIn("___conc_key_all_mask", kernel_cdecls_src)
+        self.assertIn("___conc_key_next_hint", kernel_cdecls_src)
+        self.assertIn("___conc_ctz_u64", kernel_cdecls_src)
+        for proc in (
+            "(define-prim (##kernel-handler-get-rest)",
+            "(define-prim (##kernel-handler-get-key)",
+            "(define-prim (##kernel-handler-get-key-rest)",
+        ):
+            self.assertIn(proc, kernel_handlers_src)
+
+        # P2: Shared conc_primitives.h Section 5 helpers + single-mod yield rotation
+        for sym in (
+            "___conc_key_all_mask",
+            "___conc_key_next_hint",
+            "___conc_rest_grant_words",
+            "___conc_ws_steal_batch_count",
+        ):
+            self.assertIn(sym, conc_hdr_src)
+
+        # P4: Lossless 0-byte-diff modularization of final core runtime module _module.scm
+        self.assertIn("MODULE_SOURCES =", lib_mk_src)
+        self.assertIn("_module.c: $(MODULE_SOURCES)", lib_mk_src)
+        self.assertIn("c_intf.h conc_primitives.h", lib_mk_src)
+        for frag in (
+            "modref-and-parse.scm",
+            "search-and-build-path.scm",
+            "compile-install-load.scm",
+            "aliases-and-syntax.scm",
+        ):
+            self.assertIn(f'(##include "_module/{frag}")', module_orch)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_module" / frag).is_file())
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w47 = receipt["verificationResults"]["wave47KernelMultiHostRestKeyConcAndModuleModularization"]
+        lean_w47 = (ROOT / w47["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w47, re.M))
+        for thm in (
+            "certified_kernel_with_ctag_plans_procedures",
+            "uncertified_decl_stays_configured",
+            "non_tag_cobj_stays_configured",
+            "nonzero_cinit_stays_configured",
+            "inlined_cproc_stays_configured",
+            "all_ten_core_runtime_modules_multihost",
+            "split_rest_key_handlers_preserves_role_bijection",
+            "yield_single_mod_rotation_exact",
+            "yield_single_mod_rotation_bounds",
+            "key_all_mask_zero",
+            "key_all_mask_64_no_ub",
+            "key_all_mask_exact_range",
+            "key_next_hint_bounds",
+            "key_next_hint_cyclic",
+            "rest_grant_words_monotone_and_exact",
+            "ws_steal_batch_zero_when_empty",
+            "ws_steal_batch_bounds_and_liveness",
+            "ws_steal_batch_leaves_owner_work",
+            "module_scm_modularization_complete_conservation",
+            "all_core_runtime_modules_multihost_and_modularized",
+        ):
+            self.assertRegex(lean_w47, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w47 = (ROOT / w47["cbmcWave47DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w47)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID == 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w47)
+
+        self.assertEqual(w47["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w47["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w47["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w47["lean4UnboundedNProof"]["cumulativeLean4Files"], 29)
+        self.assertEqual(w47["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 671)
+        self.assertEqual(w47["cbmcWave47DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w47["cbmcWave47DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w47["cbmcWave47DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w47["cbmcWave47DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w47["cbmcWave47DirectIncludeProductionPso"]["cumulativeCbmcModels"], 41)
+        self.assertEqual(w47["cbmcWave47PsoMutants"]["killed"], 6)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["coreRuntimeModulesMultiHost"], 10)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["coreRuntimeModulesTotal"], 10)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["kernelPhysicalHostsCount"], 478)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["kernelRoleLabelsBijectionCount"], 15)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["threadYieldUdivBefore"], 2)
+        self.assertEqual(w47["kernelMultiHostAndDedicatedHandlers"]["threadYieldUdivAfter"], 1)
+        self.assertEqual(w47["losslessModuleScmFinalCoreModularization"]["moduleObjDisasmDiffBytes"], 0)
+        self.assertEqual(w47["losslessModuleScmFinalCoreModularization"]["coreSchemeModulesModularized"], 10)
+        self.assertEqual(w47["losslessModuleScmFinalCoreModularization"]["coreSchemeModulesTotal"], 10)
+        self.assertEqual(w47["losslessModuleScmFinalCoreModularization"]["handWrittenCLibFilesModularized"], 14)
+        self.assertEqual(w47["losslessModuleScmFinalCoreModularization"]["cumulativeModularizedRuntimeLines"], 104670)
+        self.assertEqual(w47["runtimeAsanUbsanQualification"]["passed"], 84)
+        self.assertEqual(w47["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w47["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w47["runtimeTsanQualification"]["passed"], 84)
+        self.assertEqual(w47["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w47["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w47["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 504)
+        self.assertEqual(w47["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 106)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
