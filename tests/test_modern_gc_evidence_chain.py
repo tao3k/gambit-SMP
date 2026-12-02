@@ -1620,9 +1620,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("mature_radix_lookup_ro", sc_src)
         self.assertIn("mature_radix_lookup_ro", cr_src)
         self.assertIn("publish_arena_object_scan_ex", cr_src)
-        # Wave 29 introduced tiered relax ladder; Wave 33 v2 caps tier 3 at 4 (s < 8u, s < 24u)
-        for sym in ("s < 8u", "s < 24u"):
-            self.assertIn(sym, thread_scm)
+        # Wave 29 introduced tiered relax ladder; Wave 33 v2 caps tier 3 at 4; Wave 45 lifted into conc_primitives.h
+        conc_prim_h = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        for sym in ("< 8u", "< 24u"):
+            self.assertIn(sym, thread_scm + "\n" + conc_prim_h)
         for sym in (
             "%ct-set-slow!",
             "%ct-fixnum-probe-len",
@@ -1951,6 +1952,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             "(___s < 8u) ? 1 : (___s < 24u) ? 2 : 4;" in smp_thr_src
             or "(___s < 8u) ? 1 : (___s < 24u) ? 2 : (___s < 48u) ? 4 : (___s < 80u) ? 8 : 16;" in smp_thr_src
+            or ("___conc_yield_decide" in smp_thr_src and "if (streak < 8u) return 1u;" in conc_prim_h)
         )
         self.assertIn("macro-atomic-fxbox-fast?", srfi230_src)
         self.assertIn("(macro-absent-obj)", srfi230_src)
@@ -2370,7 +2372,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         conc_scm_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
         self.assertIn("___WORD_FETCH_OR_ACQ_REL(&scan_bits[w]", obj_scan_src)
         self.assertIn("mature_radix_lookup_ro(vm, hdr_addr)", copy_plan_src)
-        self.assertIn("(___s < 80u) ? 8 : 16", thread_ops_src)
+        self.assertTrue(
+            "(___s < 80u) ? 8 : 16" in thread_ops_src
+            or ("___conc_yield_decide" in thread_ops_src and "if (streak < 80u) return 8u;" in conc_prim_h)
+        )
         self.assertIn("? 256 : 32", setup_c_src)
         self.assertTrue(
             "for (retry = 0; retry < 3; retry++)" in conc_scm_src
@@ -3008,7 +3013,119 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w44["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w44["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w44["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 100)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 100)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave45_multihost_conc_primitives_and_final_os_modularization(self):
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        blueprint = BLUEPRINT_ORG_PATH.read_text()
+        lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        lifecycle_src = (ROOT / "vendor/gambit/lib/lifecycle.h").read_text()
+        std_scm_src = (ROOT / "vendor/gambit/lib/_std.scm").read_text()
+        num_cdecl_src = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
+        sys_tq_src = (ROOT / "vendor/gambit/lib/_system/types-quasiquote.scm").read_text()
+        env_scm_src = (ROOT / "vendor/gambit/lib/gambit/env-vars/env-vars.scm").read_text()
+        proc_scm_src = (ROOT / "vendor/gambit/lib/gambit/process/process.scm").read_text()
+        thr_ops_src = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        os_shell_orch = (ROOT / "vendor/gambit/lib/os_shell.c").read_text()
+        os_dyn_orch = (ROOT / "vendor/gambit/lib/os_dyn.c").read_text()
+        os_thread_orch = (ROOT / "vendor/gambit/lib/os_thread.c").read_text()
+
+        # P1: Certified multi-host procedure-host across _std, _num, _system, _nonstd, _thread
+        for src in (std_scm_src, num_cdecl_src, sys_tq_src, env_scm_src, proc_scm_src, thr_ops_src):
+            self.assertIn("procedure-host)", src)
+
+        # P2: Shared production-C header lib/conc_primitives.h wired into lifecycle.h & _thread
+        self.assertIn("conc_primitives.h", lib_mk_src)
+        self.assertIn('#include "conc_primitives.h"', lifecycle_src)
+        self.assertIn("___conc_futex_mutex_lock", conc_hdr_src)
+        self.assertIn("___conc_futex_cond_wait", conc_hdr_src)
+        self.assertIn("___conc_yield_decide", conc_hdr_src)
+        self.assertIn("___conc_yield_decide", thr_ops_src)
+
+        # P4: Lossless modularization of os_shell.c, os_dyn.c, os_thread.c
+        self.assertIn("OS_SHELL_SOURCES =", lib_mk_src)
+        for frag in ("env-get.inc", "env-mutate.inc", "env-scheme.inc", "shell-command.inc", "module-lifecycle.inc"):
+            self.assertIn(f'#include "_os_shell/{frag}"', os_shell_orch)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_shell" / frag).is_file())
+        self.assertIn("OS_DYN_SOURCES =", lib_mk_src)
+        for frag in ("module-loader.inc", "linker-api.inc", "c-closures.inc", "module-lifecycle.inc"):
+            self.assertIn(f'#include "_os_dyn/{frag}"', os_dyn_orch)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_dyn" / frag).is_file())
+        self.assertIn("OS_THREAD_SOURCES =", lib_mk_src)
+        for frag in ("cpu-topology.inc", "thread-lifecycle.inc", "affinity-pstate.inc", "module-lifecycle.inc"):
+            self.assertIn(f'#include "_os_thread/{frag}"', os_thread_orch)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_thread" / frag).is_file())
+
+        w45 = receipt["verificationResults"]["wave45CoreMultiHostConcPrimitivesAndFinalOsModularization"]
+        lean_w45 = (ROOT / w45["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w45, re.M))
+        for thm in (
+            "certified_unit_plans_procedures",
+            "uncertified_raw_decl_stays_configured",
+            "procedure_host_preserves_label_count",
+            "core_four_modules_certified",
+            "mutex_init_inv",
+            "mutex_fast_lock_inv",
+            "mutex_contended_lock_inv",
+            "mutex_park_mark_contended",
+            "mutex_unlock_preserves_inv",
+            "mutex_mutual_exclusion",
+            "cv_set_waiter_bit_props",
+            "cv_bump_clears_bit_and_advances",
+            "cv_zero_lost_wakeup",
+            "yield_relax_bounded",
+            "yield_relax_monotone",
+            "yield_victim_valid_and_no_self_steal",
+            "yield_hi_encoding_disjoint",
+            "yield_streak_bounded_liveness",
+        ):
+            self.assertRegex(lean_w45, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w45 = (ROOT / w45["cbmcWave45DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w45)
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_UNLOCK_NO_WAKE",
+            "MUTANT_LOCK_NO_CONTEND",
+            "MUTANT_CV_NO_WAITER_BIT",
+            "MUTANT_CV_ODD_BUMP",
+            "MUTANT_YIELD_SELF_BIT",
+            "MUTANT_YIELD_SHIFT_UB",
+        ):
+            self.assertIn(sym, cbmc_w45)
+            if sym.startswith("MUTANT_"):
+                self.assertIn(sym, blueprint)
+
+        self.assertEqual(w45["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w45["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w45["lean4UnboundedNProof"]["theoremsProved"], 18)
+        self.assertEqual(w45["lean4UnboundedNProof"]["cumulativeLean4Files"], 27)
+        self.assertEqual(w45["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 631)
+        self.assertEqual(w45["cbmcWave45DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w45["cbmcWave45DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w45["cbmcWave45DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w45["cbmcWave45DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w45["cbmcWave45PsoMutants"]["killed"], 6)
+        self.assertEqual(w45["losslessOsShellOsDynOsThreadModularization"]["osShellObjDisasmDiffBytes"], 0)
+        self.assertEqual(w45["losslessOsShellOsDynOsThreadModularization"]["osDynObjDisasmDiffBytes"], 0)
+        self.assertEqual(w45["losslessOsShellOsDynOsThreadModularization"]["osThreadObjDisasmDiffBytes"], 0)
+        self.assertEqual(w45["losslessOsShellOsDynOsThreadModularization"]["cumulativeModularizedRuntimeLines"], 103001)
+        self.assertEqual(w45["coreRuntimeMultiHostSplit"]["splitModulesProceduresTotal"], 2342)
+        self.assertEqual(w45["coreRuntimeMultiHostSplit"]["lengthFrameBytesAfter"], 0)
+        self.assertEqual(w45["coreRuntimeMultiHostSplit"]["moduloFrameBytesAfter"], 0)
+        self.assertEqual(w45["runtimeTsanQualification"]["passed"], 80)
+        self.assertEqual(w45["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w45["runtimeAsanUbsanQualification"]["passed"], 80)
+        self.assertEqual(w45["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w45["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w45["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w45["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 102)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
