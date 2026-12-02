@@ -332,6 +332,54 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"in core module (let invariant violations surface instead of masking them)"
                 )
 
+    # Rule 3u (OpenSSL 3 SMP FFI Init Gate): libcrypto.ss must serialize OpenSSL 3
+    # global namemap initialization via CRYPTO_THREAD_run_once + eager c-initialize
+    # and resolve hot digests via cached EVP_MD_fetch to prevent 12-core STW-GC /
+    # ossl_namemap_stored rwlock deadlocks.
+    if rel_path == "std/crypto/libcrypto.ss":
+        for req in ("CRYPTO_THREAD_run_once", "ffi_ossl3_ensure_init", "ffi_ossl3_resolve_md", "EVP_MD_fetch", "c-initialize"):
+            if req not in text:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3u] missing required OpenSSL 3 SMP init primitive `{req}`"
+                )
+
+    # Rule 3v (M1 VFS & Memo Scaling / Zero-Nested-Lock Gate):
+    #   - std/make/vfs.ss must NEVER invoke global-locked `path-normalize` on hot paths
+    #     and must use sharded tables (`+vfs-shards+`) + lock-free `atomic-fxbox` epoch.
+    #   - std/make/memo.ss must NEVER nest `MemoEngine-mx` -> `vfs-durability-last-changed`
+    #     or `MemoEngine-mx` -> `memo-get-or-create-entry!`, and must expose `memo-need-all`.
+    if rel_path == "std/make/vfs.ss":
+        if re.search(r"\(\s*path-normalize\b", cleaned):
+            errors.append(
+                f"src/{rel_path}: [Rule 3v] forbidden `(path-normalize ...)` in SnapshotVFS "
+                f"(causes 12-core realpath/getcwd lock serialization; use `vfs-canonicalize-path`)"
+            )
+        for req in ("+vfs-shards+", "VfsShard", "epoch-box"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3v] missing required lock-striped/atomic VFS construct `{req}`"
+                )
+    if rel_path == "std/make/memo.ss":
+        for req in ("+memo-shards+", "memo-need-all", "MemoFanIn", "memo-try-fast-hit"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3v] missing required lock-free/fan-out Memo construct `{req}`"
+                )
+        for m in re.finditer(r"\(\s*with-lock\s+\(\s*MemoEngine-mx\b", cleaned):
+            lock_sexp = extract_balanced_sexp(cleaned, m.start())
+            if "vfs-durability-last-changed" in lock_sexp:
+                ln = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"src/{rel_path}:L{ln}: [Rule 3v] nested VFS call `vfs-durability-last-changed` "
+                    f"inside `MemoEngine-mx` (snapshot tiers once into MemoSession)"
+                )
+            if "memo-get-or-create-entry!" in lock_sexp:
+                ln = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"src/{rel_path}:L{ln}: [Rule 3v] nested shard lock `memo-get-or-create-entry!` "
+                    f"inside `MemoEngine-mx` (resolve/create entry before acquiring MemoEngine-mx)"
+                )
+
     return errors
 
 

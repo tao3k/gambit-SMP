@@ -58,6 +58,7 @@ CI floor (`ci4`):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import re
 import shutil
@@ -424,7 +425,8 @@ def run_quint_sim(
         "--max-steps",
         str(steps),
     ]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    sim_timeout = max(180, (samples * steps) // 30000)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout)
     out = p.stdout + "\n" + p.stderr
     ok = p.returncode == 0 and "[ok]" in out
     print(
@@ -1566,6 +1568,8 @@ def verify_tlc_profile(
             "initBug_CancelLeaksLiveContinuation",
             "initBug_DuplicateSingleFlightCompute",
             "initBug_ResumeAfterCancel",
+            "initBug_EvictBeforeUnpublish",
+            "initBug_FanInPrematureResume",
         ):
             ok &= run_tlc(m34_oneshot_qnt, m34_tag, neg_init, "safe", expect_fail=True)
 
@@ -1624,8 +1628,8 @@ def verify_tlc_profile(
     return ok
 
 
-def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParams) -> bool:
-    """Run exhaustive TLC + all 30 Red-Team controls + 50,000-trace 2x-oversub sims for Models 33-38."""
+def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParams, m0_samples: int = 200000) -> bool:
+    """Run exhaustive TLC + all 32 Red-Team controls + deep 2x-oversub sims (default 200k/model = 1.2M traces) for Models 33-38."""
     ok = True
     m33_qnt = instantiate_model(tmp_dir, "memo_dice_epoch_invalidation", {}, "m0")
     m34_qnt = instantiate_model(tmp_dir, "oneshot_effect_fiber_scheduler", {"N_FIBERS": 3}, "m0")
@@ -1648,6 +1652,8 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_CancelLeaksLiveContinuation",
             "initBug_DuplicateSingleFlightCompute",
             "initBug_ResumeAfterCancel",
+            "initBug_EvictBeforeUnpublish",
+            "initBug_FanInPrematureResume",
         ]),
         (m35_qnt, "M35_cas_atomic_commit_and_gc[tlc,w=2]", [
             "initBug_NonAtomicOverwrite",
@@ -1678,22 +1684,37 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_StaleEventOverwritesRescan",
         ]),
     ]
-    for qnt_path, tag, negs in tlc_suite:
-        ok &= run_tlc(qnt_path, tag, "initFixed", "safe")
+    def _run_tlc_group(item):
+        qnt_path, tag, negs = item
+        g_ok = run_tlc(qnt_path, tag, "initFixed", "safe")
         for neg_init in negs:
-            ok &= run_tlc(qnt_path, tag, neg_init, "safe", expect_fail=True)
+            g_ok &= run_tlc(qnt_path, tag, neg_init, "safe", expect_fail=True)
+        return g_ok
 
+    max_par = min(len(tlc_suite), max(2, (os.cpu_count() or 4) // 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_par) as pool:
+        for res in pool.map(_run_tlc_group, tlc_suite):
+            ok &= res
+
+    oversub_n = max(12, sim.incr_test_workers)
+    tag_k = f"{m0_samples // 1000}k"
     sim_specs = [
-        ("memo_dice_epoch_invalidation", {}, f"M33_memo_dice[{sim.label},50k]", 40),
-        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": max(6, sim.incr_test_workers)}, f"M34_oneshot_fiber[{sim.label},f={max(6, sim.incr_test_workers)},50k]", 80),
-        ("cas_atomic_commit_and_gc", {"N_WORKERS": max(6, sim.incr_test_workers)}, f"M35_cas_commit_gc[{sim.label},w={max(6, sim.incr_test_workers)},50k]", 80),
-        ("unified_resource_broker_pipeline", {"MAX_CPU": 4, "N_PARENTS": max(8, sim.incr_test_workers)}, f"M36_resource_broker[{sim.label},cpu=4,p={max(8, sim.incr_test_workers)},50k]", 100),
-        ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},50k]", 40),
-        ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},50k]", 40),
+        ("memo_dice_epoch_invalidation", {}, f"M33_memo_dice[{sim.label},{tag_k}]", 120),
+        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": oversub_n}, f"M34_oneshot_fiber[{sim.label},f={oversub_n},{tag_k}]", 160),
+        ("cas_atomic_commit_and_gc", {"N_WORKERS": oversub_n}, f"M35_cas_commit_gc[{sim.label},w={oversub_n},{tag_k}]", 160),
+        ("unified_resource_broker_pipeline", {"MAX_CPU": 6, "N_PARENTS": oversub_n}, f"M36_resource_broker[{sim.label},cpu=6,p={oversub_n},{tag_k}]", 180),
+        ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},{tag_k}]", 120),
+        ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},{tag_k}]", 120),
     ]
-    for base, consts, label, steps in sim_specs:
+
+    def _run_sim_item(spec):
+        base, consts, label, steps = spec
         inst = instantiate_model(tmp_dir, base, consts, "m0sim")
-        ok &= run_quint_sim(inst, label, "initFixed", "safe", samples=50000, steps=steps)
+        return run_quint_sim(inst, label, "initFixed", "safe", samples=m0_samples, steps=steps)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sim_specs), os.cpu_count() or 4)) as pool:
+        for res in pool.map(_run_sim_item, sim_specs):
+            ok &= res
     return ok
 
 
@@ -1735,19 +1756,20 @@ def verify_oversub_sim(tmp_dir: Path, params: ModelParams) -> bool:
     ]
     for base, consts, label, steps in specs:
         inst = instantiate_model(tmp_dir, base, consts, "sim")
-        ok &= run_quint_sim(inst, label, "initFixed", "safe", samples=2000, steps=max(120, steps))
+        ok &= run_quint_sim(inst, label, "initFixed", "safe", samples=20000, steps=max(160, steps))
 
+    oversub_n = max(12, params.incr_test_workers)
     m0_specs = [
-        ("memo_dice_epoch_invalidation", {}, f"memo_dice[{params.label},50k]", 40),
-        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": max(6, params.incr_test_workers)}, f"oneshot_fiber[{params.label},f={max(6, params.incr_test_workers)},50k]", 80),
-        ("cas_atomic_commit_and_gc", {"N_WORKERS": max(6, params.incr_test_workers)}, f"cas_commit_gc[{params.label},w={max(6, params.incr_test_workers)},50k]", 80),
-        ("unified_resource_broker_pipeline", {"MAX_CPU": 4, "N_PARENTS": max(8, params.incr_test_workers)}, f"resource_broker[{params.label},cpu=4,p={max(8, params.incr_test_workers)},50k]", 100),
-        ("hermetic_test_action_and_sandbox", {}, f"hermetic_test[{params.label},50k]", 40),
-        ("daemon_watch_coalescing_and_drop_recovery", {}, f"daemon_watch[{params.label},50k]", 40),
+        ("memo_dice_epoch_invalidation", {}, f"memo_dice[{params.label},200k]", 120),
+        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": oversub_n}, f"oneshot_fiber[{params.label},f={oversub_n},200k]", 160),
+        ("cas_atomic_commit_and_gc", {"N_WORKERS": oversub_n}, f"cas_commit_gc[{params.label},w={oversub_n},200k]", 160),
+        ("unified_resource_broker_pipeline", {"MAX_CPU": 6, "N_PARENTS": oversub_n}, f"resource_broker[{params.label},cpu=6,p={oversub_n},200k]", 180),
+        ("hermetic_test_action_and_sandbox", {}, f"hermetic_test[{params.label},200k]", 120),
+        ("daemon_watch_coalescing_and_drop_recovery", {}, f"daemon_watch[{params.label},200k]", 120),
     ]
     for base, consts, label, steps in m0_specs:
-        inst = instantiate_model(tmp_dir, base, consts, "sim50k")
-        ok &= run_quint_sim(inst, label, "initFixed", "safe", samples=50000, steps=steps)
+        inst = instantiate_model(tmp_dir, base, consts, "sim200k")
+        ok &= run_quint_sim(inst, label, "initFixed", "safe", samples=200000, steps=steps)
     return ok
 
 
@@ -1757,13 +1779,19 @@ def main() -> int:
         "--profile",
         choices=("ci4", "host", "all", "m0"),
         default="all",
-        help="Verification profile: ci4, host, all (default), or m0 (Models 33-38 exhaustive TLC + 30 Red-Team controls + 50,000-trace sims).",
+        help="Verification profile: ci4, host, all (default), or m0 (Models 33-38 exhaustive TLC + 32 Red-Team controls + 200k-trace/model deep sims = 1.2M traces).",
     )
     ap.add_argument(
         "--cores",
         type=int,
         default=None,
         help="Override core count (defaults to GERBIL_BUILD_CORES, else os.cpu_count(), floor 4).",
+    )
+    ap.add_argument(
+        "--samples",
+        type=int,
+        default=200000,
+        help="Simulation trace budget per model for profile=m0 (default: 200000, i.e. 1.2M total traces).",
     )
     args = ap.parse_args()
 
@@ -1781,9 +1809,10 @@ def main() -> int:
             tmp_dir = Path(tmp)
             ci4 = params_for_ci4()
             sim = params_for_oversub_sim(cores)
-            ok &= verify_m0_build_test_models(tmp_dir, ci4, sim)
+            ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            print(f"ALL_6_M0_BUILD_TEST_MODELS_30_REDTEAM_CONTROLS_AND_300K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (6 * args.samples) // 1000
+            print(f"ALL_6_M0_BUILD_TEST_MODELS_32_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
