@@ -428,10 +428,31 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     stale queued events, and cancel+drain active epochs (broker-physical-running == 0)
     #     before publishing the next epoch or releasing client disconnect.
     if rel_path == "std/make/daemon.ss":
-        for req in ("flock", "LOCK_EX", "EVFILT_VNODE", "EV_EOF", "NOTE_REVOKE", "IN_Q_OVERFLOW", "broker-physical-running", "make-thread-group", "compiler-graph-build!", "hermetic-test-run!", "memo-evict-values!", "##gc", "##process-statistics"):
+        for req in ("flock", "LOCK_EX", "EVFILT_VNODE", "EV_EOF", "NOTE_REVOKE", "IN_Q_OVERFLOW", "broker-physical-running", "make-thread-group", "compiler-graph-build!", "hermetic-test-run!", "memo-evict-values!", "##gc", "##process-statistics", "wd-try-fast-hit", "wd-all-tests-passed?"):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3z] missing required Model-38 WorkspaceDaemon construct `{req}`"
+                    f"src/{rel_path}: [Rule 3z] missing required Model-38/40 WorkspaceDaemon construct `{req}`"
+                )
+
+    # Rule 3aa (M6 Multi-Package Workspace DAG & Executable CAS Static Model-40 Binding):
+    #   - std/make/workspace.ss must enforce deterministic Kahn topological validation
+    #     (WorkspaceCycleError), cross-package Early Cutoff (`pkg-iface` vs `pkg-full`),
+    #     parallel fan-out (`memo-need-all`), single global broker sharing, and runtime-digest
+    #     forwarding to executable CAS (`compiler-graph-build-exes!`).
+    #   - std/make/compiler-graph.ss must provide content-addressed executable builds
+    #     (`compiler-graph-build-exes!`, `compiler-graph-pkg-digests`) binding transitive
+    #     runtime output digests and flags into the CAS key under `broker-with-cpu`.
+    if rel_path == "std/make/workspace.ss":
+        for req in ("WorkspaceCycleError", "workspace-graph-topo-layers", "memo-need-all", "pkg-iface", "pkg-full", "compiler-graph-build!", "compiler-graph-build-exes!", "compiler-graph-pkg-digests"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aa] missing required Model-40 WorkspaceGraph construct `{req}`"
+                )
+    if rel_path == "std/make/compiler-graph.ss":
+        for req in ("compiler-graph-build-exes!", "compiler-graph-pkg-digests", "compile-exe", "broker-with-credit"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aa] missing required Model-40 Executable CAS construct `{req}`"
                 )
 
     return errors

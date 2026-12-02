@@ -1638,6 +1638,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m37_qnt = instantiate_model(tmp_dir, "hermetic_test_action_and_sandbox", {}, "m0")
     m38_qnt = instantiate_model(tmp_dir, "daemon_watch_coalescing_and_drop_recovery", {}, "m0")
     m39_qnt = instantiate_model(tmp_dir, "compiler_graph_cas_cutoff", {"N_WORKERS": 2}, "m0")
+    m40_qnt = instantiate_model(tmp_dir, "workspace_pkg_dag_and_exe_cas", {"N_WORKERS": 2, "CPU_CAP": 1}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1695,6 +1696,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_PublishPartialModuleOutputs",
             "initBug_UnblockMacroBeforePhi1Ready",
         ]),
+        (m40_qnt, "M40_workspace_pkg_dag_and_exe_cas[tlc,w=2,cpu=1]", [
+            "initBug_BuildPkgBeforeDepReady",
+            "initBug_SkipCycleDetection",
+            "initBug_CrossPkgCutoffIgnoresIfaceChange",
+            "initBug_ExeCasIgnoresRuntimeBody",
+            "initBug_ExeCasIgnoresLinkFlags",
+            "initBug_DaemonFastPathIgnoresDirtyWatch",
+            "initBug_PerPkgUnboundedBroker",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1718,6 +1728,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},{tag_k}]", 120),
         ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},{tag_k}]", 120),
         ("compiler_graph_cas_cutoff", {"N_WORKERS": oversub_n}, f"M39_compiler_cas_cutoff[{sim.label},w={oversub_n},{tag_k}]", 120),
+        ("workspace_pkg_dag_and_exe_cas", {"N_WORKERS": oversub_n, "CPU_CAP": 6}, f"M40_workspace_pkg_exe_cas[{sim.label},w={oversub_n},cpu=6,{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):
@@ -1824,8 +1835,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (7 * args.samples) // 1000
-            print(f"ALL_7_BUILD_TEST_MODELS_41_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (8 * args.samples) // 1000
+            print(f"ALL_8_BUILD_TEST_MODELS_48_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
