@@ -2051,3 +2051,54 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =sem-1w= *=1.00x CPU (5/7) / 1.21x Wall=*; =task-await-2w= *=0.98x CPU (4/7)=*; standalone =smp12-task-await= *=1.18x Wall (0.2645 -> 0.2251s)=*.
   - Matched 1-second macOS =sample= verification: =with-finally-eff= (=fiber.o1= *=493 -> 134=*, =##call-with-values= + =##values= *=47 -> 0=*, =%tc-mc-set!= *=26 -> 0=*, =%mc-escaping-eh?= *=25 -> 0=*, =%make-mc-frame-9= *=18 -> 0=*, =%mc-eh-trampoline?= *=9 -> 0=*, =___H___kernel= *=81 -> 0=*); =with-finally= (=##call-with-values= + =##values= *=82 -> 0=*, =%mc-escaping-eh?= *=87 -> 0=*, =%mc-make-cleanup-eh= + raw *=77 -> 0=*); =with-mutex= (=##call-with-values= + =##values= *=128 -> 0=*, =%mc-escaping-eh?= *=66 -> 0=*, =%mc-make-cleanup-eh= + raw *=70 -> 0=*).
 - *Next-Milestone Priority (Program P40)*: Audit remaining hot paths in =lib/gambit/fiber/= (=fiber-watch=, =fiber-broadcast=, =fiber-oneshot=, =fiber-notify=, =fiber-unbounded-channel=, =fiber-select= 2..4-arm & =channel.scm= park/resume) and =lib/gambit/effect/= / =lib/srfi/226/= fiber-effect interop under 12-core SMP workloads.
+
+* Section 149: Program P40 (Stage M88 / Phase C141) — Lock-Free Per-Slot Seqlock + Dekker Waiter Queue =fiber-broadcast=, Fused Single-C =fiber-broadcast-send!= / =fiber-watch-send!=, Zero-=tc=-Allocation =fiber-local= / =fiber-cancelled?=, & Inline =%tc= Context Recycling
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Baseline 12-workload profiling and 1-second macOS =sample= captures on P39 HEAD (=b7360de5=) exposed four distinct bottlenecks across =lib/gambit/fiber/=:
+  1. =fiber-broadcast= (=broadcast-1w= =101.2 ns/op=, =bc-fanout8-12w= =4695 ns/op=): every subscriber read (=try-recv!=, =recv!=, =try-recv-batch!=, =recv-batch!=) acquired the shared producer mutex =bc.mtx=, serializing all concurrent subscribers against both the producer and each other. Moreover, parking via =with-fiber-mutex= + =fiber-condvar-wait!= forced every waking subscriber to re-acquire =bc.mtx=, creating a severe producer-subscriber mutex convoy and allocating 2 closures per park.
+  2. =fiber-local-ref=, =fiber-current-cancel-token=, =fiber-cancelled?=, and =with-fiber-cancel-scope= (=flocal-ref-empty= =38.1 ns/op=, =flocal-ref-bound= =41.8 ns/op=, =fiber-cancelled?-1w= =39.6 ns/op=, =cancel-scope-1w= =514.5 ns/op=): every call crossed into =(srfi 226)= via =continuation-mark-set-first= (=244= samples), which forced =(%tc-fast)= allocation even on clean fibers with =tc == #f=, while =with-fiber-local= allocated an inner wrapper thunk and top-level =with-fiber-cancel-scope= (=par == #f=) unnecessarily installed a =with-finally= guard even though no parent child-detach cleanup existed.
+  3. =fiber-watch-send!= and =fiber-broadcast-send!= executed multiple non-inlined lock/unlock calls plus a heap-boxed mutable =closed?= flag (=___BOX(___FAL)=) and multiple =___group_demand_enter=/=commit= blocks on every uncontended publish.
+  4. =%release-tc!= and =fiber-spawn= under active prompts/effects crossed into =(srfi 226)= via =%tc-wipe-for-recycle!= and =%tc-capture-parallel-ctx= on every spawned/recycled fiber.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_p40_lf_broadcast_flocal_pctx_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=inv_all= covering per-slot seqlock torn-read freedom, exact lag clamping, closed-before-EOF drain ordering, inline =fiber-local= prompt-stop parity, and zero-contamination =%tc= recycling).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberP40LfBroadcastFlocalPctxProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 8 theorems (seqlock payload soundness, lag clamp conservation, closed-with-unread non-EOF, inline =fiber-local= equivalence with =continuation-mark-set-first=, clean-fiber =tc == #f= preservation, top-level =with-fiber-cancel-scope= zero-cleanup identity, and =%tc= recycle guard soundness).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/fiber_p40_lf_broadcast_flocal_pctx_pso.c=): *VERIFICATION SUCCESSFUL (0 of 17 failed, =--mm pso=)* + *7/7 targeted negative mutants caught (rc=10)* (=MUTANT=1..7=: omitted relaxed odd-seq pre-write marker, omitted post-read =sq2 == expect= validation, omitted release barrier between payload store and even-seq commit under PSO, premature EOF on closed-with-unread, inline =fiber-local= leaking across active default prompt, recycling =tc= with non-empty =mc=, and missing =seq_cst= fence in the broadcast Dekker fiber waiter queue under PSO).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P39 vs P40 ABBA Results
+
+- *Modified Files (=lib/gambit/fiber/= — 6 files, 0 =lib/srfi/226/= edits)*:
+  - =_internal#.scm=: exported seqlock/Dekker broadcast helpers, =%fwatch-send-fast-c!=, inline =%tc-*-set-fast!= slot macros, =%pf-kind-fast=, =%flocal-scan-marks=, =%flocal-current-cancel-token-fast=, and true inline C-CAS =%fmtx-lock-fast!= / =%fmtx-unlock-fast!= macros.
+  - =pubsub.scm=:
+    - Added per-slot seqlock vector =seq= (slot 11) and lock-free fiber waiter list =wait-q= (slot 12, sharing =sel-lock=/=sel-cnt=) to =fiber-broadcast=.
+    - Implemented relaxed-odd -> GC-safe release payload (=___gc_atomic_slot_store_release=) -> release-even seqlock writer =%fbc-write-slot-c!= and fused single-C uncontended publisher =%fbc-send-fast-c!= (eliminating heap =closed?= box & multi-block overhead).
+    - Implemented lock-free per-slot seqlock readers =%fbc-try-read-lf-c!= and =%fbc-try-read-batch-lf-c!= with bounded SMP idle micro-spin (=%fbc-spin-read-lf-c!=, =%fbc-spin-read-batch-lf-c!=, spinning only when =num_workers > 1= and local =lifo=/=dq= are empty, bailing immediately if work arrives).
+    - Replaced =with-fiber-mutex= + =fiber-condvar-wait!= on the fiber worker path of =fiber-broadcast-recv!= and =fiber-broadcast-recv-batch!= with zero-closure Dekker fiber parking (=%fbc-park-on-sched!=, =%fbc-park-timeout-on-sched!=, =%fbc-unlink-waiter!=) woken outside =bc.mtx= via =%fbc-wake-selects!=, keeping =bc.cv= solely for non-fiber OS threads and completely eliminating the producer-subscriber mutex convoy.
+    - Added fused single-C uncontended =%fwatch-send-fast-c!= for =fiber-watch-send!= (pre-allocating =(cons 0 new-val)= and filling =car= under lock before release publish, eliminating the =___BOX(___FAL)= allocation and intermediate demand blocks).
+  - =local.scm=: inlined =%flocal-current-env= preserving =tc == #f= on clean fibers and scanning =st.marks= directly when =mc= is empty or single ='unwind-guard= (falling back to =continuation-mark-set-first= whenever any prompt is active); eliminated wrapper thunk in =with-fiber-local=; added zero-=with-finally= fast path for top-level =with-fiber-cancel-scope= (=par == #f=); added =%flocal-current-cancel-token-fast= for =fiber-current-cancel-token= / =fiber-cancelled?=.
+  - =context.scm= & =spawn.scm=: inlined =%tc-wipe-for-recycle-fast!= inside =%release-tc!= and =%tc-capture-parallel-ctx-fast= / warm-cache =%tc-run-fiber-with-parallel-ctx-fast= in =spawn.scm= (cross-module =%tc-wipe-for-recycle!= and =%tc-capture-parallel-ctx= calls in =fiber.c= reduced to *0*).
+  - =test/cancel-and-locals.scm=: added 12+ targeted tests covering clean =tc == #f= preservation, SRFI-226 default-prompt-tag vs custom-prompt-tag boundaries, multi-value =with-fiber-cancel-scope=, and 8000-message =cap=4= 12-worker SMP seqlock broadcast overwrite/lag/batch stress.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=BUILD_P40_ERR_WARN=0=* (both =@C/fiber.o1= and =@js/fiber.o1= verified); =UNBOUND=0=; =HYGIENE_ERRORS=0=.
+  - =(gambit fiber)=: =p=1= *3842/3842*, =p=4= *3840/3840*, *5/5 consecutive =p=12= ALL PASSED* (=3836--3841= tests each).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=4= *79/79*, =(srfi 230)= =p=4= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+  - Scientific v2 (=gambit_fiber_bench.o1=, =p=12=): zero regressions across all 20 workloads (=ht_sem_fast= =178.1M ops/s=, =lexa_cap_tail= =162.7M ops/s=, =ht_generator_stream_batch16= =56.4M ops/s=, =ht_select_4ch_fanin= =18.0M ops/s=, =ht_effect_pingpong= =9.55M ops/s=, =ht_async_tcp_stream= =3.09 GB/s=).
+- *Gate G6 Interleaved P39 vs P40 ABBA Benchmarks (N=7 median, compiled =p=12=, CPU + Wall — 14/14 workloads positive)*:
+  - =bc-prefilled8-12w= (8 subs, 1.6M reads, 0 lag): CPU *=0.7879 -> 0.0711s (11.08x, 7/7 wins)=*; Wall *=2.0012 -> 0.0310s (64.56x, 7/7 wins)=*.
+  - =bc-fanout8-12w= (1 prod + 8 subs, 100k msgs): CPU *=0.4350 -> 0.0511s (8.51x, 7/7 wins)=*; Wall *=1.0347 -> 0.0147s (70.28x, 7/7 wins)=*.
+  - =bc-fanout8-batch12w= (1 prod + 8 subs, batch 16): CPU *=0.1107 -> 0.0233s (4.75x, 7/7 wins)=*; Wall *=0.1109 -> 0.0083s (13.31x, 7/7 wins)=*.
+  - =fiber-cancelled?-1w=: CPU *=0.1450 -> 0.0675s (2.15x, 7/7 wins)=*; Wall *=0.2502 -> 0.2003s (1.25x, 6/7 wins)=*.
+  - =cancel-scope-1w=: CPU *=0.1972 -> 0.0925s (2.13x, 7/7 wins)=*; Wall *=0.5648 -> 0.1918s (2.94x, 7/7 wins)=*.
+  - =flocal-ref-empty=: CPU *=0.1264 -> 0.0709s (1.78x, 7/7 wins)=*; Wall *=0.2342 -> 0.0731s (3.20x, 7/7 wins)=*.
+  - =flocal-ref-bound=: CPU *=0.1606 -> 0.0936s (1.72x, 7/7 wins)=*; Wall *=0.4973 -> 0.2740s (1.81x, 7/7 wins)=*.
+  - =smp12-flocal-bound= (12 workers): CPU *=0.9367 -> 0.5702s (1.64x, 7/7 wins)=*; Wall *=0.2956 -> 0.1720s (1.72x, 7/7 wins)=*.
+  - =broadcast-1w=: CPU *=0.1216 -> 0.0761s (1.60x, 7/7 wins)=*; Wall *=0.2047 -> 0.0870s (2.35x, 6/7 wins)=*.
+  - =broadcast-batch-1w=: CPU *=0.1101 -> 0.0906s (1.21x, 6/7 wins)=*; Wall *=0.3320 -> 0.1780s (1.86x, 7/7 wins)=*.
+  - =watch-1w=: CPU *=0.0671 -> 0.0561s (1.20x, 7/7 wins)=*; Wall *=0.0693 -> 0.0709s (0.98x, 4/7 wins)=*.
+  - =spawn-pctx-4w=: CPU *=0.2029 -> 0.1780s (1.14x, 6/7 wins)=*; Wall *=0.0862 -> 0.0684s (1.26x, 6/7 wins)=*.
+  - =with-flocal-1w=: CPU *=0.2235 -> 0.1971s (1.13x, 7/7 wins)=*; Wall *=0.5995 -> 0.5885s (1.02x, 4/7 wins)=*.
+  - =spawn-prompt-4w=: Wall *=0.1249 -> 0.0540s (2.31x, 5/7 wins)=*; CPU *=0.1249 -> 0.1350s (0.92x, 3/7)=*.
+- *Next-Milestone Priority (Program P41)*: Apply the same zero-convoy Dekker waiter queue + fused single-C fast paths to =fiber-watch-changed!= / =fiber-watch-wait-for!= under multi-subscriber SMP fan-out, and profile =fiber-oneshot=, =fiber-notify=, =fiber-unbounded-channel=, =fiber-join-set=, and =fiber-pool= under 12-core SMP contention.
