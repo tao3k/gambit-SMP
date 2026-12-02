@@ -1629,7 +1629,7 @@ def verify_tlc_profile(
 
 
 def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParams, m0_samples: int = 200000) -> bool:
-    """Run exhaustive TLC + all 39 Red-Team controls + deep 2x-oversub sims (default 200k/model = 1.4M traces) for Models 33-39."""
+    """Run exhaustive TLC + all 41 Red-Team controls + deep 2x-oversub sims (default 200k/model = 1.4M traces) for Models 33-39."""
     ok = True
     m33_qnt = instantiate_model(tmp_dir, "memo_dice_epoch_invalidation", {}, "m0")
     m34_qnt = instantiate_model(tmp_dir, "oneshot_effect_fiber_scheduler", {"N_FIBERS": 3}, "m0")
@@ -1676,6 +1676,8 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBug_RunGlobalCapInSharedActor",
             "initBug_ReusePoisonedActorAfterCrash",
             "initBug_IgnoreRuntimeAbiInTestKey",
+            "initBug_TestIgnoresRuntimeBodyDigest",
+            "initBug_IgnoreWhitelistedEnvInTestKey",
         ]),
         (m38_qnt, "M38_daemon_watch_coalescing_and_drop_recovery[tlc]", [
             "initBug_IgnoreWatchQueueOverflow",
@@ -1823,7 +1825,7 @@ def main() -> int:
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
             total_k = (7 * args.samples) // 1000
-            print(f"ALL_7_BUILD_TEST_MODELS_39_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            print(f"ALL_7_BUILD_TEST_MODELS_41_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

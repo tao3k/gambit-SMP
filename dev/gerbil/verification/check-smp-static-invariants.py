@@ -409,6 +409,18 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3x] missing required Model-39 CompilerGraph construct `{req}`"
                 )
 
+    # Rule 3y (M4 Hermetic Test Engine Static Model-37 Binding):
+    #   - std/make/test-engine.ss must bind gerbil-version-string + system-type-string into
+    #     test Merkle keys, auto-classify OS-global capabilities (:std/os/signal, :std/os/process,
+    #     :std/foreign), route isolated tests through B4 broker-run-process, isolate pure tests in
+    #     thread-groups with quarantine, and cache ONLY passing verdicts in B3 CAS.
+    if rel_path == "std/make/test-engine.ss":
+        for req in ("gerbil-version-string", "system-type-string", "broker-run-process", "cas-lookup-manifest", "cas-publish-manifest!", "memo-need-all", "make-thread-group", ":std/os/signal", ":std/os/process", ":std/foreign"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3y] missing required Model-37 HermeticTestEngine construct `{req}`"
+                )
+
     return errors
 
 
