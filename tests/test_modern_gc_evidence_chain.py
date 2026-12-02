@@ -1871,7 +1871,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         )
         self.assertIn("__builtin_prefetch(___BODY0(pf_obj) - 1, 0, 3);", copy_res_src)
         self.assertIn("___VECTOR_FROM_START(p)", conc_src)
-        self.assertIn("___num_dec_pairs", num_cdecls_src)
+        self.assertTrue(
+            "___num_dec_pairs" in num_cdecls_src
+            or "___conc_dec_pairs_table" in (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        )
         self.assertIn("___num_format_fixnum_dec", num_cdecls_src)
         self.assertIn("macro-fixnum->string-base10-fast", num_str_src)
         self.assertIn('(##include "_num/string-conversion.scm")', num_orch_src)
@@ -1956,7 +1959,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         )
         self.assertIn("macro-atomic-fxbox-fast?", srfi230_src)
         self.assertIn("(macro-absent-obj)", srfi230_src)
-        self.assertIn("const unsigned char *src", num_cdecls_src)
+        self.assertTrue(
+            "const unsigned char *src" in num_cdecls_src
+            or ("___conc_format_u64_dec_u32" in num_cdecls_src and "___conc_u64_digits10" in num_cdecls_src)
+        )
 
         w33 = receipt["verificationResults"]["wave33BatchedGlobalRootDedicatedYieldSrfi230FastAndHoistedNumStr"]
         self.assertEqual(w33["lean4UnboundedNProof"]["status"], "PASS")
@@ -3125,7 +3131,120 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w45["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w45["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w45["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 102)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 102)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave46_num_leaf_direct_dec_conc_and_actlog_modularization(self):
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        num_bitwise_src = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text()
+        num_str_src = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
+        num_cdecls_src = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
+        actlog_orch = (ROOT / "vendor/gambit/lib/actlog.c").read_text()
+        lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+
+        self.assertIn("* 50. Wave 46:", blueprint)
+        self.assertIn("Root Cause 24 (Wave 46 — Completed)", progress)
+
+        # P1 & P2: Shared conc_primitives.h O(1) digits10, direct-to-string, and SCQ helpers
+        for sym in (
+            "___conc_clz_u64",
+            "___conc_i64_abs_u64",
+            "___conc_u64_digits10",
+            "___conc_format_u64_dec_u32",
+            "___conc_format_u64_dec_u16",
+            "___conc_format_u64_dec_u8",
+            "___conc_lfq_phys_slot",
+            "___conc_lfq_deq_decide",
+        ):
+            self.assertIn(sym, conc_hdr_src)
+
+        self.assertIn('#include \\"conc_primitives.h\\"', num_cdecls_src)
+        self.assertIn("___conc_u64_digits10", num_cdecls_src)
+        self.assertIn("___num_format_fixnum_dec", num_cdecls_src)
+        self.assertIn("___RESULT = ___ARG1;", num_cdecls_src)
+        self.assertNotIn("char buf[24]", num_cdecls_src)
+        self.assertIn("(define-prim (##number->string-public-slow n r)", num_str_src)
+        self.assertIn("(if (##fixnum? res)", num_str_src)
+        self.assertIn("(##fxarithmetic-shift-right x (##fx- y))", num_bitwise_src)
+        self.assertIn("(##fxarithmetic-shift-left? x y)", num_bitwise_src)
+        self.assertIn("(##fxbit-count x)", num_bitwise_src)
+        self.assertIn("(##fxlength x)", num_bitwise_src)
+        self.assertIn("(##fxfirst-set-bit x)", num_bitwise_src)
+
+        # P4: Lossless modularization of final hand-written C runtime file actlog.c
+        self.assertIn("ACTLOG_SOURCES =", lib_mk_src)
+        self.assertIn("_num@obj@: _num.c mem.h conc_primitives.h", lib_mk_src)
+        for frag in ("lifecycle.inc", "recording.inc", "dump.inc"):
+            self.assertIn(f'#include "_actlog/{frag}"', actlog_orch)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_actlog" / frag).is_file())
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w46 = receipt["verificationResults"]["wave46NumLeafDirectDecConcAndActlogModularization"]
+        lean_w46 = (ROOT / w46["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w46, re.M))
+        for thm in (
+            "fixnum_abs_u64_exact",
+            "fixnum_abs_u64_int64_min_safe",
+            "u64_digits10_zero",
+            "u64_digits10_exact_pow10",
+            "u64_digits10_bounds",
+            "direct_dec_len_conservation",
+            "direct_dec_pair_step_exact",
+            "direct_dec_string_words_bound",
+            "arith_shift_right_fixnum_range",
+            "arith_shift_right_saturate_exact",
+            "bitwise_leaf_dispatch_exact",
+            "number_to_string_public_outline_equiv",
+            "lfq_phys_slot_range",
+            "lfq_phys_slot_injective",
+            "lfq_phys_slot_surjective",
+            "lfq_phys_slot_stripe_separation",
+            "lfq_deq_closed_latch_direct_faa",
+            "lfq_deq_cache_update_monotone_bounded",
+            "lfq_deq_shallow_vs_deep_partition",
+            "actlog_modularization_complete_conservation",
+        ):
+            self.assertRegex(lean_w46, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w46 = (ROOT / w46["cbmcWave46DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w46)
+        for sym in ("N_THREADS", "PROP", "MUTANT_ID == 1", "MUTANT_ID == 2", "MUTANT_ID == 3", "MUTANT_ID == 4", "MUTANT_ID == 5", "MUTANT_ID == 6"):
+            self.assertIn(sym, cbmc_w46)
+
+        self.assertEqual(w46["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w46["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w46["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w46["lean4UnboundedNProof"]["cumulativeLean4Files"], 28)
+        self.assertEqual(w46["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 651)
+        self.assertEqual(w46["cbmcWave46DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w46["cbmcWave46DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w46["cbmcWave46DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w46["cbmcWave46DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w46["cbmcWave46DirectIncludeProductionPso"]["cumulativeCbmcModels"], 40)
+        self.assertEqual(w46["cbmcWave46PsoMutants"]["killed"], 6)
+        self.assertEqual(w46["numLeafAndDirectDecimalFormatting"]["arithmeticShiftGroupDemandEnterCount"], 0)
+        self.assertEqual(w46["numLeafAndDirectDecimalFormatting"]["numberToStringGroupDemandEnterCount"], 0)
+        self.assertEqual(w46["numLeafAndDirectDecimalFormatting"]["numberToStringFrameBytesAfter"], 0)
+        self.assertEqual(w46["numLeafAndDirectDecimalFormatting"]["numberToStringSavedRegsAfter"], 0)
+        self.assertEqual(w46["losslessActlogFinalCRuntimeModularization"]["actlogObjDisasmDiffBytes"], 0)
+        self.assertEqual(w46["losslessActlogFinalCRuntimeModularization"]["actlogEnabledActivityLogDisasmDiffBytes"], 0)
+        self.assertEqual(w46["losslessActlogFinalCRuntimeModularization"]["handWrittenCLibFilesModularized"], 14)
+        self.assertEqual(w46["losslessActlogFinalCRuntimeModularization"]["handWrittenCLibFilesTotal"], 14)
+        self.assertEqual(w46["losslessActlogFinalCRuntimeModularization"]["cumulativeModularizedRuntimeLines"], 103493)
+        self.assertEqual(w46["runtimeAsanUbsanQualification"]["passed"], 82)
+        self.assertEqual(w46["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w46["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w46["runtimeTsanQualification"]["passed"], 82)
+        self.assertEqual(w46["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w46["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w46["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 104)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
