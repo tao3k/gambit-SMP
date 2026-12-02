@@ -1825,3 +1825,48 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - Compiled 12-thread SMP =smp12-deep-perform=: *=1.23 -> 2.56 Mops/s (2.07x)=*; =smp12-gen-yield=: *=6.90 -> 8.02 Mops/s (1.16x)=*.
   - Matched 1-second macOS =sample=: on =deep-perform-resume=, =_platform_memset= dropped *=73 -> 0=* (*-100%*), =___H___kernel= (=##dynamic-env-bind=) dropped *=14 -> 0=* (*-100%*), and =%tc-fast= dropped *=14 -> 0=* (*-100%*); on =gen-yield=, =%gen-install-pframe!= dropped *=80 -> 34=* (*-57.5%*), =%return-oneshot-same-denv!= dropped *=49 -> 23=* (*-53.1%*), and =%tc-fast= dropped *=15 -> 0=* (*-100%*).
 - *Next-Milestone Priority (Program P35)*: Profile and optimize the remaining Scientific v2 I/O lagging workloads (=ht_async_pipe_pingpong= =0.663x=, =ht_async_tcp_stream= =0.774x=, =ht_async_unix_echo= =0.786x=) in =lib/gambit/fiber/io/= (=c-driver.scm= + =fd.scm= + =park.scm=) and run a full Scientific v2 re-evaluation to push overall geomean above =1.15x= and win share above =13/18=.
+
+
+* 144. Program P35 (Stage M83 / Phase C136): Native =(srfi 226)= Compile-Time Inline Accessor Macros, Direct Scoped Top-Level Continuation Marks & Barriers, & Zero-Allocation =continuation-mark-set-first= (=mark-first-f= =1.91x= CPU / =2.65x= Wall, =smp12-marks-barrier= =1.80x= / =5.40 Mops/s=, =barrier= =1.57x=, =mark-set-get= =1.40x=, =mshot-comp= =1.31x=, =1shot-comp= =1.15x=)
+
+** Gate G1 Controlled I/O Experiments & Native =(srfi 226)= Profiling
+
+- First evaluated three controlled A/B hypotheses on =lib/gambit/fiber/io/= via interleaved ABBA against P34 (confirming the existing 2-shard =(fd >> 3) % 2= + =ceil(surplus / 4)= + pre-park yield reactor is already at a macOS =kqueue= local optimum, where ~77% of active CPU is inside XNU =read=/=write=/=kevent= syscalls):
+  1. 4-shard + =(fd >> 1) % 4= + =ceil(surplus / 2)= regressed =ht_async_unix_echo= (=0.93x=, p99 =992 -> 1608us=) and =ht_async_tcp_fanout_128= (p99 =5727 -> 10211us=); isolated 4-shard + =(fd >> 1) % 4= with =ceil(surplus / 4)= regressed =ht_async_pipe_pingpong= (=0.86x=) and =ht_async_tcp_fanout_128= (=0.91x=) by breaking same-shard pipe-pair locality and increasing CPU burn (=3.21 -> 5.12= cores).
+  2. 2-shard + =%io-c-has-free-driver?= precheck + =ceil(surplus / 2)= regressed =ht_async_tcp_stream= (=0.73x=, 5/5 pairs) and =ht_async_tcp_echo= (=0.91x=).
+  3. 2-shard home-shard-first =poll-mode= (=1= on =idle-spins=0=, =2= on =idle-spins=4=) measured =0.9980x= geomean across 8 I/O workloads (=N=9= ABBA). All three were strictly reverted per Gate G6.
+- Pivoted to macOS-=sample= profiling of native =(srfi 226)= continuation marks, barriers, and composable continuations, identifying *three structural bottlenecks*:
+  1. Internal 1-instruction structure slot accessors (=%pf-handlers= =33= samples, =%pf-marks= =16=, =%st-*=, =%osc-*-fast=) and =%mc-ensure-tramp-denv-fast= (=29= samples) exceeded Gambit's per-caller inlining budget and degraded into out-of-line GVM calls (~15--20% of CPU on =1shot-comp= / =mshot-comp=).
+  2. Top-level =with-continuation-mark=, =with-continuation-marks=, and =call-with-continuation-barrier= (when =st.mc= is empty and =cur-eh= is not a trampoline) allocated 3--4 closures + cleanup handler and invoked =##dynamic-env-bind= (=82= =___H___kernel= samples + =60= =___gc_write_barrier_slow_val= samples on =mark-first-f=).
+  3. =(continuation-mark-set-first #f key)= allocated a full =continuation-mark-set= via =current-continuation-marks= (=79= + =26= samples) and always ran =assq= even on single-key frames; =%invoke-one-shot-cell= routed empty-metadata 1-arg composable invocations through =%invoke-composable-parts= instead of directly capturing =%composable-oneshot-replay-1!=.
+  - Also empirically rejected substituting =##continuation-graft-no-winding= inside =%abort-to-pframe!= (=0.69x= regression on =abort-prompt=, 1/7 wins; reverted immediately per Gate G6).
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/srfi226_direct_scoped_marks_barriers_and_fast_first_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=invAll= covering =invGuardEscapeKFalse=, =invDenvAndCacheCoherent=, =invGuardConsistent=, =invZeroViolations=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Srfi226DirectScopedMarksBarriersFastFirstProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across all 8 inductive transitions and =all_reachable_inv=.
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/srfi226_direct_scoped_marks_barriers_and_fast_first_pso.c=): *VERIFICATION SUCCESSFUL (0 of 24 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT_GUARD_NONNULL_ESCAPE_K=, =MUTANT_DIRECT_SCOPED_ON_NONEMPTY_MC=, =MUTANT_SKIP_DENV_RESTORE_ON_EXIT=, =MUTANT_SKIP_INNER_DW_UNWIND=, =MUTANT_SKIP_CONTINUABLE_RESTORE=, =MUTANT_MARK_FIRST_IGNORE_PROMPT_STOP=).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P34 vs P35 ABBA Results
+
+- *Modified Files in =lib/srfi/226/=* (7 files, =+473 / -191=, net =+282= LOC including =+96= LOC of targeted edge-case tests):
+  - =_internal#.scm= & =state.scm=: promoted internal 1-instruction slot accessors (=%st-*=, =%pf-*=, =%osc-*-fast=, =%osc-*-set!=, =%ms-frames-fast=, =%ms-prompts-fast=) and hot-path guards (=%mc-eh-trampoline-fast?=, =%mc-same-dynwind-fast?=, =%mc-ensure-tramp-denv-fast=, =%list-prefix-until-fast=) to hygienic compile-time =##define-macro=s while preserving all exported =srfi/226#= ABI procedures intact.
+  - =unwind.scm=: extended =%mc-unwind-and-raise!= to read =entry-dw= from =(%pf-tag f)= on ='unwind-guard= frames (keeping =escape-k = #f= for 100% =(gambit effect)= ABI compatibility) and added O(1) top-hit =%remove-mc-frame!=.
+  - =marks.scm= & =prompt.scm=: added zero-closure direct scoped top-level entry for =with-continuation-mark=, =with-continuation-marks=, and =call-with-continuation-barrier= (guarded strictly by =(null? (%st-mc st))= so =gframe= can never be captured inside a composable prefix), preserving tail-call =%mark-pop-ra=, transactional inner =dynamic-wind= unwind, continuable exception restoration, and multiple values; added zero-allocation live-stack =continuation-mark-set-first= on =#f= with exact prompt-tag stop and single-key fast check; added O(1) empty/single-guard fast path in =current-continuation-marks=.
+  - =cont.scm=: routed empty-metadata 1-arg one-shot composable invocations in =%invoke-one-shot-cell= directly to =##continuation-capture %composable-oneshot-replay-1!= and switched composable replay paths to inline fast macros & =%st-restore-mbh!=.
+  - =test/unwind-and-marks.scm=: added 18 edge-case tests verifying top-level direct-scoped mark/barrier transactional =dynamic-wind= unwind, continuable exception restoration (including post-return barrier re-entry enforcement), multiple values, 10,000-deep tail replacement, and zero-allocation =(continuation-mark-set-first #f k d tag)= prompt stopping.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=ERR_WARN_COUNT=0=* (both =226@gambit409008@C/226.o1= and =@js/226.o1= verified); Export Binding Audit *=43/43 checked, UNBOUND=0=*; =HYGIENE_ERRORS=0=.
+  - =(srfi 226)=: =p=1= *480/480*, =p=4= *480/480*, *10/10 consecutive =p=12= 488/488*.
+  - Cross-library suites: =(gambit effect)= =p=12= *707/707*, =(gambit fiber)= =p=12= *3776/3776*, =(gambit concurrent)= =p=4= *79/79*, =(srfi 230)= =p=4= *121/121*, =.data/srfi-oneshot-continuations= =test-native-gambit= *41/41* + =examples/algebraic-effects=.
+- *Gate G6 Interleaved P34 vs P35 ABBA Benchmarks (N=7 median, =p=12= compiled, CPU + Wall)*:
+  - =mark-first-f=: CPU *=247.7 -> 129.5 ns/op (1.91x, -47.7%, 7/7 wins)=*; Wall *=371.0 -> 140.2 ns/op (2.65x)=*.
+  - =smp12-marks-barrier= (12 threads): *=3.01 -> 5.40 Mops/s (1.80x, +79.4%, 7/7 wins)=*.
+  - =barrier=: CPU *=127.5 -> 81.4 ns/op (1.57x, -36.2%, 7/7 wins)=*; Wall *=262.7 -> 183.7 ns/op (1.43x)=*.
+  - =mark-set-get=: CPU *=231.2 -> 164.8 ns/op (1.40x, -28.7%, 7/7 wins)=*; Wall *=253.5 -> 172.3 ns/op (1.47x)=*.
+  - =mshot-comp=: CPU *=694.2 -> 528.6 ns/op (1.31x, -23.9%, 7/7 wins)=*; Wall *=1572.1 -> 1062.7 ns/op (1.48x)=*.
+  - =1shot-comp=: CPU *=633.8 -> 550.6 ns/op (1.15x, -13.1%, 6/7 wins)=*; Wall *=1222.8 -> 1215.4 ns/op (1.01x)=*.
+  - =call1cc=: CPU *=481.7 -> 445.4 ns/op (1.08x, -7.5%, 6/7 wins)=*; Wall *=1065.8 -> 989.2 ns/op (1.08x)=*.
+  - =abort-prompt=: CPU *=224.7 -> 222.2 ns/op (1.01x, 5/7 wins)=*; =prompt-only= & =mark-tail-repl=: CPU *=1.00x=* exact parity (=mark-tail-repl= Wall =1.28x=).
+  - Matched 1-second macOS =sample= on =mark-first-f=: =current-continuation-marks= dropped *=79 -> 0=* (*-100%*), =continuation-marks= dropped *=26 -> 0=* (*-100%*), =%tc-current= dropped *=32 -> 0=* (*-100%*), =___gc_write_barrier_slow_val= dropped *=60 -> 21=* (*-65.0%*), and =___H___kernel= dropped *=82 -> 42=* (*-48.8%*).
+- *Next-Milestone Priority (Program P36)*: Apply the same compile-time inline structure-accessor macro discipline across =lib/gambit/effect/= (=%ec-*=, =%gen-*=, =%frame-*=, =%cap-*=) and investigate fast-path =promote-one-shot-continuation!= / multi-shot replay and =call-in-one-shot-continuation= tail dispatch in =(srfi 226)=.
