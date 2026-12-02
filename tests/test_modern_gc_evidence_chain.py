@@ -920,7 +920,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         still_sweep_src = (ROOT / "vendor/gambit/lib/_mem/still-sweep.inc").read_text()
         copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
-        os_io_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text()
+        os_io_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_os_io").glob("*.inc"))
+        )
 
         self.assertIn("___ATOMIC_SLOT_ALWAYS_INLINE", rp_h)
         for sym in ("wb_young_lo_", "wb_young_span_"):
@@ -1780,6 +1782,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             ("(pt - t) == 1" in conc_src and "(pt - t) > 1" in conc_src)
             or ("(pt < b && (b - pt) > 1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
+            or ("prev_t < b_raw && (b_raw - prev_t) > ___FIX(1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
         )
         for sym in (
             "if (htyp == ___PERM)\n    return;",
@@ -2514,7 +2517,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         # ___heap_continue_on_free_section + os_io.c atomic port-slot stores,
         # and lossless 8-fragment lib/_c_intf/*.inc modularization (0-byte diff).
         coll_rnd_src = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
-        os_io_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text()
+        os_io_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text() + "\n" + "\n".join(
+            p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_os_io").glob("*.inc"))
+        )
         self.assertIn("___gc_futex_wake_one_u32(&g->scan_state[tw])", heap_sec_src)
         self.assertIn("while (___WORD_LOAD_RELAXED(&owner->chunk_gate_) != 0)", heap_sec_src)
         self.assertIn("if (heap_msection != 0 && ___ps->mem.young_still_objs_ != 0)", heap_sec_src)
@@ -2622,7 +2627,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("__atomic_store_n(&ps->field, (val), __ATOMIC_SEQ_CST)", sync_ops_src)
         self.assertIn("__atomic_load_n(wt_p, __ATOMIC_SEQ_CST)", sync_ops_src)
         self.assertIn("if (t == 448)", conc_scm_src)
-        self.assertIn("if (t0 >= 448)", conc_scm_src)
+        self.assertIn("if (t0_raw >= ___FIX(448))", conc_scm_src)
 
         os_tty_orch_src = (ROOT / "vendor/gambit/lib/os_tty.c").read_text()
         self.assertIn("OS_TTY_SOURCES =", lib_mk_src)
@@ -2709,7 +2714,99 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w41["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
         self.assertEqual(w41["unifiedMulticoreMatrixAndStress"]["passed"], 248)
         self.assertEqual(w41["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 93)
+
+        # Wave 42: Fused register-resident in-arena copy + outlined copy_movable_slow,
+        # exhaustive 32-subtype scan_mature_object_fast, certified 45-host procedure-host
+        # (gambit concurrent) + nursery %try-values-ok + zero-shift fixnum tickets,
+        # and lossless 12-fragment lib/_os_io/*.inc modularization (0-byte diff).
+        copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        gen_src = (ROOT / "vendor/gambit/lib/_mem/generational.inc").read_text()
+        self.assertIn("___gc_arena_fast_state", copy_res_src)
+        self.assertIn("copy_movable_slow", copy_res_src)
+        self.assertIn("___GC_FUSED_ARENA_COPY", copy_res_src)
+        self.assertIn("___sVECTOR == 0 && ___sBOXVALUES == 5 && ___sJAZZ == 7", obj_scan_src)
+        self.assertIn("scan_mature_object_fast", gen_src)
+        self.assertIn("procedure-host)", conc_scm_src)
+        self.assertIn("%try-values-ok", conc_scm_src)
+        self.assertIn("___BEGIN_ALLOC_VALUES(2UL)", conc_scm_src)
+        self.assertIn("t_raw < b_raw", conc_scm_src)
+
+        os_io_orch_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text()
+        self.assertIn("OS_IO_SOURCES =", lib_mk_src)
+        for os_io_frag in (
+            "device-groups.inc",
+            "nonblocking-pumps.inc",
+            "generic-devices.inc",
+            "timer-and-byte-streams.inc",
+            "serial-and-pipe-streams.inc",
+            "process-and-tls.inc",
+            "tcp-and-udp.inc",
+            "dir-evqueue-and-files.inc",
+            "process-spawn.inc",
+            "device-open-core.inc",
+            "device-open-net-dir.inc",
+            "device-select-and-setup.inc",
+        ):
+            self.assertIn(f'#include "_os_io/{os_io_frag}"', os_io_orch_src)
+            self.assertTrue((ROOT / "vendor/gambit/lib/_os_io" / os_io_frag).is_file())
+
+        w42 = receipt["verificationResults"]["wave42FusedCopyMatureScanMultiHostConcAndOsIoMod"]
+        lean_w42 = (ROOT / w42["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w42, re.M))
+        for thm in (
+            "fused_source_bounds_equiv",
+            "fused_step_refines_ref_safe",
+            "fused_step_traps_identically_on_census_overflow",
+            "fused_batch_refines_ref_aux",
+            "fused_batch_exact_refinement",
+            "scan_mature_fast_exact_equiv",
+            "scan_mature_partition_complete",
+            "fx_lt_iff",
+            "fx_ge_iff",
+            "fx_add_one",
+            "fx_sub_gt_one_iff",
+            "try_values_ok_safe_and_exact",
+            "os_io_12_fragment_line_conservation",
+        ):
+            self.assertRegex(lean_w42, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+        cbmc_w42 = (ROOT / w42["cbmcWave42ZeroHardcodeDynamicPso"]["model"]).read_text()
+        for sym in (
+            "MODEL_MAX_WORKERS",
+            "MODEL_PHASE",
+            "MUTANT_SKIP_CURSOR_FLUSH_ON_EXIT",
+            "MUTANT_SKIP_CENSUS_DEST_CHECK",
+            "MUTANT_MATURE_SCAN_MISS_BOXVALUES",
+            "MUTANT_NURSERY_VALUES_NO_LIMIT_CHECK",
+            "MUTANT_WS_OWNER_DROP_DEKKER_FENCE",
+            "MUTANT_LFQ_ZERO_SHIFT_WRONG_STEP",
+            "__CPROVER_ASYNC_1",
+        ):
+            self.assertIn(sym, cbmc_w42)
+            if sym.startswith("MUTANT_"):
+                self.assertIn(sym, blueprint)
+        self.assertEqual(w42["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w42["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w42["lean4UnboundedNProof"]["theoremsProved"], 13)
+        self.assertEqual(w42["lean4UnboundedNProof"]["cumulativeLean4Files"], 24)
+        self.assertEqual(w42["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 583)
+        self.assertEqual(w42["cbmcWave42ZeroHardcodeDynamicPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w42["cbmcWave42ZeroHardcodeDynamicPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w42["cbmcWave42ZeroHardcodeDynamicPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertEqual(w42["cbmcWave42PsoMutants"]["killed"], 6)
+        self.assertEqual(w42["losslessOsIoModularization"]["osIoObjDisasmDiffBytes"], 0)
+        self.assertEqual(w42["losslessOsIoModularization"]["cumulativeModularizedRuntimeLines"], 88659)
+        self.assertEqual(w42["arm64AndSanitizerAudits"]["installedConcurrentProcedureHosts"], 45)
+        self.assertEqual(w42["arm64AndSanitizerAudits"]["installedConcurrentDmbIshCount"], 0)
+        self.assertEqual(w42["runtimeTsanQualification"]["passed"], 74)
+        self.assertEqual(w42["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w42["runtimeAsanUbsanQualification"]["passed"], 74)
+        self.assertEqual(w42["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w42["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w42["unifiedMulticoreMatrixAndStress"]["passed"], 252)
+        self.assertEqual(w42["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 95)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
