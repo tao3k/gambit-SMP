@@ -1918,3 +1918,46 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =tail-nested=: =%find-entry-in-frame= *=65 -> 0=*.
     - =mshot-resume=: =%resume-checked-1!= *=115 -> 78 (-32.2%)=*, =%resume-checked= *=21 -> 0=*.
 - *Next-Milestone Priority (Program P37)*: Profile and eliminate cross-module =%make-mc-frame-9= allocation hops (=33--34= samples in =tail-cap-only= / =tail-handler-only=, =27= samples in =mshot=), investigate fast-path =promote-one-shot-continuation!= / =call-in-one-shot-continuation= tail dispatch in =(srfi 226)=, and audit GC write-barrier pressure (=___gc_write_barrier_slow_val=) across =effect= / =226= hot paths.
+
+* Section 146: Program P37 (Stage M85 / Phase C138) — Direct =R1= Prompt Return (=%mc-return1=), Zero-Closure =return-to-one-shot= / Single-Pass =call-in-one-shot=, & Cross-Library Inline =%mc-frame-type= Allocation
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Matched 1-second macOS =sample= profiles on P36 HEAD (=283a1a8b=) across =(srfi 226)= (=call-in-1shot-comp=, =call-in-1shot-noncomp=, =return-to-1shot=, =promote-mshot=) and =(gambit effect)= exposed three major structural bottlenecks:
+  1. =%prompt-cont!= and =%prompt-cont-scoped!= in =lib/srfi/226/prompt.scm= invoked =(call-with-values proc %mc-return-vals)= (=10--30= =##call-with-values= samples + =33--57= =%mc-return-vals= samples across all 4 SRFI-226 profiles) even though Gambit represents 0/2+/N multiple values as a first-class =##values= object in =R1= and =(%mc-return1 (proc))= transparently preserves all arities (0/1/2/3/N) across both =##continuation-return= and =%mc-try-reclaim-return!=.
+  2. =return-to-one-shot= / =return-to= allocated a thunk closure =(lambda () a1)= and routed through =%call-in-one-shot-cell= -> =%invoke-noncomp-thunk= (=126= samples, #1 hotspot), scanning =st.mc= twice and invoking =%mc-rebase-cont-denv= (=20= samples) + =%mc-diff-list= (=17= samples) on empty prefixes instead of dispatching directly to =%invoke-one-shot-cell= / =##continuation-return=. Similarly, =call-in-one-shot= / =call-in-one-shot-continuation= allocated =(lambda () (proc a1))= wrapper closures and lacked zero-closure =<=4=-arg composable (=31= samples in =%invoke-composable-thunk=) and single-pass non-composable (=118= samples in =%invoke-noncomp-thunk=) fast paths.
+  3. All 23 =%mc-frame= allocations in =lib/gambit/effect/= called =%make-mc-frame-9= across the module boundary into =226.o1= (=33--34= samples in =tail-cap-only= / =tail-handler-only=, =27= samples in =mshot=), spilling 6 of 9 arguments onto the Gambit stack on every allocation.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/srfi226_direct_prompt_return_call_in_fast_and_inline_frame_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=AllInvariants= covering =InvNeverBurnOnReject=, =InvNeverClearPromoted=, =InvPromotedAlwaysHasSubK=, =InvDwTransactional=, =InvMultiValueExact=, =InvInlineFrameExact=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/Srfi226DirectPromptReturnCallInFastInlineFrameProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 6 theorems (=direct_return1_preserves_all_arities=, =prevalidate_reject_preserves_live=, =promoted_cell_never_cleared=, =single_pass_fast_pframe_matches_two_pass=, =graft_1arg_equiv_thunk=, =inline_structure_frame_equiv_ctor=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/srfi226_direct_prompt_return_call_in_fast_and_inline_frame_pso.c=): *VERIFICATION SUCCESSFUL (0 of 10 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT=1..6=: composable rejection bypass, CAS-before-prevalidate burning live cell, clearing promoted =MULTISHOT_COW= slots, non-transactional early =mc= commit across =dynamic-wind=, multi-value arity truncation, and wrong inline =##structure= slot count).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P36 vs P37 ABBA Results
+
+- *Modified Files* (11 files total, =+609 / -210=, net =+399= LOC including =+122= LOC of targeted edge-case tests):
+  - =lib/srfi/226/= (6 files, =+579 / -187=):
+    - =226#.scm= & =state.scm=: exported immutable =%mc-frame-type= alongside =%make-mc-frame-9= (100% ABI-preserving) for inline zero-call =##structure= allocation.
+    - =prompt.scm=: replaced =(call-with-values proc %mc-return-vals)= with =(%mc-return1 (proc))= in =%prompt-cont!= and =%prompt-cont-scoped!=; reused hoisted =cur-denv= via =(##cdr (macro-denv-exception-handler cur-denv))=.
+    - =_internal#.scm= & =cont.scm=: added zero-closure =<=4=-arg =%composable-thunk-fast!=, single-pass =%commit-noncomp-thunk-fast!=, =%call-in-one-shot-cell-fast=, and =%call-in-continuation-fast= (using direct 0/1-arg =##continuation-graft sub-k proc [a1]= with zero argument-wrapper closure on same-dynwind fast paths); routed =return-to-one-shot= and =return-to= directly to =%invoke-one-shot-cell= / =%invoke-noncomp-cell= / =##continuation-return= with zero thunk closure; guarded empty-prefix rebasing across all composable/non-composable replay paths and switched =call/1cc= / =%rebind-noncomp-pframe= to inline fast macros.
+    - =test/unwind-and-marks.scm=: added 16 edge-case tests verifying 0/1/2/5-value direct prompt returns, =return-to-one-shot= / =return-to= multi-value delivery & non-destructive composable rejection, and single-pass 0/1-arg =call-in-one-shot-continuation= / =call-in-one-shot= across normal, =dynamic-wind=, and promoted multi-shot flows.
+  - =lib/gambit/effect/= (5 files, =+30 / -23=):
+    - =_internal#.scm=, =handler.scm=, =capability.scm=, =resume.scm=, & =generator.scm=: defined =%make-mc-frame-fast= expanding to =(##structure %mc-frame-type ...)= and replaced all 23 cross-module =%make-mc-frame-9= calls (=EFFECT_CROSS_MAKE_MC_FRAME_9=0= verified in compiled =effect.c=).
+- *Gate G4/G5 Verification*:
+  - Official C + JS builds: *=ERR_WARN_226=0=*, *=ERR_WARN_EFF=0=* (both =@C= and =@js= =.o1= verified); =226_EXPORTS_CHECKED=44 UNBOUND=0=; =HYGIENE_ERRORS=0=.
+  - =(srfi 226)=: =p=1= *496/496*, =p=4= *496/496*, *10/10 consecutive =p=12= 504/504*.
+  - =(gambit effect)=: =p=1= *718/718*, =p=4= *718/718*, *5/5 consecutive =p=12= 718/718*.
+  - Cross-library suites: =(gambit fiber)= =p=12= *3772/3772*, =(gambit concurrent)= =p=4= *79/79*, =(srfi 230)= =p=4= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Gate G6 Interleaved P36 vs P37 ABBA Benchmarks (N=7 median, compiled =p=1= & =p=12=, 14/14 positive CPU, 0 regressions)*:
+  - =226-call-in-1shot-nc=: CPU *=536.8 -> 395.4 ns/op (1.36x, -26.3%, 7/7 wins)=*; Wall *=581.4 -> 414.2 ns/op (1.40x, 7/7 wins)=*.
+  - =226-return-to-1shot=: CPU *=461.8 -> 363.5 ns/op (1.27x, -21.3%, 7/7 wins)=*; Wall *=489.5 -> 379.5 ns/op (1.29x, 7/7 wins)=*.
+  - =226-call-in-1shot-c=: CPU *=580.1 -> 459.5 ns/op (1.26x, -20.8%, 7/7 wins)=*; Wall *=618.1 -> 485.1 ns/op (1.27x, 6/7 wins)=*.
+  - =smp12-return-to-1s= (12 threads): CPU *=796.7 -> 633.3 ns/op (1.26x, 7/7 wins)=*; Wall *=198.5 -> 165.9 ns/op (1.20x)=*.
+  - =eff-tail-cap-only=: CPU *=84.4 -> 74.7 ns/op (1.13x, -11.5%, 6/7 wins; cumulative 1.75x vs P35)=*; Wall *=88.1 -> 77.4 ns/op (1.14x, 6/7 wins)=*.
+  - =226-prompt-only=: CPU *=157.8 -> 141.9 ns/op (1.11x, -10.1%, 7/7 wins)=*; Wall *=158.8 -> 147.2 ns/op (1.08x, 7/7 wins)=*.
+  - =eff-mshot-resume=: CPU *=817.4 -> 752.8 ns/op (1.09x, 7/7 wins)=*; Wall *=863.8 -> 785.4 ns/op (1.10x, 5/7 wins)=*.
+  - =smp12-prompt-only= (12 threads): CPU *=270.0 -> 249.2 ns/op (1.08x, 6/7 wins)=*; Wall *=63.9 -> 61.1 ns/op (1.05x)=*.
+  - =226-promote-mshot=: CPU *=740.0 -> 690.3 ns/op (1.07x, 6/7 wins)=*; =eff-deep-handler= *=1.05x (6/7)=*; =226-call1cc= *=1.03x (6/7)=*; =smp12-tail-cap= *=1.03x (5/7)=*; =226-1shot-comp= *=1.02x (6/7)=*; =eff-tail-handler= *=1.01x (5/7)=*.
+  - Matched 1-second macOS =sample= verification: =##call-with-values= *=30/26/10 -> 0=* (*-100%*), =%mc-return-vals= *=57/43/35/33 -> 0=* (*-100%*), =%invoke-noncomp-thunk= *=126 -> 0=* (=return-to-1shot=) and *=118 -> 0=* (=call-in-1shot-noncomp=), =%invoke-composable-thunk= *=31 -> 0=*, =%mc-rebase-cont-denv= *=20 -> 0=*, =%mc-diff-list= *=17 -> 0=*.
+- *Next-Milestone Priority (Program P38)*: Investigate eliminating =%rebind-noncomp-pframe= frame-clone allocations (=25--33= samples on =call/1cc= / =return-to-1shot= / =call-in-1shot=) when the active prompt frame is already single-owner or =eh-scope= already holds the outer handler, and evaluate inline =%mc-frame-type= allocation inside =(srfi 226)= itself plus =%make-one-shot-closure= single-slot cell capture.
