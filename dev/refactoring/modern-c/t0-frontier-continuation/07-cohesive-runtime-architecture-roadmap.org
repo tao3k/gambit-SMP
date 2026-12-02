@@ -1715,3 +1715,35 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =.data/srfi-oneshot-continuations=: =test-primitives= 49/49, =test-semantics= 16/16, =test-threading= 15/15, =test-native-gambit= *41/41 (5/5 @ =p=12=)*, R6RS syntax *8/8*, examples *3/3*.
   - =bench-oneshot.scm= (=p=12=): native =call/1cc= *=1,288 ns/op (0.776 Mops/s)=*, native one-shot composable *=1,505 ns/op (0.664 Mops/s, 3.8x vs shim)=*, 12-thread SMP native one-shot composable *=2.981 Mops/s aggregate (7.7x vs shim)=*.
 - *Next-Milestone Priority (Program P32)*: (1) Deduplicate shared =%fiber-k= recycle/oneshot-return inline C helpers across =(gambit fiber)= via a single internal macro/primitive while keeping zero-frame fast paths; (2) Investigate remaining =ht_effect_pingpong= (=0.76x=) and =ht_async_pipe_pingpong= (=0.75x=) gaps on latest =modern-c=.
+
+* 141. Program P32 (Stage M80 / Phase C133): Unified Canonical Nursery-Only =%fiber-k= Macro Pair, I/O-Yield-Handoff Generational Write-Barrier Closure, & -224 Net LOC Deduplication (Overall Geomean =1.104x=, Win Share =11/18=, Pingpong Slow WB =-32.3%=)
+
+** Gate G1 Full-Library Generational Audit & CPU Sampling Baseline
+
+- Synchronized against =origin/modern-c@b2764a9e= and audited *every* =ctx_f[10]= (=fk-pool=) and =___try_return_oneshot_fiber_cont= site across =lib/gambit/fiber/=, uncovering *four remaining mature->young write-barrier & unbounded-pool leaks* missed by P30 plus ~250 lines of copy-pasted inline C boilerplate across 6 switch sites:
+  1. =lib/gambit/fiber/io/park.scm= (=%io-park-and-pop-c!=): popped =ctx_f[10]= without checking nursery residency and recycled =___next_fk= without checking nursery residency or =plen < 64= capacity cap.
+  2. =lib/gambit/fiber/io/park.scm= (=%io-park-edge-c-sched!=): popped =ctx_f[10]= on the grafted =sched-k= I/O park path without checking nursery residency.
+  3. =lib/gambit/fiber/spawn.scm= (=%yield-push-and-pop-c!=): popped =ctx_f[10]= without checking nursery residency, called unconditional =___GC_WRITE_BARRIER= on immediate =___FAL=/=___VOID= stores, and recycled =___next_task= without nursery residency check or =plen < 64= cap.
+  4. =lib/gambit/fiber/channel.scm= (=%ch-send-recv-handoff-c!=): reused parked =rk= in-place (=rk[1] = raw-k=) forever even after Minor GC #1 promoted =rk= to mature space (or after cross-carrier migration), triggering =___gc_write_barrier_slow_val= on every ping-pong handoff.
+- Matched 2-second macOS =sample= baseline (=p=12=, 12 pairs) confirmed =133= slow write-barrier samples (=95= =slow_val= + =38= =slow=) on =fiber-send-recv!= pingpong and =58= =slow_val= samples (nearly 80% of =___try_return_oneshot_fiber_cont=) on =fiber-pipe= pingpong.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked Before Code Edits)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_unified_nursery_fk_macro_and_handoff_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=invAll= covering =invZeroMatureFkBarriers=, =invPoolBounded=, =invNoDanglingDirtyCardConts=, =invSatbSound=, =invNoLostFallbackConts=, =invPoolEpochConsistent= across all 8 carrier sites plus carrier migration).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberUnifiedNurseryFkMacroHandoffProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 7 inductive preservation & 1-hop convergence theorems (=channelSendRecvHandoff_converges_in_one_hop=).
+- *CBMC PSO Harness* (=dev/refactoring/modern-c/models/cbmc/fiber_unified_nursery_fk_macro_and_handoff_pso.c=): *VERIFICATION SUCCESSFUL (0 of 51 failed)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT_IO_PARK_NO_POP_CHECK=, =MUTANT_IO_YIELD_NO_POOL_CAP=, =MUTANT_HANDOFF_NO_NURSERY_GUARD=, =MUTANT_SKIP_MATURE_CONT_CLEAR=, =MUTANT_SKIP_SATB_ON_CLEAR=, =MUTANT_IO_DQ_DECLINE_NO_STASH=).
+
+** Gate G4--G6 Implementation, Deduplication, Stress Gates, & Scientific v2 Benchmarks
+
+- *Single Canonical Source of Truth in =lib/gambit/fiber/atomics.scm=*: defined =FIBER_FK_PTR_IN_NURSERY=, =fiber_fk_pool_flush_if_mature=, =FIBER_ZERO_EXTRA_GVM_REGS=, and =FIBER_FK_RECYCLE_AND_TRY_ONESHOT_RETURN= once (zero =goto= labels, strictly =do { ... } while (0)= / =static inline=) and routed all 9 sites across 9 files (=atomics.scm=, =context.scm=, =io/park.scm=, =spawn.scm=, =channel.scm=, =channel-recv.scm=, =channel-send.scm=, =select.scm=, =scheduler.scm=) through it: *9 files changed, +146 / -370 lines (-224 net LOC)*.
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=WARN_COUNT=0=*; Symbol-Closure Gate *=375 runtime exports + 1 macro, UNBOUND_COUNT=0=*; =HYGIENE_ERRORS=0=.
+  - Unit suites: =fiber= (=3774--3777= @ =p=1, 4= & *5/5 =p=12=*), =srfi/226= (*462/462* @ =p=1=, *470/470* @ =p=12=), =gambit/effect= (*707/707* @ =p=1, 12=), =concurrent= (*79/79*), =srfi/230= (*121/121*).
+  - Stress gates: *250/250* cross-GC 12-pair pingpong runs (45M round-trips, *0 hangs*), *15/15* =ht_async_tcp_select_mux=, *20/20* =ht_async_pipe_pingpong=, and *50/50* consecutive =Q_SLO 20k/50k/100k=.
+- *Gate G6 Matched =sample= & Scientific v2 Benchmarks (=/tmp/p32_postopt_final.json=, load =21.56 -> 23.31=)*:
+  - *Matched =sample= Write-Barrier Proof*: =fiber-send-recv!= slow write barriers dropped *=133 -> 90 (-32.3%)* (=slow_val= =95 -> 66= *-30.5%*, =slow= =38 -> 24= *-36.8%*); =fiber-pipe= wall time dropped *=9.650s -> 8.632s (-10.5% / 1.12x)*.
+  - *Scientific v2 18-Workload Matrix*: *Overall Geomean = =1.104x=* (up from =1.046x= in P30, *+5.5%*), *Scheduler Geomean = =1.107x=* (up from =1.033x=), *Sync Geomean = =2.189x=*, *Win Share = 11/18 (61.1%)*.
+    - =ht_effect_pingpong=: *=0.76x -> 0.81x=* vs Tokio (=P99 1,122 -> 884us -21.2%=; =N=7 ABBA= P32 vs P31 *=10.33M vs 9.47M ops/s, 1.090x=*).
+    - =ht_async_pipe_pingpong=: =C_op= slashed *=18.2 -> 14.3 us/op (-21.4%)* (=3-way same-load= P32 vs P31 *=194.3k vs 184.0k, 1.06x, 0.95x Tokio=*).
+    - =ht_async_buf_lines= (*1.12x* vs P31, *1.04x* Tokio), =ht_async_tcp_stream= (*1.09x* vs P31; 12-core scaling *5.66 GB/s = 0.98x Tokio*), =ht_async_udp_echo= (*1.03x* vs P31, *1.01x* Tokio), =ht_async_tcp_echo= (*1.01x* Tokio), =ht_async_ipv6_tcp_echo= (*1.07x* Tokio), =ht_async_tcp_fanout_128= (*1.02x* Tokio).
+- *Next-Milestone Priority (Program P33)*: (1) Profile the remaining =ht_async_pipe_pingpong= (=14.3 vs 6.9 us/op=) and =ht_async_unix_echo= (=20.4 vs 10.7 us/op=) syscall/kqueue overhead (=io/c-driver.scm= + =io/fd.scm=); (2) Evaluate native SRFI-226 + generational GC integration for zero-allocation delimited prompt capture (=call-with-continuation-prompt= fast path) so user-level effect handlers inherit the same mature-card discipline.
