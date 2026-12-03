@@ -587,6 +587,25 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3af] missing required Model-45 lockfile/unified-build construct `{req}`"
                 )
 
+    # Rule 3ag: Model 46 (gxtest_unified_cas_and_daemon_attach.qnt) binding:
+    #   - gxtest.ss must provide live daemon `(ping)` probe (`gxtest-try-daemon-port`),
+    #     workspace target-scope check (`gxtest-daemon-target-ids`), relocatable cross-machine
+    #     CAS key normalization (`gxtest-relocatable-path`), verified pass-only Remote CAS
+    #     (`gxtest-cas-hit?`, `gxtest-cas-publish-pass!`), and hidden dot-dir skip in recursive discovery!
+    if rel_path == "tools/gxtest.ss":
+        for req in (
+            "gxtest-try-daemon-port",
+            "gxtest-daemon-target-ids",
+            "gxtest-relocatable-path",
+            "gxtest-cas-hit?",
+            "gxtest-cas-publish-pass!",
+            '(string-prefix? "." arg)',
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ag] missing required Model-46 unified gxtest construct `{req}`"
+                )
+
     return errors
 
 
