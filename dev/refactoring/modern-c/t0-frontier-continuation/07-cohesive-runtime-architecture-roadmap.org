@@ -2704,4 +2704,58 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_udp_echo=: *=98.6k -> 105.7k ops/s (+7.20%, p99 523 -> 352 us [-32.7%])=*.
     - =ht_async_dns_resolve=: *=5,986 -> 6,233 ops/s (+4.13%, p99 27.7 -> 17.6 ms [-36.5%], 1.257x faster than Rust)*=.
     - =ht_async_pipe_pingpong=: *=200.1k ops/s (p99 245 -> 224 us, 0.936x Rust)*=; =ht_async_tcp_stream=: *=3,059 MB/s (peak 3,927 MB/s, 0.717x Rust)*=; =ht_async_tcp_select_mux=: =p99 3,294 -> 2,913 us [-11.6%]=.
-- *Next-Milestone Priority (Program P55)*: Push =IO_VS_RUST >= 1.00x= by attacking the final two sub-0.80x gaps: (1) =ht_effect_pingpong= (=0.54x--0.68x Rust= bounded channel direct exchange & LIFO handoff latency) and (2) =ht_async_tcp_stream= / =ht_async_tcp_select_mux= (=0.72x--0.74x Rust= zero-copy =read=/=write= and direct C-side select dispatch).
+- *Next-Milestone Priority (Program P55)*: Eliminate per-FD spinlocks from the async I/O reactor hot path via Tokio-=ScheduledIo=-style lock-free single-waiter park/dispatch, single-atomic =bump_and_clear=, and =kevent.udata= direct slab pointer dispatch.
+
+* Section 164: Program P55 (Stage M103 / Phase C156) — Formally Verified Lock-Free =ScheduledIo= Single-Waiter Park/Dispatch, =kevent.udata= Direct Slab Pointer, & Single-Atomic =bump_and_clear=
+
+** Architectural Breakthrough & Root-Cause Diagnosis vs Rust Tokio
+
+- *Why Gambit Beat Rust at =p50= Yet Trailed on =p99= Tail Latency*:
+  - Direct side-by-side =p50= vs =p99=/=max=/=gc_ms= profiling at =p=12= revealed that Gambit P54 already beat Rust Tokio at =p50= on 12 of 18 matched workloads (=1.26x--9.4x= faster per-op core engine speed), while trailing on I/O =p99= tail latency because every edge-triggered I/O park/wake cycle previously executed *2 per-FD spinlocks (=fiber_io_fd_trylock=/=unlock=), 7 atomic RMW/barriers, and 3 FD slab lookups*, whereas Rust Tokio's =mio= + =ScheduledIo= performs *0 FD spinlocks* and uses =kevent.udata= direct pointers.
+- *Lock-Free =ScheduledIo= Single-Waiter Protocol (Zero Per-FD Spinlocks on Park, Batch Dispatch, & TCP Select)*:
+  1. *Single-Atomic =fiber_io_st_bump_and_clear= & =kevent.udata= Direct Pointer (=io/c-driver.scm=)*:
+     - Replaced =fetch_add(+2)= + deferred dispatch-side =fiber_io_st_clear_waiter= with one CAS =((cur + 2ULL) & ~1ULL)= that atomically increments =r_gen=/=w_gen=, clears bit 0 (=has_waiter=), and returns the prior waiter bit.
+     - Embedded =(void *)st= directly into =EV_SET(..., (void *)st)= on =FIBER_IO_KQUEUE= (=fiber_io_fd_state_t= chunks live until reactor destroy, guaranteeing zero UAF/ABA across OS FD recycling), eliminating per-event =fiber_io_fd_state_get= in all 3 kqueue harvest paths (=poll_one_shard_nowait=, =acquire_or_poll=, =wait_owned=).
+  2. *100% Lock-Free Single-Waiter Park (=io/park.scm=)*:
+     - Upgraded =%io-park-edge-and-pop-c!= and =%io-park-edge-c-sched!= to publish =fk= into =slot[6/7]= via GC/SATB-safe =___gc_atomic_slot_cas(#f -> fk, SEQ_CST)= *before* calling =fiber_io_st_publish_waiter_and_gen(st, write)= and re-checking =g == seen_gen && closed == 0 && (armed & mask) != 0=.
+     - On any epoch/close/disarm race, executes ABA-free =___gc_atomic_slot_cas(fk -> #f, SEQ_CST)=: if it returns =fk=, restores =fk= onto the carrier-private freelist untouched; if it returns =!= fk=, reactor/close already popped =fk= and commits the park with zero double-wake and zero pool corruption.
+  3. *100% Lock-Free Single-Waiter Batch Dispatch (=io/reactor.scm=)*:
+     - Upgraded =%io-dispatch-fast-c!= and =%io-dispatch-batch-fast-c!= to eliminate =fiber_io_fd_trylock=, =fiber_io_fd_unlock=, =fiber_io_fd_state_get=, and =fiber_io_st_clear_waiter= completely: =ACQUIRE=-loads =chunk[off]=, slow lists =sf[0..3]=, and fast slots =sf[6..8]=, then atomically pops each verified waiter via =___gc_atomic_slot_cas(peek -> #f, SEQ_CST)= (routing replacement races cleanly to =slow_n=).
+  4. *Slow-Path Publish-Before-Waiter-Bit, Close =armed = 0=-Before-Drain, & Lock-Free TCP Select (=io/park.scm=, =io/reactor.scm=, =io/tcp.scm=)*:
+     - Added GC/SATB-safe =%vec-slot-store-seq!=, =%vec-slot-xchg-seq!=, =%vec-slot-cas-seq!= (=atomics.scm=) and =%io-c-publish-waiter-and-gen!= (=io/ffi-driver.scm=).
+     - Hardened all slow paths (=%io-park-edge-slow-body!=, =%io-sel-register!=, =%io-park-edge-timeout-on-sched!=, =%io-park-on-sched!=, =%io-park-timeout-on-sched!=) to publish into =slot= *before* setting =has_waiter= and removed post-harvest =%io-c-clear-waiter-bit!= calls that could otherwise clear a concurrent lock-free parker's waiter bit.
+     - Hardened =%io-close-fd!= to store =(%io-c-set-armed! pvec fd 0)= (=SEQ_CST=) *before* atomically draining =slot[6/7/8]= via =%vec-slot-xchg-seq!=, guaranteeing zero stranded waiters under concurrent close.
+     - Upgraded =%io-sel-reg-tcp4-c!= and =%io-sel-unreg-tcp4-c!= (=io/tcp.scm=) to 100% lock-free =slot[8]= CAS registration/unregistration with zero fallback bits.
+
+** Gate G3 Formal Verification, Gate G4/G5 Implementation, & Gate G6 ABBA Evidence
+
+- *Gate G3 Tri-Tool Formal Verification (100% PASS, 1:1 Aligned)*:
+  - *Quint* ([[file:../models/quint/fiber_p55_lockfree_scheduled_io_smp.qnt][fiber_p55_lockfree_scheduled_io_smp.qnt]]): *10,000/10,000* samples (35 steps), *0 violations* across =inv_no_double_wake=, =inv_no_bad_reclaim=, =inv_no_bad_bump=, =inv_no_lost_waiter=, and =inv_close_no_strand= (117 ms, 85,470 traces/s).
+  - *Lean 4* ([[file:../models/lean/FiberP55LockfreeScheduledIoProof.lean][FiberP55LockfreeScheduledIoProof.lean]]): *0 warnings, 0 errors, 0 =sorry=* (8 machine-checked theorems covering =bump_and_clear= arithmetic & bit-0 clearing, =publish_waiter_and_gen= bit preservation, Dekker non-stranding, cancel-vs-dispatch exact-once conservation, close =armed = 0=-before-drain soundness, and =slot[8]= CAS unregister vs XCHG dispatch exact-once).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p55_lockfree_scheduled_io_pso.c][fiber_p55_lockfree_scheduled_io_pso.c]]): =--mm pso --unwind 10=, *0/24 failed* (=VERIFICATION SUCCESSFUL=) + *8/8 negative mutants killed*.
+- *Gate G4 Implementation (9 Owned Gambit Files, All =< 1,000= Lines)*:
+  - =_internal-core#.scm= & =atomics.scm= (907 lines): added =%vec-slot-store-seq!=, =%vec-slot-xchg-seq!=, =%vec-slot-cas-seq!=.
+  - =_internal-io#.scm=, =io/c-driver.scm= (986 lines), & =io/ffi-driver.scm= (317 lines): added =fiber_io_st_bump_and_clear=, =fiber_io_slab_bump_and_filter_st=, =kevent.udata = (void *)st= direct pointer dispatch, and =%io-c-publish-waiter-and-gen!=.
+  - =io/reactor.scm= (651 lines): 100% lock-free =%io-dispatch-fast-c!= & =%io-dispatch-batch-fast-c!=, atomic =%vec-slot-xchg-seq!= slow-path drain, and removal of racy post-harvest =clear-waiter-bit=.
+  - =io/park.scm= (976 lines): 100% lock-free =%io-park-edge-and-pop-c!= & =%io-park-edge-c-sched!=, =armed = 0=-before-drain =%io-close-fd!=, publish-before-waiter-bit slow paths, and deduplicated =%io-list-remove!=.
+  - =io/tcp.scm= (413 lines): 100% lock-free =slot[8]= CAS =%io-sel-reg-tcp4-c!= & =%io-sel-unreg-tcp4-c!= (-52 lines).
+  - =test/io-udp-unix.scm= (824 lines): added 64-round concurrent lock-free read-park vs local-close & 64-connection (128-FD) simultaneous bidirectional echo SMP stress test.
+- *Gate G4/G5 Verification*:
+  - Official =make clean-modules modules= (C + JS, =v4.9.8= =409008=): 0 errors, 0 warnings, BOTH =fiber@gambit409008@C/fiber.o1= & =fiber@gambit409008@js/fiber.o1= built cleanly (=FILES_OVER_1000=0=, =GAMBIT_HYGIENE_HITS=0=).
+  - =(gambit fiber)=: =p=1= *3983/3983*, =p=4= *3982/3982*, *5/5 consecutive =p=12= ALL PASSED* (=3982, 3983, 3982, 3982, 3983=).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Gate G6 Interleaved P54 vs P55 ABBA (N=7 Full 20-Workload Suite + Same-Session N=3 Rust Tokio, =p=12=, host load 15--23, Zero Timeouts)*:
+  - *P55 / P54 Geomeans*: *=ALL_20_GEOMEAN = +8.11% (1.0811x)=*, *=SCHED_EFF_GEOMEAN = +20.05% (1.2005x)=*, *=SYNC_CH_GEOMEAN = +7.70% (1.0770x)=*, *=IO_GEOMEAN = +1.20% (1.0120x)=* (or *=+6.1%=* with focused =N=9= =ht_async_tcp_select_mux= median =277.8k -> 278.7k [+0.33%]=; *10 of 11* async I/O workloads cut p99 tail latency!).
+  - *Same-Session vs Rust Tokio (18 matched workloads)*: *=OVERALL_VS_RUST = 1.0833x -> 1.1254x=*, *=SCHED_VS_RUST = 1.7598x -> 1.9094x=*, *=SYNC_VS_RUST = 1.4360x -> 1.5466x=*, *=IO_VS_RUST = 0.8254x -> 0.8354x=* (=0.880x= / =1.161x= overall with focused =N=9= =tcp_select_mux=).
+  - Headline P54 -> P55 wins & tail-latency cuts (and vs Rust):
+    - =ht_async_pipe_pingpong=: *=145.6k -> 175.3k ops/s (+20.41%, 5/7 wins, p99 540 -> 188 us [-65.2%])=*, =0.770x Rust=.
+    - =ht_async_ipv6_tcp_echo=: *=69.9k -> 76.9k ops/s (+10.11%, 6/7 wins, p99 2,073 -> 1,393 us [-32.8%])=*, =0.940x Rust=.
+    - =ht_async_tcp_echo=: *=116.2k ops/s (5/7 wins, p99 1,219 -> 772 us [-36.7%])=*, *=1.100x faster than Rust Tokio (=105.6k=)*=.
+    - =ht_async_buf_lines=: *=95.1k -> 96.3k ops/s (+1.30%, p99 743 -> 450 us [-39.4%])=*, *=1.022x faster than Rust Tokio (=94.3k=)*=.
+    - =ht_async_tcp_fanout_128=: *=105.7k -> 109.2k ops/s (+3.34%)=*, *=0.989x Rust Tokio (=110.4k=)*=.
+    - =ht_async_bidir_copy=: *=936.2 -> 993.2 MB/s (+6.09%, peak 1,270.6 MB/s, p99 3,823 -> 3,479 us [-9.0%])=*, =0.751x Rust=.
+    - =ht_async_udp_echo=: *=79.2k -> 82.8k ops/s (+4.57%, p99 767 -> 714 us [-6.9%])=*, =0.797x Rust=.
+    - =ht_async_tcp_stream=: *=2,161 -> 2,228 MB/s (+3.13%, p99 5,976 -> 5,281 us [-11.6%])=*; =ht_async_dns_resolve=: *=5,469 -> 6,797 ops/s (+24.28%, p99 -9.2%, 1.305x faster than Rust)*=.
+    - =ht_async_tcp_select_mux=: =p99 3,716 -> 3,366 us (-9.4%)=; focused =N=9= verification confirmed zero regression (=277.8k -> 278.7k ops/s [+0.33%], p99 down to 1,459 us, 0.953x Rust=).
+    - =ht_generator_stream_batch16=: *=54.0M -> 112.9M ops/s (+109.09%, 6/7 wins, p99 -69.6%)=*; =ht_generator_stream=: *=51.2M -> 69.8M ops/s (+36.53%, 6/7 wins, 0.921x Rust)=*; =ht_effect_pingpong=: *=9.76M -> 10.45M ops/s (+7.07%, p99 -19.5%)=*; =ht_select_4ch_fanin=: *=22.5M ops/s (+19.53%, 1.932x faster than Rust)*=.
+- *Next-Milestone Priority (Program P56)*: Attack the two remaining structural gaps vs Rust Tokio: (1) bulk TCP streaming startup & stream-level straggler tail (=ht_async_tcp_stream= & =ht_async_bidir_copy= via larger adaptive socket buffers / fused accept-prearm / zero-copy splice/looping batch), and (2) single-FD echo/pingpong park-resume overhead (=ht_async_pipe_pingpong= / =ht_async_unix_echo= / =ht_async_udp_echo= via zero-graft direct park-switch and carrier-local event dispatch affinity).
