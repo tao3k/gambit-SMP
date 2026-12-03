@@ -929,6 +929,105 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ar] missing required Model-57 daemon executable parity construct `{req}`"
                 )
 
+    # Rule 3as: Model 58 (gxtest_capability_isolation_and_make_wave_reclaim.qnt) & Model 47
+    # structural binding (closes the exact abstraction gap caught on downstream C-FFI suites):
+    #   - tools/gxtest.ss must:
+    #       1. Classify direct + transitive FFI / native-dylib / global-pool tests (`:std/ffi`,
+    #          `begin-ffi`, `c-lambda`, `/ffi`, `/csrc/`, `shutdown-`, `gxtest-user-module-import?`);
+    #       2. In `run-proc-phase!`, pass `isolate? = #t` (NEVER `#f`) to `run-isolated-tests`;
+    #       3. In `run-pool-worker-actor!`, check `(test-file-requires-process? file` and route
+    #          to `run-single-isolated!` BEFORE spawning/reusing any persistent `--worker-token`;
+    #       4. In `run-worker`, check `lingering-th?` and post-GC `##process-statistics` vs
+    #          `##get-max-heap` and emit `:recycle` then exit cleanly (`(if recycle? 0 (loop))`).
+    #   - std/make.ss must:
+    #       1. Define `bounded-import-module` acquiring `expand-sem` with `unwind-protect`
+    #          release and ZERO `completion-wait!` / `channel-put` inside `bounded-import-module`;
+    #       2. Trigger periodic `(##gc)` reclaim in `build-worker`.
+    if rel_path == "tools/gxtest.ss":
+        for req in (
+            ":std/ffi",
+            "begin-ffi",
+            "c-lambda",
+            "shutdown-",
+            "/csrc/",
+            "gxtest-user-module-import?",
+            "test-file-requires-process?",
+            "test-file-requires-fresh-process?",
+            ":recycle",
+            "lingering-th?",
+            "##process-statistics",
+            "##get-max-heap",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] missing required Model-58 capability isolation / worker recycle construct `{req}`"
+                )
+        m_proc_phase = re.search(
+            r"\(def \(run-proc-phase!\)(.*?)\(if overlap\?", cleaned, re.S
+        )
+        if not m_proc_phase:
+            errors.append(
+                f"src/{rel_path}: [Rule 3as] missing `run-proc-phase!` in `run-hybrid-tests`"
+            )
+        else:
+            pp_body = m_proc_phase.group(1)
+            if re.search(r"proc-w\s+#f\s+#f\b", pp_body):
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] `run-proc-phase!` passes `isolate? = #f` for global-cap `proc-files` (must be `#t` to prevent cross-test persistent worker hangs)"
+                )
+            if not re.search(r"proc-w\s+#f\s+#t\b", pp_body):
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] `run-proc-phase!` must explicitly pass `isolate? = #t` (`proc-w #f #t`)"
+                )
+        m_pool_actor = re.search(
+            r"\(def \(run-pool-worker-actor!.*?\(def \(run-isolated-worker-actor!",
+            cleaned,
+            re.S,
+        )
+        if not m_pool_actor:
+            errors.append(
+                f"src/{rel_path}: [Rule 3as] missing `run-pool-worker-actor!` definition"
+            )
+        else:
+            pa_body = m_pool_actor.group(0)
+            req_idx = pa_body.find("(test-file-requires-fresh-process? file")
+            spawn_idx = pa_body.find("spawn-worker")
+            if req_idx < 0 or (spawn_idx >= 0 and req_idx > spawn_idx):
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] `run-pool-worker-actor!` must guard with `(test-file-requires-fresh-process? file ...)` -> `run-single-isolated!` BEFORE `spawn-worker`/reuse"
+                )
+        m_run_worker = re.search(
+            r"\(def \(run-worker\b.*?\(def \(run-tests\b", cleaned, re.S
+        )
+        if not m_run_worker or "(if recycle? 0 (loop))" not in m_run_worker.group(0):
+            errors.append(
+                f"src/{rel_path}: [Rule 3as] `run-worker` must exit cleanly on `:recycle` (`(if recycle? 0 (loop))`)"
+            )
+    if rel_path == "std/make.ss":
+        for req in ("expand-sem", "bounded-import-module", "##gc"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] missing required Model-58 bounded expansion / periodic reclaim construct `{req}`"
+                )
+        m_bim = re.search(
+            r"\(def \(bounded-import-module\b.*?\(def rebuilt-any\?", cleaned, re.S
+        )
+        if not m_bim:
+            errors.append(
+                f"src/{rel_path}: [Rule 3as] missing `bounded-import-module` leaf-scoped helper"
+            )
+        else:
+            bim_body = m_bim.group(0)
+            if "unwind-protect" not in bim_body or "semaphore-release! expand-sem" not in bim_body:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3as] `bounded-import-module` must release `expand-sem` inside `unwind-protect`"
+                )
+            for forbidden in ("completion-wait!", "channel-put"):
+                if forbidden in bim_body:
+                    errors.append(
+                        f"src/{rel_path}: [Rule 3as] `bounded-import-module` must NEVER hold `expand-sem` across `{forbidden}` (deadlock risk)"
+                    )
+
     return errors
 
 

@@ -411,30 +411,56 @@ def run_quint_sim(
     invariant: str,
     samples: int = 2000,
     steps: int = 160,
+    shards: int = 1,
 ) -> bool:
-    cmd = [
-        QUINT,
-        "run",
-        str(inst_path),
-        "--init",
-        init,
-        "--invariant",
-        invariant,
-        "--max-samples",
-        str(samples),
-        "--max-steps",
-        str(steps),
-    ]
-    sim_timeout = max(180, (samples * steps) // 30000)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout)
-    out = p.stdout + "\n" + p.stderr
-    ok = p.returncode == 0 and "[ok]" in out
+    eff_shards = max(1, min(shards, samples)) if samples >= 100000 else 1
+
+    def _run_shard(shard_idx: int, shard_samples: int) -> tuple[bool, str]:
+        cmd = [
+            QUINT,
+            "run",
+            str(inst_path),
+            "--init",
+            init,
+            "--invariant",
+            invariant,
+            "--max-samples",
+            str(shard_samples),
+            "--max-steps",
+            str(steps),
+        ]
+        if eff_shards > 1:
+            cmd.extend(["--seed", str(10007 + shard_idx * 7919)])
+        sim_timeout = max(300, (shard_samples * steps) // 10000)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout)
+        out = p.stdout + "\n" + p.stderr
+        return (p.returncode == 0 and "[ok]" in out), out
+
+    if eff_shards == 1:
+        ok, out = _run_shard(0, samples)
+        fail_out = "" if ok else out
+    else:
+        base_n = samples // eff_shards
+        rem = samples % eff_shards
+        shard_counts = [base_n + (1 if i < rem else 0) for i in range(eff_shards)]
+        ok = True
+        fail_out = ""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_shards) as pool:
+            futs = [pool.submit(_run_shard, i, n) for i, n in enumerate(shard_counts)]
+            for fut in concurrent.futures.as_completed(futs):
+                s_ok, s_out = fut.result()
+                if not s_ok:
+                    ok = False
+                    if not fail_out:
+                        fail_out = s_out
+
+    shard_tag = f" shards={eff_shards}" if eff_shards > 1 else ""
     print(
-        f"[{'SIM-OK' if ok else 'SIM-FAILED'}] {display_name} init={init} samples={samples} steps={steps}",
+        f"[{'SIM-OK' if ok else 'SIM-FAILED'}] {display_name} init={init} samples={samples} steps={steps}{shard_tag}",
         flush=True,
     )
     if not ok:
-        print(out[-1500:], flush=True)
+        print(fail_out[-1500:], flush=True)
         return False
     return True
 
@@ -1656,6 +1682,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m55_qnt = instantiate_model(tmp_dir, "rcu_method_specializer_module_registry_and_single_source_probes", {}, "m0")
     m56_qnt = instantiate_model(tmp_dir, "worker_heap_cap_and_lazy_ssxi_inline_rules", {}, "m0")
     m57_qnt = instantiate_model(tmp_dir, "gsc_worker_memory_bound_and_daemon_exe_parity", {}, "m0")
+    m58_qnt = instantiate_model(
+        tmp_dir,
+        "gxtest_capability_isolation_and_make_wave_reclaim",
+        {"N_WORKERS": 2, "N_MODULES": 3, "EXPAND_CAP": 1, "RECLAIM_STRIDE": 2},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1784,6 +1816,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugPureCrashPoisonsOrCaches",
             "initBugCapTestRunsInProcess",
             "initBugDoubleReleaseMemCorrupt",
+            "initBugCapReusesPersistentWorker",
         ]),
         (m48_qnt, "M48_self_hosting_incremental_build_pipeline[tlc]", [
             "initBugSsiCutoffStaleTrap",
@@ -1875,6 +1908,17 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugDaemonDropsExes",
             "initBugStaleExeFastCache",
         ]),
+        (m58_qnt, "M58_gxtest_capability_isolation_and_make_wave_reclaim[tlc,w=2,m=3,cap=1]", [
+            "initBugHybridProcPhaseReusesPool",
+            "initBugParallelPoolRunsFfiTest",
+            "initBugFfiImportMissedByClassifier",
+            "initBugTransitiveFfiMissedByClassifier",
+            "initBugReuseBloatedTestWorker",
+            "initBugReuseDirtyThreadWorker",
+            "initBugUnboundedExpandStorm",
+            "initBugExpandSemHeldAcrossDepWait",
+            "initBugSkipPeriodicMakeGc",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1890,38 +1934,48 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
 
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
+    m58_samples = max(1000000, m0_samples)
+    m58_tag_k = f"{m58_samples // 1000}k"
     sim_specs = [
-        ("memo_dice_epoch_invalidation", {}, f"M33_memo_dice[{sim.label},{tag_k}]", 120),
-        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": oversub_n}, f"M34_oneshot_fiber[{sim.label},f={oversub_n},{tag_k}]", 160),
-        ("cas_atomic_commit_and_gc", {"N_WORKERS": oversub_n}, f"M35_cas_commit_gc[{sim.label},w={oversub_n},{tag_k}]", 160),
-        ("unified_resource_broker_pipeline", {"MAX_CPU": 6, "N_PARENTS": oversub_n}, f"M36_resource_broker[{sim.label},cpu=6,p={oversub_n},{tag_k}]", 180),
-        ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},{tag_k}]", 120),
-        ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},{tag_k}]", 120),
-        ("compiler_graph_cas_cutoff", {"N_WORKERS": oversub_n}, f"M39_compiler_cas_cutoff[{sim.label},w={oversub_n},{tag_k}]", 120),
-        ("workspace_pkg_dag_and_exe_cas", {"N_WORKERS": oversub_n, "CPU_CAP": 6}, f"M40_workspace_pkg_exe_cas[{sim.label},w={oversub_n},cpu=6,{tag_k}]", 140),
-        ("cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": oversub_n}, f"M41_cas_sync_monorepo[{sim.label},w={oversub_n},{tag_k}]", 140),
-        ("exe_object_cas_and_readthrough_mirror", {"N_WORKERS": oversub_n}, f"M42_exe_obj_readthrough[{sim.label},w={oversub_n},{tag_k}]", 140),
-        ("http_cas_transport_and_monorepo_test_guard", {}, f"M43_http_cas_monorepo_test[{sim.label},{tag_k}]", 140),
-        ("http_cas_rbac_parallel_sync_and_pkg_deps", {}, f"M44_http_rbac_par_sync_deps[{sim.label},{tag_k}]", 140),
-        ("manifest_lock_and_unified_build_attach", {}, f"M45_manifest_lock_unified_build[{sim.label},{tag_k}]", 140),
-        ("gxtest_unified_cas_and_daemon_attach", {}, f"M46_gxtest_cas_daemon[{sim.label},{tag_k}]", 140),
-        ("asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, f"M47_asym_broker_rss_gxtest[{sim.label},{tag_k}]", 140),
-        ("self_hosting_incremental_build_pipeline", {}, f"M48_self_host_incr_build[{sim.label},{tag_k}]", 140),
-        ("native_mn_memo_and_fastpath_db", {}, f"M49_native_mn_memo_fpdb[{sim.label},{tag_k}]", 140),
-        ("incremental_libdir_resolution_and_bundle_stamp", {}, f"M50_incr_libdir_bundle_stamp[{sim.label},{tag_k}]", 140),
-        ("single_vm_bundle_lazy_script_and_stage_fastpaths", {}, f"M51_single_vm_lazy_script_fp[{sim.label},{tag_k}]", 140),
-        ("hybrid_gxtest_concurrent_overlap_and_stdlib_lang_fastpaths", {}, f"M52_hybrid_gxtest_stdlib_lang_fp[{sim.label},{tag_k}]", 140),
-        ("rcu_shadow_class_and_gxtest_worker_vp_clamp", {}, f"M53_rcu_shadow_class_vp_clamp[{sim.label},{tag_k}]", 140),
-        ("split_std0_bundle_and_pcore_gxtest_lpt", {}, f"M54_split_std0_pcore_gxtest_lpt[{sim.label},{tag_k}]", 140),
-        ("rcu_method_specializer_module_registry_and_single_source_probes", {}, f"M55_rcu_spec_modreg_dedup[{sim.label},{tag_k}]", 140),
-        ("worker_heap_cap_and_lazy_ssxi_inline_rules", {}, f"M56_worker_heap_cap_lazy_ssxi[{sim.label},{tag_k}]", 140),
-        ("gsc_worker_memory_bound_and_daemon_exe_parity", {}, f"M57_gsc_worker_mem_daemon_exe[{sim.label},{tag_k}]", 140),
+        ("memo_dice_epoch_invalidation", {}, f"M33_memo_dice[{sim.label},{tag_k}]", 120, m0_samples, 1),
+        ("oneshot_effect_fiber_scheduler", {"N_FIBERS": oversub_n}, f"M34_oneshot_fiber[{sim.label},f={oversub_n},{tag_k}]", 160, m0_samples, 1),
+        ("cas_atomic_commit_and_gc", {"N_WORKERS": oversub_n}, f"M35_cas_commit_gc[{sim.label},w={oversub_n},{tag_k}]", 160, m0_samples, 1),
+        ("unified_resource_broker_pipeline", {"MAX_CPU": 6, "N_PARENTS": oversub_n}, f"M36_resource_broker[{sim.label},cpu=6,p={oversub_n},{tag_k}]", 180, m0_samples, 1),
+        ("hermetic_test_action_and_sandbox", {}, f"M37_hermetic_test[{sim.label},{tag_k}]", 120, m0_samples, 1),
+        ("daemon_watch_coalescing_and_drop_recovery", {}, f"M38_daemon_watch[{sim.label},{tag_k}]", 120, m0_samples, 1),
+        ("compiler_graph_cas_cutoff", {"N_WORKERS": oversub_n}, f"M39_compiler_cas_cutoff[{sim.label},w={oversub_n},{tag_k}]", 120, m0_samples, 1),
+        ("workspace_pkg_dag_and_exe_cas", {"N_WORKERS": oversub_n, "CPU_CAP": 6}, f"M40_workspace_pkg_exe_cas[{sim.label},w={oversub_n},cpu=6,{tag_k}]", 140, m0_samples, 1),
+        ("cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": oversub_n}, f"M41_cas_sync_monorepo[{sim.label},w={oversub_n},{tag_k}]", 140, m0_samples, 1),
+        ("exe_object_cas_and_readthrough_mirror", {"N_WORKERS": oversub_n}, f"M42_exe_obj_readthrough[{sim.label},w={oversub_n},{tag_k}]", 140, m0_samples, 1),
+        ("http_cas_transport_and_monorepo_test_guard", {}, f"M43_http_cas_monorepo_test[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("http_cas_rbac_parallel_sync_and_pkg_deps", {}, f"M44_http_rbac_par_sync_deps[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("manifest_lock_and_unified_build_attach", {}, f"M45_manifest_lock_unified_build[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("gxtest_unified_cas_and_daemon_attach", {}, f"M46_gxtest_cas_daemon[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, f"M47_asym_broker_rss_gxtest[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("self_hosting_incremental_build_pipeline", {}, f"M48_self_host_incr_build[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("native_mn_memo_and_fastpath_db", {}, f"M49_native_mn_memo_fpdb[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("incremental_libdir_resolution_and_bundle_stamp", {}, f"M50_incr_libdir_bundle_stamp[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("single_vm_bundle_lazy_script_and_stage_fastpaths", {}, f"M51_single_vm_lazy_script_fp[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("hybrid_gxtest_concurrent_overlap_and_stdlib_lang_fastpaths", {}, f"M52_hybrid_gxtest_stdlib_lang_fp[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("rcu_shadow_class_and_gxtest_worker_vp_clamp", {}, f"M53_rcu_shadow_class_vp_clamp[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("split_std0_bundle_and_pcore_gxtest_lpt", {}, f"M54_split_std0_pcore_gxtest_lpt[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("rcu_method_specializer_module_registry_and_single_source_probes", {}, f"M55_rcu_spec_modreg_dedup[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("worker_heap_cap_and_lazy_ssxi_inline_rules", {}, f"M56_worker_heap_cap_lazy_ssxi[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        ("gsc_worker_memory_bound_and_daemon_exe_parity", {}, f"M57_gsc_worker_mem_daemon_exe[{sim.label},{tag_k}]", 140, m0_samples, 1),
+        (
+            "gxtest_capability_isolation_and_make_wave_reclaim",
+            {"N_WORKERS": oversub_n, "N_MODULES": 8, "EXPAND_CAP": 3, "RECLAIM_STRIDE": 4},
+            f"M58_gxtest_cap_iso_make_reclaim[{sim.label},w={oversub_n},m=8,cap=3,{m58_tag_k}]",
+            180,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
     ]
 
     def _run_sim_item(spec):
-        base, consts, label, steps = spec
+        base, consts, label, steps, n_samples, n_shards = spec
         inst = instantiate_model(tmp_dir, base, consts, "m0sim")
-        return run_quint_sim(inst, label, "initFixed", "safe", samples=m0_samples, steps=steps)
+        return run_quint_sim(inst, label, "initFixed", "safe", samples=n_samples, steps=steps, shards=n_shards)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sim_specs), os.cpu_count() or 4)) as pool:
         for res in pool.map(_run_sim_item, sim_specs):
@@ -2001,8 +2055,8 @@ def main() -> int:
     ap.add_argument(
         "--samples",
         type=int,
-        default=200000,
-        help="Simulation trace budget per model for profile=m0 (default: 200000, i.e. 1.2M total traces).",
+        default=500000,
+        help="Simulation trace budget per model for profile=m0 (default: 500000; Model 58 floor: 1000000).",
     )
     args = ap.parse_args()
 
@@ -2022,8 +2076,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (13 * args.samples) // 1000
-            print(f"ALL_13_BUILD_TEST_MODELS_83_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + max(1000000, args.samples)) // 1000
+            print(f"ALL_26_BUILD_TEST_MODELS_175_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

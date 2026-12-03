@@ -16,6 +16,7 @@
 //   5. inv_PureTestCrashQuarantinedAndRetried:  In-process pure test crash quarantines & retries isolated (0 poison/cache)
 //   6. inv_GlobalCapTestNeverRunsInProcess:     Global-cap or --isolate/--parallel test NEVER runs in-process
 //   7. inv_NoDoubleReleaseLeaseCorruption:      Exact-once CAS lease release never corrupts CPU or memory budgets
+//   8. inv_GlobalCapNeverReusesPersistentWorker: Global-cap / FFI proc-files NEVER share a reused persistent `--worker-token` pool process (closes M24 gap)
 
 module asymmetric_broker_rss_cap_and_hybrid_gxtest {
 
@@ -33,6 +34,7 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     | BugPureCrashPoisonsOrCaches
     | BugCapTestRunsInProcess
     | BugDoubleReleaseMemCorrupt
+    | BugCapReusesPersistentWorker
 
   type State = {
     bug: BugMode,
@@ -44,6 +46,7 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     gscLeakedAfterDrain: bool,
     pureCrashPoisoned: bool,
     capRanInProcess: bool,
+    capReusedPersistentWorker: bool,
     leaseCorrupted: bool
   }
 
@@ -59,6 +62,7 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     gscLeakedAfterDrain: false,
     pureCrashPoisoned: false,
     capRanInProcess: false,
+    capReusedPersistentWorker: false,
     leaseCorrupted: false
   }
 
@@ -137,8 +141,12 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     if (isGlobalCapOrIsolate) {
       if (s.bug == BugCapTestRunsInProcess) {
         s' = { ...s, capRanInProcess: true }
+      } else if (s.bug == BugCapReusesPersistentWorker) {
+        // M24 gap closed: routing global-cap `proc-files` into a reused persistent
+        // `--worker-token` pool (`isolate? = #f`) contaminates C-FFI/global singletons!
+        s' = { ...s, capReusedPersistentWorker: true }
       } else {
-        // Sound: capability / --isolate / --parallel test routes strictly to isolated subprocess!
+        // Sound: capability / FFI test routes strictly to a fresh isolated OS subprocess (`isolate? = #t`)!
         s' = s
       }
     } else if (crashesInProc) {
@@ -165,15 +173,16 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     runHybridTest(isCap, crashes)
   }
 
-  // --- 7 Core Safety Invariants ---
+  // --- 8 Core Safety Invariants ---
 
-  val inv_SchemeFrontendWithinPCores: bool         = s.activeScheme <= P_CORES
-  val inv_TotalActiveCpuWithinMaxCpu: bool         = (s.activeScheme + s.activeNative) <= MAX_CPU
-  val inv_MemoryBudgetNeverExceeded: bool          = s.activeMem <= MAX_MEM
-  val inv_GscWorkerPoolBoundedAndDrained: bool     = (s.liveGsc <= GSC_CAP) and not(s.gscLeakedAfterDrain)
-  val inv_PureTestCrashQuarantinedAndRetried: bool = not(s.pureCrashPoisoned)
-  val inv_GlobalCapTestNeverRunsInProcess: bool    = not(s.capRanInProcess)
-  val inv_NoDoubleReleaseLeaseCorruption: bool     = (s.activeMem >= 0) and not(s.leaseCorrupted)
+  val inv_SchemeFrontendWithinPCores: bool           = s.activeScheme <= P_CORES
+  val inv_TotalActiveCpuWithinMaxCpu: bool           = (s.activeScheme + s.activeNative) <= MAX_CPU
+  val inv_MemoryBudgetNeverExceeded: bool            = s.activeMem <= MAX_MEM
+  val inv_GscWorkerPoolBoundedAndDrained: bool       = (s.liveGsc <= GSC_CAP) and not(s.gscLeakedAfterDrain)
+  val inv_PureTestCrashQuarantinedAndRetried: bool   = not(s.pureCrashPoisoned)
+  val inv_GlobalCapTestNeverRunsInProcess: bool      = not(s.capRanInProcess)
+  val inv_NoDoubleReleaseLeaseCorruption: bool       = (s.activeMem >= 0) and not(s.leaseCorrupted)
+  val inv_GlobalCapNeverReusesPersistentWorker: bool = not(s.capReusedPersistentWorker)
 
   val safe: bool = and {
     inv_SchemeFrontendWithinPCores,
@@ -182,10 +191,11 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
     inv_GscWorkerPoolBoundedAndDrained,
     inv_PureTestCrashQuarantinedAndRetried,
     inv_GlobalCapTestNeverRunsInProcess,
-    inv_NoDoubleReleaseLeaseCorruption
+    inv_NoDoubleReleaseLeaseCorruption,
+    inv_GlobalCapNeverReusesPersistentWorker
   }
 
-  // --- 7 Red-Team Negative Controls ---
+  // --- 8 Red-Team Negative Controls ---
   action initBugSchemeUsesECores         = { s' = initState(BugSchemeUsesECores) }
   action initBugCpuOversubscribe         = { s' = initState(BugCpuOversubscribe) }
   action initBugIgnoreMemBudget          = { s' = initState(BugIgnoreMemBudget) }
@@ -193,4 +203,5 @@ module asymmetric_broker_rss_cap_and_hybrid_gxtest {
   action initBugPureCrashPoisonsOrCaches = { s' = initState(BugPureCrashPoisonsOrCaches) }
   action initBugCapTestRunsInProcess     = { s' = initState(BugCapTestRunsInProcess) }
   action initBugDoubleReleaseMemCorrupt  = { s' = initState(BugDoubleReleaseMemCorrupt) }
+  action initBugCapReusesPersistentWorker = { s' = initState(BugCapReusesPersistentWorker) }
 }
