@@ -1694,6 +1694,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         {"N_WORKERS": 2, "N_MODS": 3},
         "m0",
     )
+    m60_qnt = instantiate_model(
+        tmp_dir,
+        "lazy_cas_http_and_decoupled_exe_stub_dag",
+        {"N_WORKERS": 2, "N_MODS": 2},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1935,6 +1941,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugCommitFfiModuleToCas",
             "initBugDivergedDuplicateHook",
         ]),
+        (m60_qnt, "M60_lazy_cas_http_and_decoupled_exe_stub_dag[tlc,w=2,m=2]", [
+            "initBugEagerHttpOnLocalCas",
+            "initBugRacyDoubleHttpLoad",
+            "initBugUncheckedHttpDispatch",
+            "initBugLeakedOpenSslCtxOnError",
+            "initBugPrepLinkBeforeStubC",
+            "initBugLinkExeBeforeStubObj",
+            "initBugStubCasCrossBinaryCollision",
+            "initBugStubCasHitStillRecompiles",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1990,6 +2006,14 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "universal_exe_obj_cas_and_ffi_header_guard",
             {"N_WORKERS": 12, "N_MODS": 6},
             f"M59_universal_exe_obj_cas[{sim.label},w=12,m=6,{m58_tag_k}]",
+            160,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
+        (
+            "lazy_cas_http_and_decoupled_exe_stub_dag",
+            {"N_WORKERS": 12, "N_MODS": 6},
+            f"M60_lazy_cas_http_stub_dag[{sim.label},w=12,m=6,{m58_tag_k}]",
             160,
             m58_samples,
             min(8, os.cpu_count() or 4),
@@ -2100,8 +2124,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 2 * max(1000000, args.samples)) // 1000
-            print(f"ALL_27_BUILD_TEST_MODELS_183_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 3 * max(1000000, args.samples)) // 1000
+            print(f"ALL_28_BUILD_TEST_MODELS_191_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

@@ -1084,6 +1084,65 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3at] `compile-executable-module/separate` must bind `(gambuild-obj-config ...)` into `obj-cc-sig` so CC/CFLAGS changes invalidate cached `.o`"
             )
 
+    # Rule 3au: Model 60 (lazy_cas_http_and_decoupled_exe_stub_dag.qnt) binding:
+    #   - std/make/cas.ss must NOT eagerly import `:std/net/http/client`, `:std/io`, or
+    #     `:std/crypto/digest`; it must use native `:std/crypto/libcrypto` (`EVP_MD_CTX_new` +
+    #     `foreign-release!` inside `unwind-protect`) and mutex-serialized once-only lazy HTTP
+    #     loading (`+cas-http-client-mx+`, `cas-ensure-http-client!`, `(load-module "std/net/http/client")`).
+    #   - gerbil/compiler/driver.ss must decouple executable stub compilation (`stub-ref`,
+    #     `stub-hit?`, `generate-stub-c`, `compile-and-commit-stub-obj`), pass `output-c`
+    #     (NOT `output-scm`) into `prepare-link`, and wire `stub-gen` -> `prep-deps` and
+    #     `stub-obj` -> `link-deps`.
+    if rel_path == "std/make/cas.ss":
+        hdr = cleaned.split("(export", 1)[0]
+        for forbidden_imp in (":std/net/http/client", ":std/io", ":std/crypto/digest"):
+            if forbidden_imp in hdr:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3au] forbidden eager `{forbidden_imp}` import in `std/make/cas.ss` (must stay zero-`:std/io` and lazy-load HTTP client on first `CasHttpRemote` op)"
+                )
+        for req in (
+            ":std/crypto/libcrypto",
+            "EVP_MD_CTX_new",
+            "foreign-release!",
+            "+cas-http-client-mx+",
+            "cas-ensure-http-client!",
+            '(load-module "std/net/http/client")',
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3au] missing required Model-60 lazy HTTP / native libcrypto construct `{req}`"
+                )
+    if rel_path == "gerbil/compiler/driver.ss":
+        m_stub = re.search(
+            r"\(stub-ref \(path-strip-directory.*?\(def \(link-executable\)",
+            cleaned,
+            re.S,
+        )
+        if not m_stub:
+            errors.append(
+                f"src/{rel_path}: [Rule 3au] missing Model-60 decoupled/CAS-cached executable stub (`stub-ref`/`stub-hit?`/`generate-stub-c`/`compile-and-commit-stub-obj`)"
+            )
+        else:
+            stub_body = m_stub.group(0)
+            for req in ("stub-hit?", "generate-stub-c", "compile-and-commit-stub-obj", '"-preload" output-c'):
+                if req not in stub_body:
+                    errors.append(
+                        f"src/{rel_path}: [Rule 3au] missing required Model-60 decoupled stub construct `{req}` in `compile-executable-module/separate`"
+                    )
+            if '"-preload" output-scm' in stub_body:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3au] `prepare-link` must pass pre-generated `output-c` (not `output-scm`) so stub compilation is decoupled from `gsc -link`"
+                )
+        m_dag = re.search(
+            r"\(stub-gen\b.*?\(add-compile-job! link-executable",
+            cleaned,
+            re.S,
+        )
+        if not m_dag or "prep-deps" not in m_dag.group(0) or "link-deps" not in m_dag.group(0):
+            errors.append(
+                f"src/{rel_path}: [Rule 3au] parallel executable DAG must wire `stub-gen` -> `prep-deps` and `stub-obj` -> `link-deps`"
+            )
+
     return errors
 
 
