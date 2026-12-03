@@ -567,6 +567,26 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ae] missing required Model-44 two-phase concurrent `gxpkg` construct `{req}`"
                 )
 
+    # Rule 3af: Model 45 (manifest_lock_and_unified_build_attach.qnt) binding:
+    #   - gxpkg.ss must provide deterministic `manifest.lock` (`pkg-manifest-lock-read`, `pkg-manifest-lock-write!`),
+    #     `--frozen` drift rejection (`pkg-deps-frozen?`), atomic watch-safe `pkg-write-file-if-changed!` (no kqueue
+    #     storm on unchanged `manifest.ss`), and live daemon `(ping)` probe (`pkg-try-daemon-port`,
+    #     `pkg-build-has-daemon-override?`) for unified `gerbil build` auto-attach!
+    if rel_path == "tools/gxpkg.ss":
+        for req in (
+            "pkg-manifest-lock-read",
+            "pkg-manifest-lock-write!",
+            "pkg-deps-frozen?",
+            "pkg-write-file-atomic!",
+            "pkg-write-file-if-changed!",
+            "pkg-try-daemon-port",
+            "pkg-build-has-daemon-override?",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3af] missing required Model-45 lockfile/unified-build construct `{req}`"
+                )
+
     return errors
 
 
