@@ -4191,7 +4191,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 57. Wave 53:", blueprint)
         self.assertIn("Root Cause 31 (Wave 53 — Completed)", progress)
-        self.assertIn("Root Cause 32 (Wave 54+", progress)
+        self.assertIn("Root Cause 32 (Wave 54", progress)
 
         # P1: conc_primitives.h Section 10 + ___CONC_ALWAYS_INLINE + _Static_assert + still WB fast-exit
         for sym in (
@@ -4336,7 +4336,196 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["stressPassed"], 270)
         self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 578)
         self.assertEqual(w53["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 118)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 118)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave54_direct_rest_hosts_mailbox_oshint_and_gvm_modularization(self) -> None:
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        rest_hosts = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        setup_c = (ROOT / "vendor/gambit/lib/setup.c").read_text()
+        prog_setup = (ROOT / "vendor/gambit/lib/_setup/program-setup.inc").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        thr_mb = (ROOT / "vendor/gambit/lib/_thread/smp-mailbox.scm").read_text()
+        thr_cv = (ROOT / "vendor/gambit/lib/_thread/smp-condvar-tgroup.scm").read_text()
+        thr_ops = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        srfi230 = (ROOT / "vendor/gambit/lib/srfi/230/230.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        gvm_orch = (ROOT / "vendor/gambit/gsc/_gvm.scm").read_text()
+
+        self.assertIn("* 58. Wave 54:", blueprint)
+        self.assertIn("Root Cause 32 (Wave 54 — Completed)", progress)
+        self.assertIn("Root Cause 33 (Wave 55+", progress)
+
+        # P1: conc_primitives.h Section 11 + direct -O3 leaf C rest/key hosts
+        for sym in (
+            "___conc_rest_prepush_slots",
+            "___conc_mailbox_send_fast_kind",
+            "___conc_mailbox_recv_fast_kind",
+            "___conc_os_hint_escalate",
+            "___conc_steal_hop0_kind",
+        ):
+            self.assertIn(sym, conc_hdr)
+        for sym in (
+            "___HAVE_DIRECT_REST_FAST_HOSTS",
+            "___REST_FAST_NO_VEC",
+            "___REST_FAST_LBL_INTRO",
+            "___REST_FAST_LBL_RET",
+            "___fast_rest_fallback_lbl",
+            "___conc_rest_prepush_slots(",
+            "___H_fast_handler_get_rest",
+            "___H_fast_handler_get_key",
+            "___H_fast_handler_get_key_rest",
+            "___setup_rest_fast_hosts",
+        ):
+            self.assertIn(sym, rest_hosts)
+        self.assertIn('#include "_setup/rest-fast-hosts.inc"', setup_c)
+        self.assertIn("___setup_rest_fast_hosts(labels);", prog_setup)
+        self.assertIn("_setup/rest-fast-hosts.inc", lib_mk)
+
+        # P2A: single-spinlock mailbox send/recv + condvar TOQ delegation + hop-0 steal + OS-hint
+        for sym in (
+            "##thread-send-with-mb-cell-slow!",
+            "##thread-send-with-mb-slow!",
+            "##thread-mailbox-next-or-receive-slow!",
+        ):
+            self.assertIn(sym, thr_mb)
+        self.assertIn("##mutex-unlock-toq-remove!", thr_cv)
+        self.assertIn("##thread-yield-steal-scan!", thr_ops)
+        self.assertIn("___conc_os_hint_escalate(", thr_ops)
+
+        # P2B: zero-frame lean srfi/230 atomic-fxbox-*
+        for sym in (
+            "%atomic-fxbox-ref-slow",
+            "%atomic-fxbox-set-slow!",
+            "%atomic-fxbox-fetch-add-slow!",
+            "%atomic-fxbox-fetch-sub-slow!",
+        ):
+            self.assertIn(sym, srfi230)
+
+        # P4: lossless 0-byte-diff gsc/_gvm.scm modularization (3,037 lines exact)
+        self.assertIn("GVM_SOURCES =", gsc_mk)
+        self.assertIn("_gvm.c: $(GVM_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "opnds-and-bbs.scm",
+            "bbs-purify-and-reach.scm",
+            "bbs-common-code.scm",
+            "sequentialize.scm",
+            "write-bb-and-dot.scm",
+            "format-and-debug-info.scm",
+        ):
+            self.assertIn(f'(##include "_gvm/{frag}")', gvm_orch)
+            fp = ROOT / "vendor/gambit/gsc/_gvm" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in gvm_orch.splitlines() if '(##include "_gvm/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 3037)
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w54 = receipt["verificationResults"]["wave54DirectRestHostsMailboxOsHintAndGvmModularization"]
+        lean_w54 = (ROOT / w54["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w54, re.M))
+        for thm in (
+            "rest_prepush_nonneg",
+            "rest_prepush_covers_pushed_and_post",
+            "rest_prepush_upper_bound",
+            "rest_prepush_covers_post",
+            "rest_prepush_monotone_na",
+            "rest_prepush_zero_args",
+            "mailbox_send_fast_requires_all_guards",
+            "mailbox_send_preserves_signal",
+            "mailbox_send_never_fast_without_trylock",
+            "mailbox_send_never_fast_with_waiter",
+            "mailbox_recv_fast_requires_all_guards",
+            "mailbox_recv_pop_iff_nonempty",
+            "mailbox_recv_empty_handoff_iff",
+            "os_hint_oversubscribed_always_escalates",
+            "os_hint_nonpositive_cpus_always_escalates",
+            "os_hint_bounded_liveness_non_oversub",
+            "os_hint_throttles_below_period_when_non_oversub",
+            "steal_hop0_fast_iff_unpinned_locked",
+            "steal_hop0_pinned_always_outlines",
+            "steal_hop0_range_exhaustive",
+            "gvm_six_fragment_count",
+            "gvm_exact_line_conservation",
+            "cumulative_modularized_lines_w54",
+        ):
+            self.assertRegex(lean_w54, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w54 = (ROOT / w54["cbmcWave54DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w54)
+        for sym in (
+            "MUTANT_REST_PREPUSH_DROP",
+            "MUTANT_MB_SEND_SKIP_OWNER",
+            "MUTANT_MB_RECV_SKIP_BTQ",
+            "MUTANT_OSHINT_STARVE_OVERSUB",
+            "MUTANT_OSHINT_NEVER_ESCALATE",
+            "MUTANT_STEAL_PINNED_FAST",
+        ):
+            self.assertIn(sym, cbmc_w54)
+            self.assertIn(sym, blueprint)
+
+        self.assertTrue(w54["zeroAbiBreak"])
+        self.assertEqual(w54["publicHeaderChurn"], 0)
+        self.assertEqual(w54["gscBootChurn"], 0)
+        self.assertEqual(w54["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w54["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w54["lean4UnboundedNProof"]["warningCount"], 0)
+        self.assertEqual(w54["lean4UnboundedNProof"]["theoremsProved"], 23)
+        self.assertEqual(w54["lean4UnboundedNProof"]["cumulativeLean4Files"], 36)
+        self.assertEqual(w54["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 814)
+        self.assertEqual(w54["cbmcWave54DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w54["cbmcWave54DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w54["cbmcWave54DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w54["cbmcWave54DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w54["cbmcWave54DirectIncludeProductionPso"]["cumulativeCbmcModels"], 48)
+        self.assertEqual(w54["cbmcWave54PsoMutants"]["killed"], 6)
+        m = w54["directRestHostsMailboxStealAndSrfi230"]
+        self.assertEqual(m["fastHandlerGetRestInsnsAfter"], 168)
+        self.assertEqual(m["fastHandlerGetRestBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetRestFrameBytesAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyInsnsAfter"], 187)
+        self.assertEqual(m["fastHandlerGetKeyBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyFrameBytesAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyRestInsnsAfter"], 272)
+        self.assertEqual(m["fastHandlerGetKeyRestBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyRestFrameBytesAfter"], 48)
+        self.assertEqual(m["fastHandlerGetKeyRestSimdAfter"], 0)
+        self.assertEqual(m["legacyRestHandlersSamplesAfter"], 0)
+        self.assertEqual(m["threadSendWithMbInsnsAfter"], 432)
+        self.assertEqual(m["threadSendWithMbBlAfter"], 11)
+        self.assertEqual(m["mailboxNextOrReceiveInsnsAfter"], 647)
+        self.assertEqual(m["threadYieldStealInsnsAfter"], 527)
+        self.assertEqual(m["atomicFxboxRefInsnsAfter"], 115)
+        self.assertEqual(m["atomicFxboxRefFrameBytesAfter"], 0)
+        self.assertEqual(m["atomicFxboxSetInsnsAfter"], 117)
+        self.assertEqual(m["atomicFxboxFetchAddInsnsAfter"], 143)
+        self.assertEqual(m["atomicFxboxFetchSubInsnsAfter"], 148)
+        self.assertEqual(w54["losslessGscGvmCompilerModularization"]["gvmObjDisasmDiffBytes"], 0)
+        self.assertEqual(w54["losslessGscGvmCompilerModularization"]["gvmObjDisasmLinesVerified"], 86348)
+        self.assertEqual(w54["losslessGscGvmCompilerModularization"]["cumulativeModularizedLines"], 133781)
+        self.assertEqual(w54["runtimeAsanUbsanQualification"]["passed"], 98)
+        self.assertEqual(w54["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w54["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w54["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w54["runtimeTsanQualification"]["passed"], 98)
+        self.assertEqual(w54["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w54["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w54["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w54["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w54["unifiedMulticoreMatrixAndStress"]["wave54AdversarialPassed"], 4)
+        self.assertEqual(w54["unifiedMulticoreMatrixAndStress"]["stressPassed"], 280)
+        self.assertEqual(w54["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 120)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
