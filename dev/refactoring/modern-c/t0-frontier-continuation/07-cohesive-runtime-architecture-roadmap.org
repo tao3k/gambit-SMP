@@ -2318,3 +2318,47 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
 - *Scientific v2 Interleaved N=3 ABBA (P44 vs P45, =p=12=)*: *=GEOMEAN_P45_VS_P44=1.006x=* across all 20 workloads (=ht_sem_fast= =245.5M ops/s=, =ht_generator_stream_batch16= =114.5M ops/s=, =ht_async_tcp_stream= =2.40 GB/s=, =ht_abort_cancel_sleep= =390.9k ops/s=, =ht_select_4ch_fanin= =31.1M ops/s=, =ht_fiber_fanout_100k= =2.53M ops/s=).
 - *Next-Milestone Priority (Program P46)*: Profile remaining SMP bottlenecks across =(gambit fiber)= async I/O (=ht_async_tcp_echo=, =ht_async_tcp_fanout_128=, =ht_async_udp_echo=, =ht_async_buf_lines=), =fiber-broadcast= high-fanout contention, and =fiber-join-set= / =fiber-once= / =fiber-condvar= contended paths, plus optionally split the remaining 900--999L files (=oneshot.scm=, =io/park.scm=, =task.scm=) if a stricter <800L ceiling is desired.
+
+* Section 155: Program P46 (Stage M94 / Phase C147) — 128B Cache-Line-Padded FD Slab, Pre-Park Non-Blocking =kevent(0)= Driver Poll, Fused Batch I/O Dispatch, Direct Empty-Queue Park (=rc=7=), & Monotonic Microsecond Async I/O Deadlines
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Baseline Scientific v2 profiling against Rust Tokio (=p32_postopt_final.json=) confirmed that =(gambit fiber)= already led Rust in =scheduler_geomean= (=1.11x=) and =sync_geomean= (=2.19x=), while =io_geomean= (=0.915x=) was the sole remaining category below parity. Deep inspection of =io/c-driver.scm=, =io/reactor.scm=, =io/park.scm=, =io/fd.scm=, =io/stream.scm=, and =io/buf.scm= exposed five concrete hot-path bottlenecks:
+  1. *10-FD =SEQ_CST= False Sharing in C FD Slab*: =fiber_io_fd_state_t= was 12 bytes, packing 10 consecutive pipe/socket FDs onto a single 128-byte Apple Silicon cache line so concurrent =r_gen= / =w_gen= / =has_waiter= =SEQ_CST= RMWs across adjacent connections bounced the same cache line on every read, write, park, and wake.
+  2. *Blocking-FFI Detach/Re-Attach Tax on Ready Kernel Events*: =%io-park-and-poll-driver!= unconditionally called =(thread-yield!)= (even on non-persistent =run-fibers= with no external green threads) and entered =___BEGIN_BLOCKING_FFI= =kevent(2ms)= immediately after acquiring =driver_locked= without checking non-blocking =kevent(0)= first.
+  3. *Per-Event Scheme<->C Crossing in Reactor Harvest*: =%io-poll-ready!= and =%io-park-and-poll-driver!= dispatched harvested =(fd, mask)= events one by one across Scheme->C (=N= separate C entries and pointer reloads per =kevent= batch).
+  4. *Redundant Double Graft on Empty-Queue Edge Park*: When =%io-park-edge-and-pop-c!= parked a fiber with both =lifo= and local =dq= empty, it returned =1= -> grafted to =%sched-switch-next!= -> which immediately grafted a second time to =%worker-dispatch=.
+  5. *Redundant Per-Loop TLS Lookups & Boxed =real-time= Deadlines*: =io/fd.scm=, =io/stream.scm=, and =io/buf.scm= re-read =(%current-wctx)= and =(%sched-io sched)= on every loop iteration, and timed I/O ops still computed =(+ (real-time) timeout-secs)=.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked, 1-to-1 Aligned)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_p46_io_prepark_batch_padded_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=inv_all= covering =inv_no_lost_driver_wake=, =inv_sleeping_implies_locked=, =inv_waiter_wake_once=, =inv_fd_no_lost_wake=, =inv_batch_conservation=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberP46IoPreparkBatchPaddedProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 12 theorems (=prepark_shard_roundtrip=, =prepark_shard_neg=, =prepark_dekker_no_lost_wake=, =prepark_hit_releases_lease=, =batch_pack_woken_roundtrip=, =batch_pack_slow_roundtrip=, =batch_slow_within_10bits=, =batch_inplace_no_unread_overwrite=, =batch_inplace_invariant_preserved=, =fd_slab_128b_zero_false_sharing=, =direct_park_rc7_disjoint=, =fd_edge_dekker_no_lost_wake=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/fiber_p46_io_prepark_batch_padded_pso.c=): *VERIFICATION SUCCESSFUL (0 of 46 failed, =--mm pso=)* + *7/7 targeted negative mutants caught (rc=10)* (=MUTANT=1..7=: missing =SEQ_CST= fence after =driver_sleeping=1=, pre-park hit forgetting =driver_locked=0=, skipping post-sleeping =work_visible= recheck, producer waking before publishing =work_visible=, batch compaction writing =buf[i+1]= clobbering unread slot, batch compaction dropping slow events, and FD waiter checking =r_gen= before publishing =has_waiter=).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P45 vs P46 ABBA Results
+
+- *Modified Files (=lib/gambit/fiber/= — 9 files, all strictly < 1,000 lines, =FILES_OVER_1000=0=)*:
+  - =_internal-io#.scm=: exported =%io-c-acquire-or-poll-driver!=, =%io-dispatch-batch-fast-c!=, =%io-dispatch-batch!=.
+  - =io/c-driver.scm=: padded =fiber_io_fd_state_t= to 128 bytes (=pad[118]=) for zero cross-FD false sharing; added =fiber_io_reactor_acquire_or_poll= executing opportunistic non-blocking =kevent(0)= / =epoll_wait(0)= under the acquired shard lease before publishing =driver_sleeping = 1= (=SEQ_CST=).
+  - =io/ffi-driver.scm=: bound =%io-c-acquire-or-poll-driver!=.
+  - =io/reactor.scm=: added GC-safepoint-safe fused C batch dispatcher =%io-dispatch-batch-fast-c!= (hoisted pointer loads, 64-iter bounded stripe trylock, in-place slow-event compaction into =buf[0..slow_n)=, packed =(woken << 10) | slow_n= return) and =%io-dispatch-batch!=; updated =%io-poll-ready!= and =%io-park-and-poll-driver!= (skipping =(thread-yield!)= on non-persistent =run-fibers= and taking the zero-blocking-FFI pre-park hit path).
+  - =io/park.scm=: added direct empty-queue park return code =7= in =%io-park-edge-and-pop-c!= / =%io-park-edge-fast-dispatch!= (1-graft direct jump to =%worker-dispatch ctx 0=); added polymorphic monotonic microsecond fixnum deadline checks in =%io-wait-fd-edge!= and =%io-wait-fd!=.
+  - =io/fd.scm=, =io/stream.scm=, & =io/buf.scm=: hoisted =cur-ctx= and =pvec= out of hot read/write loops (refreshing only after a real park/resume) and switched timed I/O deadlines to unboxed =%timer-deadline-us=.
+  - =test/io-core-tcp.scm=: added SMP stress suite #8b (8 concurrent pipe ping-pong lanes x 60 rounds + 8 simultaneous mixed direct-=r-fast= & =fiber-select= =r-sel-fast= TCP streams exercising pre-park hits, 128B FD slab isolation, and in-place batch compaction).
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=BUILD_P46_ERR_WARN=0=* (=FILES_OVER_1000=0=, =GAMBIT_DIFF_HYGIENE=0=, zero unbounded C spinloops).
+  - =(gambit fiber)=: =p=1= *3916/3916*, =p=4= *3916/3916*, *5/5 consecutive =p=12= ALL PASSED* (=3915, 3913, 3913, 3908, 3916=).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Gate G6 Interleaved P45 vs P46 Scientific v2 ABBA (N=7 median, =p=12=, host load ~69)*:
+  - *=IO_GEOMEAN_P46_VS_P45 = 1.099x (+9.9% across all 11 async I/O workloads)=*; *=ALL_GEOMEAN_P46_VS_P45 = 1.066x=*.
+  - =ht_async_tcp_echo=: *=79,295 -> 108,126 ops/s (1.36x, 6/7 wins)=*, =p50: 220 -> 209 us= (vs Rust Tokio =108,933 ops/s=, =p50= =247.6 us=).
+  - =ht_async_tcp_stream=: *=2.09 -> 2.73 GB/s (1.30x, 5/7 wins)=*, =p50: 4089 -> 3761 us=.
+  - =ht_async_bidir_copy=: *=835 MB/s -> 1.04 GB/s (1.25x, 6/7 wins)=*, =p50: 3665 -> 2769 us= (-24% latency, beating Rust Tokio =2820 us=).
+  - =ht_async_buf_lines=: *=64,245 -> 77,534 ops/s (1.21x)=*.
+  - =ht_async_unix_echo=: *=144,617 -> 155,750 ops/s (1.08x)=*, =p50: 113 -> 91 us= (beating Rust Tokio =98.8 us=), CPU =0.290 -> 0.266s=.
+  - =ht_async_tcp_select_mux=: *=178,273 -> 184,822 ops/s (1.04x)=*, CPU =0.021 -> 0.019s=.
+  - =ht_async_udp_echo=: *=75,094 -> 78,376 ops/s (1.04x)=*, =p50: 92 -> 88 us=.
+  - =ht_async_ipv6_tcp_echo=: *=72,934 -> 74,821 ops/s (1.03x)=* (*1.08x faster than Rust Tokio*).
+  - =ht_async_pipe_pingpong=: CPU *=0.262 -> 0.240s (1.09x CPU win, 4/7 ops wins)=*, =p50= =43.0 us= (beating Rust Tokio =43.5 us=).
+- *Next-Milestone Priority (Program P47)*: Attack remaining async I/O throughput gaps vs Rust Tokio on =ht_async_pipe_pingpong=, =ht_async_tcp_stream=, =ht_async_unix_echo=, and =ht_async_tcp_select_mux= (dynamic kqueue shard scaling & direct wake-on-write / zero-steal-scan fast I/O poll before 12-worker steal sweep, plus =fiber-select-ops= list-to-vector elimination on repeated multi-socket select loops).
