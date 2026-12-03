@@ -710,6 +710,30 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3aj] missing required Model-49 fastpath DB / selective coordinator construct `{req}`"
                 )
 
+    # Rule 3ak: Model 50 (incremental_libdir_resolution_and_bundle_stamp.qnt) binding:
+    #   - std/make.ss must implement sound selective `libdir`-before-`srcdir` resolution
+    #     with `set-load-path!` unwind-protect restore, pre-expansion active-dep wait,
+    #     and post-expansion hidden-import re-expand guard (`completed-ids`, `spec-active-import-hints`);
+    #   - build/build-bundle.ss must advance the verified `link-sig-path` stamp when
+    #     `bundle-up-to-date?` is true without touching `final-out`;
+    #   - tools/build-aot.ss must export/expose `build-aot-tools!` for single-VM `build_tools`.
+    if rel_path == "std/make.ss":
+        for req in ("set-load-path!", "completed-ids", "spec-active-import-hints"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ak] missing required Model-50 libdir-first / hidden-import guard construct `{req}`"
+                )
+    if rel_path == "build/build-bundle.ss":
+        if "write-bundle-link-sig!" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ak] missing required Model-50 `write-bundle-link-sig!` verified-stamp advance"
+            )
+    if rel_path == "tools/build-aot.ss":
+        if "build-aot-tools!" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ak] missing required Model-50 single-VM `build-aot-tools!` entry"
+            )
+
     return errors
 
 
