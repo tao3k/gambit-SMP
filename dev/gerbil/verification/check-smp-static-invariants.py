@@ -734,6 +734,35 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3ak] missing required Model-50 single-VM `build-aot-tools!` entry"
             )
 
+    # Rule 3al: Model 51 (single_vm_bundle_lazy_script_and_stage_fastpaths.qnt) binding:
+    #   - std/build-script.ss must lazily load extended B1-B7 modules via native
+    #     `import-module` (`bs-resolve`) instead of eagerly importing heavy
+    #     `:std/make/{cas,cas-http,compiler-graph,test-engine,daemon,vfs}` at module load;
+    #   - build/build-bundle.ss must accept `--after-plan` to run `execute-compilation-output`
+    #     then `build-bundle` sequentially in a single `gxi` VM;
+    #   - build/build-libgerbil.ss must resolve `../std/build-spec.ss` relative to
+    #     `(this-source-file)` (`+build-libgerbil-dir+`) rather than broken cwd-relative paths.
+    if rel_path == "std/build-script.ss":
+        if "bs-resolve" not in cleaned or "import-module" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3al] missing required Model-51 lazy extended-module loader (`bs-resolve` / `import-module`)"
+            )
+        m_imp = re.search(r"\(import\b[^)]*\)", cleaned)
+        if m_imp:
+            for forbidden in (
+                ":std/make/cas-http",
+                ":std/make/daemon",
+                ":std/make/test-engine",
+                ":std/make/compiler-graph",
+                ":std/make/cas",
+                ":std/make/vfs",
+            ):
+                if forbidden in m_imp.group(0):
+                    errors.append(
+                        f"src/{rel_path}: [Rule 3al] forbidden eager top-level import `{forbidden}` "
+                        f"(must be lazily loaded via `bs-resolve` only when extended commands run)"
+                    )
+
     return errors
 
 
@@ -779,6 +808,27 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/build.sh:L{ln}: [Rule 4b] non-native env var `{env_name}` "
                     f"(use native semantics; do not invent extra GERBIL_BUILD_* toggles)"
                 )
+        # Rule 3al (Model 51) checks for src/build.sh + src/build/{build-bundle,build-libgerbil}.ss
+        for req in ("--after-plan", "libgerbil.order", "tools.stamp"):
+            if req not in sh_text:
+                errors.append(
+                    f"src/build.sh: [Rule 3al] missing required Model-51 single-VM bundle / stage fast-path construct `{req}`"
+                )
+    bb_ss = src_root / "build" / "build-bundle.ss"
+    if bb_ss.is_file():
+        bb_text = bb_ss.read_text(encoding="utf-8", errors="replace")
+        for req in ("write-bundle-link-sig!", "--after-plan", "execute-compilation-output"):
+            if req not in bb_text:
+                errors.append(
+                    f"src/build/build-bundle.ss: [Rule 3al] missing required Model-50/51 construct `{req}`"
+                )
+    bl_ss = src_root / "build" / "build-libgerbil.ss"
+    if bl_ss.is_file():
+        bl_text = bl_ss.read_text(encoding="utf-8", errors="replace")
+        if "+build-libgerbil-dir+" not in bl_text:
+            errors.append(
+                "src/build/build-libgerbil.ss: [Rule 3al] missing required Model-51 `+build-libgerbil-dir+` source-relative stamp resolution"
+            )
     return scanned, errors
 
 
