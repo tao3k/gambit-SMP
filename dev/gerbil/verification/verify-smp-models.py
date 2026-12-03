@@ -1653,6 +1653,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m52_qnt = instantiate_model(tmp_dir, "hybrid_gxtest_concurrent_overlap_and_stdlib_lang_fastpaths", {}, "m0")
     m53_qnt = instantiate_model(tmp_dir, "rcu_shadow_class_and_gxtest_worker_vp_clamp", {}, "m0")
     m54_qnt = instantiate_model(tmp_dir, "split_std0_bundle_and_pcore_gxtest_lpt", {}, "m0")
+    m55_qnt = instantiate_model(tmp_dir, "rcu_method_specializer_module_registry_and_single_source_probes", {}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1845,6 +1846,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugSpillGxtestOntoECores",
             "initBugIgnoreDurationLpt",
         ]),
+        (m55_qnt, "M55_rcu_method_specializer_module_registry_and_single_source_probes[tlc]", [
+            "initBugReadAcquiresSpecLock",
+            "initBugMutateSpecInPlace",
+            "initBugMutateModRegInPlace",
+            "initBugInvalidateSkipsSnapPublish",
+            "initBugMissingReleaseFence",
+            "initBugDuplicatePCoreSysctl",
+            "initBugEagerDaemonLoadOnNoEndpoint",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1883,6 +1893,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("hybrid_gxtest_concurrent_overlap_and_stdlib_lang_fastpaths", {}, f"M52_hybrid_gxtest_stdlib_lang_fp[{sim.label},{tag_k}]", 140),
         ("rcu_shadow_class_and_gxtest_worker_vp_clamp", {}, f"M53_rcu_shadow_class_vp_clamp[{sim.label},{tag_k}]", 140),
         ("split_std0_bundle_and_pcore_gxtest_lpt", {}, f"M54_split_std0_pcore_gxtest_lpt[{sim.label},{tag_k}]", 140),
+        ("rcu_method_specializer_module_registry_and_single_source_probes", {}, f"M55_rcu_spec_modreg_dedup[{sim.label},{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):

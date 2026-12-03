@@ -784,16 +784,26 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ao] missing required Model-54 duration-history LPT construct `{req}`"
                 )
 
-    # Rule 3an: Model 53 (rcu_shadow_class_and_gxtest_worker_vp_clamp.qnt) binding:
+    # Rule 3an/3ap: Model 53 & Model 55 binding:
     #   - gerbil/runtime/mop.ss must use lock-free RCU copy-on-write snapshot publication
-    #     (`__shadow-classes-cell`, `raw-table-copy`, `__atomic-slot-load`, `__atomic-slot-exchange!`)
-    #     for `__shadow-class` lookups instead of taking `__shadow-classes-lock` on every read.
+    #     for both `__shadow-classes` (`__shadow-classes-cell`) and `__method-specializers`
+    #     (`__method-specializers-cell`, `__method-specializers-lock`, forbidding locked
+    #     `make-method-specializer-table/lock` read paths).
     if rel_path == "gerbil/runtime/mop.ss":
         for req in ("__shadow-classes-cell", "raw-table-copy", "__atomic-slot-load", "__atomic-slot-exchange!"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3an] missing required Model-53 lock-free RCU shadow-class construct `{req}`"
                 )
+        for req in ("__method-specializers-cell", "__method-specializers-lock"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ap] missing required Model-55 lock-free RCU method-specializer construct `{req}`"
+                )
+        if "make-method-specializer-table/lock" in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ap] forbidden locked `make-method-specializer-table/lock` (must use lock-free RCU `__method-specializers-cell`)"
+            )
 
     # Rule 3ao: Model 54 (split_std0_bundle_and_pcore_gxtest_lpt.qnt) binding:
     #   - gerbil/runtime/loader.ss must support lazy single-flight companion bundle loading
@@ -806,6 +816,42 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ao] missing required Model-54 split-bundle lazy loader construct `{req}`"
                 )
+
+    # Rule 3ap: Model 55 (rcu_method_specializer_module_registry_and_single_source_probes.qnt) binding:
+    #   - gerbil/expander/module.ss must publish immutable RCU snapshots for `__module-registry`
+    #     and `__module-pkg-cache` (`__module-registry-cell`, `__module-registry-publish!`,
+    #     `__module-pkg-cache-cell`) with acquire/release ordering.
+    #   - gerbil/compiler/base.ss is the single source of truth for `available-perf-cores`
+    #     (forbidding duplicated `hw.perflevel0.physicalcpu` sysctl probes in std/make.ss and
+    #     std/make/broker.ss).
+    #   - std/make/daemon.ss is the single source of truth for `workspace-daemon-try-port`
+    #     (forbidding duplicated `daemon.endpoint` parsing in tools/gxtest.ss and tools/gxpkg.ss).
+    if rel_path == "gerbil/expander/module.ss":
+        for req in ("__module-registry-cell", "__module-registry-publish!", "__module-pkg-cache-cell"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ap] missing required Model-55 lock-free RCU module-registry construct `{req}`"
+                )
+    if rel_path == "gerbil/compiler/base.ss":
+        if "available-perf-cores" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ap] missing canonical Model-55 `available-perf-cores` P-core introspection primitive"
+            )
+    if rel_path in ("std/make.ss", "std/make/broker.ss"):
+        if "hw.perflevel0.physicalcpu" in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ap] duplicated `hw.perflevel0.physicalcpu` sysctl probe (delegate to canonical `available-perf-cores` in `gerbil/compiler/base.ss`)"
+            )
+    if rel_path == "std/make/daemon.ss":
+        if "workspace-daemon-try-port" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ap] missing canonical Model-55 `workspace-daemon-try-port` daemon liveness probe"
+            )
+    if rel_path in ("tools/gxtest.ss", "tools/gxpkg.ss"):
+        if "daemon.endpoint" in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ap] duplicated `daemon.endpoint` probe (delegate to canonical `workspace-daemon-try-port` in `:std/make/daemon`)"
+            )
 
     return errors
 
@@ -879,6 +925,10 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         if "+build-libgerbil-dir+" not in bl_text:
             errors.append(
                 "src/build/build-libgerbil.ss: [Rule 3al] missing required Model-51 `+build-libgerbil-dir+` source-relative stamp resolution"
+            )
+        if "hw.perflevel0.physicalcpu" in bl_text:
+            errors.append(
+                "src/build/build-libgerbil.ss: [Rule 3ap] duplicated `hw.perflevel0.physicalcpu` sysctl probe (delegate to canonical `available-perf-cores`)"
             )
     return scanned, errors
 
