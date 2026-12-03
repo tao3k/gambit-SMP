@@ -497,6 +497,11 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"`%wg-abort-clear-sleeper!` (async-abort wakeup relay & waking-bit cleanup) "
                 f"and SMP-gated zero-RMW steady-state spin (Rule 3r / Model 28)"
             )
+        if "first-err" not in cleaned or "ok3 thunk3" not in cleaned or "%WG-SPIN-MASK" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `WG` must drain `q` on `rc == 2`, join all workers preserving `first-err`, "
+                f"and bound `cores` to `%WG-SPIN-MASK` (Rule 3y)"
+            )
     elif rel_path == "std/sync/rwlock.ss":
         if (
             "%rwlock-try-write-fast!" not in cleaned
@@ -524,6 +529,28 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: adaptive spin must be gated on `##current-vm-processor-count` "
                 f"(zero wasted spin on `-:p1`; Rule 3r)"
             )
+        if rel_path == "std/sync/completion.ss":
+            if (
+                "(not interrupts-enabled)" not in cleaned
+                or "(unless (##fx= s 0)" not in cleaned
+                or "do-completion-try-post!" not in cleaned
+            ):
+                errors.append(
+                    f"src/{rel_path}: `completion.ss` must run `do-completion-try-post!` uninterruptibly "
+                    f"and guard `completion-reset!` with `(unless (##fx= s 0)` (Rule 3y / Model 37)"
+                )
+        elif rel_path == "std/sync/barrier.ss":
+            if "struct-atomic-cas! Barrier b tripped 0 2" not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: `barrier-error!` must use monotonic `struct-atomic-cas! Barrier b tripped 0 2` "
+                    f"(preventing `1 -> 2` split-brain overwrite; Rule 3y / Model 37)"
+                )
+        elif rel_path == "std/sync/semaphore.ss":
+            if "%sem-acquire-slow-guarded!" not in cleaned or "%sem-release-if-held!" not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: `semaphore.ss` must guard slow acquire with `%sem-acquire-slow-guarded!` "
+                    f"and non-interruptible `%sem-release-if-held!` (Rule 3y)"
+                )
     # Rule 3s (M15): Structural code-to-model bindings for Atom promotion (Model 30),
     # Channel lazy sync + zero-dynamic-wind SMP parking (Model 3), Actor mailbox
     # SMP adaptive inbox-seq spin (Model 7), gc-table atomic publication, CoW log levels,
@@ -652,11 +679,601 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: `bio/writer.ss` must type `basic-output-buffer` (not `basic-input-buffer`) "
                 f"and use direct-buffer `memcpy` float writes without `buffer-cache.get` (Rule 3t)"
             )
+        if "___U8VECTORP" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `bio/writer.ss` float/double C-FFI setters must validate `___U8VECTORP` and slice bounds (Rule 3x)"
+            )
     elif rel_path == "std/io/bio/reader.ss":
         if "buffer-cache.get 4" in cleaned or "buffer-cache.get 8" in cleaned:
             errors.append(
                 f"src/{rel_path}: `bio/reader.ss` must use direct-buffer `memcpy` float reads "
                 f"without `buffer-cache.get` / `unwind-protect` (Rule 3t)"
+            )
+        if "___U8VECTORP" not in cleaned or "#xd800" not in cleaned.lower():
+            errors.append(
+                f"src/{rel_path}: `bio/reader.ss` must enforce `___U8VECTORP` bounds on float/double C-FFI "
+                f"and reject UTF-16 surrogates (`#xd800`..`#xdfff`) / overlong sequences (Rule 3x)"
+            )
+    # Rule 3u (M17): Structural code-to-model bindings for wait-free atomic-bucket
+    # `InternedReprCache` (Model 32), OpenSSL 3 eager init + `EVP_MD_fetch`/`EVP_CIPHER_fetch`
+    # + lock-free one-shot `EVP_Digest`, zero-cons direct-buffer JSON reader/writer,
+    # `symbol<=?`/`keyword<=?` ordering fix, O(1) `static-mux` + `. rest` fix, and
+    # `directory-handler` canonical root-prefix traversal confinement.
+    elif rel_path == "std/serde/interned.ss":
+        if (
+            "%SymBucketTable" not in cleaned
+            or "%SymNode" not in cleaned
+            or "struct-atomic-ref interned-symbolic-repr" not in cleaned
+            or "struct-atomic-cas! interned-symbolic-repr" not in cleaned
+            or "with-owned-mutex-wait" not in cleaned
+            or "do-with-spin-lock" in cleaned
+            or "make-symbolic-table" in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `InternedReprCache` must use wait-free `%SymBucketTable`/`%SymNode`, "
+                f"atomic `struct-atomic-ref`/`cas!` on `interned-symbolic-repr`, and `with-owned-mutex-wait` "
+                f"with zero `do-with-spin-lock`/`make-symbolic-table` (Rule 3u / Model 32)"
+            )
+    elif rel_path == "std/crypto/libcrypto.ss":
+        if (
+            "OPENSSL_init_crypto" not in cleaned
+            or "EVP_MD_fetch" not in cleaned
+            or "EVP_CIPHER_fetch" not in cleaned
+            or "ffi_EVP_Digest" not in cleaned
+            or "C-initialize" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `libcrypto.ss` must bind eager `C-initialize` `OPENSSL_init_crypto`, "
+                f"cached `EVP_MD_fetch`/`EVP_CIPHER_fetch` provider handles, and `ffi_EVP_Digest` (Rule 3u)"
+            )
+        if (
+            "ERR_clear_error" not in cleaned
+            or "___U8VECTORP" not in cleaned
+            or "INT_MAX" not in cleaned
+            or "EVP_CIPHER_CTX_init" in cleaned
+            or "EVP_CIPHER_CTX_cleanup" in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `libcrypto.ss` must bind `ERR_clear_error`, enforce `___U8VECTORP`/`INT_MAX` "
+                f"bounds in OpenSSL C-FFI wrappers, and omit deprecated `EVP_CIPHER_CTX_init`/`cleanup` (Rule 3w)"
+            )
+        if "unsigned-int64" not in cleaned or "== 1" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `libcrypto.ss` must widen scrypt `N`/`r`/`p` parameters to `unsigned-int64` "
+                f"and check `== 1` (not truthy `-2`) on `EVP_DigestSign`/`EVP_PKEY_get_raw_*_key` (Rule 3x)"
+            )
+    elif rel_path == "std/crypto/digest.ss":
+        if "digest-bytes" not in cleaned or "EVP_Digest" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `digest.ss` must route one-shot digests via lock-free `digest-bytes` / "
+                f"`EVP_Digest` without per-call `Digest`/`make-mutex` allocation (Rule 3u)"
+            )
+    elif rel_path == "std/encoding/json/reader.ss":
+        if (
+            "make-hash-table-string" not in cleaned
+            or "make-hash-table-symbolic" not in cleaned
+            or "is-input-buffer-instance?" not in cleaned
+            or re.search(r"\(\s*make-hash-table\s*\)", cleaned)
+        ):
+            errors.append(
+                f"src/{rel_path}: JSON reader must use `is-input-buffer-instance?` direct buffer "
+                f"fast paths and specialized `make-hash-table-string`/`make-hash-table-symbolic` (Rule 3u)"
+            )
+    elif rel_path == "std/encoding/json/writer.ss":
+        if (
+            "is-output-buffer-instance?" not in cleaned
+            or "bio-output-reserve!" not in cleaned
+            or "write-json-hash" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: JSON writer must use direct `is-output-buffer-instance?` / "
+                f"`bio-output-reserve!` bulk writes and zero-list `write-json-hash` (Rule 3u)"
+            )
+    elif rel_path == "std/string/symbol.ss":
+        if re.search(r"\(\s*defsymbolic\s+(?:symbol<=|keyword<=)\?\s+\S+\s+\S+\s+string=\?\s*\)", cleaned):
+            errors.append(
+                f"src/{rel_path}: `symbol<=?`/`keyword<=?` must dispatch `string<=?` (not `string=?`; Rule 3u)"
+            )
+    elif rel_path == "std/net/http/server/mux/static.ss":
+        if (
+            "make-hash-table-string" not in cleaned
+            or not re.search(r"\[\s*file:[^\]]+\.\s+rest\s*\]", cleaned)
+            or not re.search(r"\[\s*dir:[^\]]+\.\s+rest\s*\]", cleaned)
+        ):
+            errors.append(
+                f"src/{rel_path}: `static-mux` must bind O(1) `make-hash-table-string` exact dispatch "
+                f"and tail `. rest` on `file:`/`dir:` rule clauses (Rule 3u)"
+            )
+    elif rel_path == "std/net/http/server/handlers/directory.ss":
+        if (
+            "path-within-root?" not in cleaned
+            or "http-resolve-realpath" not in cleaned
+            or "subpath-escapes-root?" not in cleaned
+            or "string-prefix?" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `directory-handler` must enforce canonical `path-within-root?` "
+                f"+ `http-resolve-realpath` + `subpath-escapes-root?` `string-prefix?` confinement "
+                f"blocking path traversal and symlink escapes (Rule 3u)"
+            )
+    elif rel_path == "std/net/ssl/libssl.ss":
+        if (
+            "pthread_once" not in cleaned
+            or "OPENSSL_init_ssl" not in cleaned
+            or "ffi_ssl_ctx_new_serialized" not in cleaned
+            or "SSL_CTX_get_ex_new_index" not in cleaned
+            or "ffi_ssl_ctx_free_catrust" not in cleaned
+            or "sk_X509_pop_free" not in cleaned
+            or "___U8VECTORP" not in cleaned
+            or "SSL_CTX_set_app_data" in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `libssl.ss` must bind `pthread_once` `OPENSSL_init_ssl`, "
+                f"serialized `ffi_ssl_ctx_new_serialized`, "
+                f"refcount-safe `SSL_CTX_get_ex_new_index`/`ffi_ssl_ctx_free_catrust`/`sk_X509_pop_free` "
+                f"(no leaky `SSL_CTX_set_app_data`), and `___U8VECTORP` C slice bounds checks (Rule 3v)"
+            )
+    elif rel_path == "std/encoding/zlib.ss":
+        if "___U8VECTORP" not in cleaned or "Z_STREAM_ERROR" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `zlib.ss` C FFI must enforce `___U8VECTORP` and slice bounds returning "
+                f"`Z_STREAM_ERROR` in `ffi_zlib_inflate`/`ffi_zlib_deflate` (Rule 3v)"
+            )
+        if "avail_in" not in cleaned or "avail_out" not in cleaned or "Z_STREAM_END" not in cleaned or "eof?" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `zlib.ss` must compute byte progress from `avail_in`/`avail_out` "
+                f"(preventing 32-bit 4 GiB wrap), track `eof?`, and drain `Z_FINISH` until `Z_STREAM_END` (Rule 3x)"
+            )
+    elif rel_path == "std/crypto/random.ss":
+        if re.search(
+            r"\(\s*if\s+\(\s*fx>\s+strength\s+0\s*\)\s*\(\s*with-libcrypto-error\s+random-bytes!\s*\(\s*RAND_bytes\b",
+            cleaned,
+        ):
+            errors.append(
+                f"src/{rel_path}: `random-bytes!` must dispatch `strength > 0` to `RAND_priv_bytes` "
+                f"(not inverted `RAND_bytes`; Rule 3v)"
+            )
+    elif rel_path == "std/string/uuid.ss":
+        if (
+            "struct-atomic-ref" not in cleaned
+            or "struct-atomic-cas!" not in cleaned
+            or re.search(r"\(\s*set!\s+\(\s*UUID-str\b", cleaned)
+            or re.search(r"\(\s*def\s+\(\s*uuid-hash\b[^)]*\)\s*=>\s*:boolean\b", cleaned)
+            or ":std/text/pregexp" in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `uuid.ss` must use atomic `struct-atomic-ref`/`struct-atomic-cas!` on "
+                f"`UUID-str`, return `:fixnum` from `uuid-hash`, and avoid `:std/text/pregexp` (Rule 3v)"
+            )
+    elif rel_path == "std/net/url.ss":
+        if re.search(
+            r"\(\s*pregexp-match\s+(?:url-rx|url-path-rx|ip4-address-rx|dns-host-rx)\b",
+            cleaned,
+        ):
+            errors.append(
+                f"src/{rel_path}: `url.ss` must use zero-regex scanners instead of `pregexp-match` on "
+                f"hot URL/path/host parsing paths (Rule 3v)"
+            )
+    elif rel_path == "std/net/address/parser.ss":
+        if (
+            re.search(r"\(\s*pregexp-match\s+(?:ip4-address-rx|dns-host-rx)\b", cleaned)
+            or re.search(r'"ip6 address string: "\s+what\)\s+string\s+irritant', cleaned)
+        ):
+            errors.append(
+                f"src/{rel_path}: `address/parser.ss` must use zero-regex IPv4/DNS parsing and pass `str` "
+                f"(not `string` proc) in `fail!` (Rule 3v)"
+            )
+    elif rel_path == "std/net/uri.ss":
+        if "with-output-to-string" in cleaned:
+            errors.append(
+                f"src/{rel_path}: `uri.ss` must avoid per-call `with-output-to-string` character port "
+                f"allocation on `uri-encode`/`form-url-encode` (Rule 3v)"
+            )
+    elif rel_path == "std/encoding/base64.ss":
+        if (
+            "macro-make-fifo" in cleaned
+            or "fifo->u8vector" in cleaned
+            or "fifo->string" in cleaned
+            or cleaned.count("raise-bad-argument") < 3
+        ):
+            errors.append(
+                f"src/{rel_path}: `base64.ss` must use direct table-driven single-allocation codec "
+                f"(no 2005 FIFO chunks) with slice bounds validation across all substring/subu8vector APIs (Rule 3v)"
+            )
+    elif rel_path == "gerbil/runtime/util.ss":
+        if (
+            "__gensym-counter" not in cleaned
+            or not re.search(r"\(\s*def\s+\(\s*gensym\b", cleaned)
+            or "__atomic-fx-fetch-add! __gensym-counter" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `gerbil/runtime/util.ss` must define wait-free atomic `gensym` "
+                f"via `__atomic-fx-fetch-add! __gensym-counter` (preventing Gambit non-atomic "
+                f"`##gensym-counter` SMP collisions; Rule 3v)"
+            )
+    # Rule 3w: Milestone 19 DB SMP & FFI safety, WebSocket two-phase close (Model 34),
+    # HTTP/chunked teardown & framing, C-struct/Crypto/Date/Format/OS/u8vector bounds,
+    # and zero-bignum Base58 / zero-regex SigV4 invariants.
+    elif rel_path == "std/db/sqlite.ss":
+        if (
+            "SQLITE_OPEN_FULLMUTEX" not in cleaned
+            or "SQLITE_OPEN_NOMUTEX" not in cleaned
+            or "struct-atomic-ref sqlite-query self stmt acquire" not in cleaned
+            or not re.search(r"\(\s*defstruct\s+\(?\s*sqlite-statement\b[\s\S]*?\bdriver\b", cleaned)
+        ):
+            errors.append(
+                f"src/{rel_path}: `sqlite.ss` must default to `SQLITE_OPEN_FULLMUTEX` (unless `SQLITE_OPEN_NOMUTEX` "
+                f"explicit), retain a strong `driver` slot on `sqlite-statement`, and re-verify "
+                f"`(struct-atomic-ref sqlite-query self stmt acquire)` inside `stmt.mx` (Rule 3w)"
+            )
+    elif rel_path == "std/db/sqlite-driver.ss":
+        if (
+            "___U8VECTORP" not in cleaned
+            or "INT_MAX" not in cleaned
+            or "SQLITE_MISUSE" not in cleaned
+            or "SQLITE_TOOBIG" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `sqlite-driver.ss` must enforce `___U8VECTORP`, `INT_MAX` bounds, "
+                f"and `SQLITE_MISUSE`/`SQLITE_TOOBIG` guards in C-FFI wrappers (Rule 3w)"
+            )
+    elif rel_path == "std/db/connpool.ss":
+        if "##table-ref cp.out" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `connpool.ss` must verify `##table-ref cp.out` ownership before "
+                f"returning/releasing connections (prevents double-put pool corruption; Rule 3w)"
+            )
+    elif rel_path == "std/db/cache.ss":
+        if "(eq? prev stmt)" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `cache.ss` must guard `(eq? prev stmt)` when publishing statements "
+                f"so double-put and displaced statements cannot leak or close live entries (Rule 3w)"
+            )
+    elif rel_path == "std/db/postgresql-driver.ss":
+        if (
+            "defcall-actor (postgresql-current-notice-handler-set!" not in cleaned
+            or "(eq? token query-token)" not in cleaned
+            or "drain-deferred-close!" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `postgresql-driver.ss` must dispatch `postgresql-current-notice-handler-set!` "
+                f"via `defcall-actor`, guard `!reset` with `(eq? token query-token)`, and invoke "
+                f"`drain-deferred-close!` (Rule 3w)"
+            )
+    elif rel_path == "std/db/postgresql.ss":
+        if (
+            "%CatalogSnap" not in cleaned
+            or "struct-atomic-set! catalog c snap" not in cleaned
+            or "struct-atomic-swap! postgresql-connection" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `postgresql.ss` must publish `catalog` via wait-free CoW `%CatalogSnap` "
+                f"and claim connection close atomically via `struct-atomic-swap! postgresql-connection` (Rule 3w)"
+            )
+    elif rel_path == "std/net/websocket/socket.ss":
+        top_unsafe = re.search(r"^\(\s*declare\s+\(\s*not\s+safe\s*\)\s*\)", cleaned, re.M)
+        pos_sock = cleaned.find("self.sock.close")
+        pos_reader = cleaned.find("self.reader.close")
+        pos_writer = cleaned.find("self.writer.close")
+        if (
+            top_unsafe
+            or "send-mx" not in cleaned
+            or "recv-mx" not in cleaned
+            or "struct-atomic-cas! websocket self closed?" not in cleaned
+            or "%frame-mask-copy!" not in cleaned
+            or "+ws-max-u63+" not in cleaned
+            or "(not (fixnum? len))" not in cleaned
+            or pos_sock < 0
+            or pos_reader < 0
+            or pos_writer < 0
+            or not (pos_sock < pos_reader < pos_writer)
+        ):
+            errors.append(
+                f"src/{rel_path}: `websocket/socket.ss` must omit top-level `(declare (not safe))`, "
+                f"serialize full-duplex I/O with `send-mx`/`recv-mx`, execute two-phase socket-first close "
+                f"(`self.sock.close` -> `self.reader.close` -> `self.writer.close`) guarded by atomic CAS, "
+                f"use zero-mutation `%frame-mask-copy!`, and reject MSB-set/non-fixnum frame lengths (Rule 3w / Model 34)"
+            )
+    elif rel_path == "std/net/http/server/server.ss":
+        pos_fin = cleaned.find("(finalize-response! response)")
+        pos_body = cleaned.find("(ignore-errors (request.body.close))")
+        if (
+            "response-handler-acted?" not in cleaned
+            or pos_fin < 0
+            or pos_body < 0
+            or pos_fin > pos_body
+        ):
+            errors.append(
+                f"src/{rel_path}: `http/server/server.ss` must call `(finalize-response! response)` BEFORE "
+                f"`(ignore-errors (request.body.close))` (prevents premature HTTPS `SSL*` teardown) "
+                f"and guard 500 fallback with `response-handler-acted?` (Rule 3w)"
+            )
+    elif rel_path == "std/net/http/server/request.ss":
+        if "%absolute-form-target?" not in cleaned or "!NoTimeout" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `http/server/request.ss` must validate RFC 9112 absolute-form targets via "
+                f"`%absolute-form-target?` and clear upgraded/proxied socket timeouts to `!NoTimeout` (Rule 3w)"
+            )
+    elif rel_path == "std/net/http/common/chunked.ss":
+        if (
+            "(fxmin need" not in cleaned
+            or "(fxzero? gits)" not in cleaned
+            or "consume-chunk-trailers!" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `chunked.ss` must clamp partial-chunk `sub-need` via `(fxmin need ...)`, "
+                f"reject empty chunk lines `(fxzero? gits)`, and consume terminal trailers (Rule 3w)"
+            )
+    elif rel_path == "std/net/http/client/request.ss":
+        if '"wss"' not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `http/client/request.ss` must TLS-upgrade `\"wss\"` alongside `\"https\"` "
+                f"in `http-connect` proxy tunneling (Rule 3w)"
+            )
+    elif rel_path == "std/ffi.ss":
+        if "%check-c-struct-buf" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/ffi.ss` must enforce `%check-c-struct-buf` minimum u8vector size "
+                f"validation in `def-C-struct` and `def-C-union` initializers (Rule 3w)"
+            )
+        if "int64_t" not in cleaned or "embedded NUL" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/ffi.ss` must widen `___TRAP_ERRNO` to `int64_t` "
+                f"and reject embedded NUL bytes in `string->c-string` (Rule 3x)"
+            )
+    elif rel_path == "std/crypto/error.ss":
+        if "ERR_clear_error" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/crypto/error.ss` must clear stale per-thread OpenSSL error queues "
+                f"via `ERR_clear_error` in `with-libcrypto-error` (Rule 3w)"
+            )
+    elif rel_path == "std/time/date.ss":
+        if (
+            "ffi_timegm" not in cleaned
+            or "___U8VECTORP" not in cleaned
+            or "sizeof (struct tm)" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `std/time/date.ss` must stack-copy `struct tm` inside `ffi_timegm` "
+                f"(preventing SMP in-place `Date` mutation) and validate `___U8VECTORP` + `sizeof (struct tm)` (Rule 3w)"
+            )
+    elif rel_path == "std/format/writer.ss":
+        if "ffi_format_print_float" not in cleaned or "unwind-protect" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/format/writer.ss` must validate float specs via `ffi_format_print_float` "
+                f"and release `buffer-cache` buffers inside `unwind-protect` (Rule 3w)"
+            )
+    elif rel_path == "std/os/socket.ss":
+        if "struct-atomic-cas! SocketDevice" not in cleaned or "___U8VECTORP" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/os/socket.ss` must atomically publish `remote`/`local` via "
+                f"`struct-atomic-cas! SocketDevice` and validate `___U8VECTORP` in C-FFI I/O wrappers (Rule 3w)"
+            )
+    elif rel_path == "std/vector/u8vector.ss":
+        if "GERBIL_U8_SLICE_OK" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/vector/u8vector.ss` must enforce `GERBIL_U8_SLICE_OK` bounds "
+                f"in native endian C-FFI accessors (Rule 3w)"
+            )
+    elif rel_path == "std/encoding/base58.ss":
+        top_unsafe = re.search(r"^\(\s*declare\s+\(\s*not\s+safe\s*\)\s*\)", cleaned, re.M)
+        if top_unsafe or "make-u32vector" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/encoding/base58.ss` must omit top-level `(declare (not safe))` "
+                f"and use zero-bignum `make-u32vector` limb arithmetic (Rule 3w)"
+            )
+    elif rel_path == "std/io/bio/delimited.ss":
+        if (
+            "__bio-input-buffer-close" in cleaned
+            or "__bio-closer-close" not in cleaned
+            or "%bio-try-claim-close! delimited-input-buffer" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `delimited.ss` must close underlying readers via atomic "
+                f"`%bio-try-claim-close! delimited-input-buffer` + `__bio-closer-close` "
+                f"(never raw `__bio-input-buffer-close` which bypasses close-claim and SIGSEGVs on re-close; Rule 3w)"
+            )
+    elif rel_path == "std/net/s3/sigv4.ss":
+        if (
+            ":std/text/pregexp" in cleaned
+            or "%normalize-header-value" not in cleaned
+            or "%ascii-downcase" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `std/net/s3/sigv4.ss` must omit `:std/text/pregexp` and use zero-regex "
+                f"`%normalize-header-value` / `%ascii-downcase` (Rule 3w)"
+            )
+    # Rule 3x: Milestone 20 SOCKS lifecycle (Model 35), BIO/OS/Kqueue/Signal FFI
+    # hardening, Serde bulk u8vector & UTF-8 safety, direct-buffer CSV, and
+    # KMP/linear-time string & pregexp invariants.
+    elif rel_path == "std/net/socks/client.ss":
+        if (
+            "socks-recv-exact!" not in cleaned
+            or "socks-proxy-claim-socket!" not in cleaned
+            or "socks-server-socket" not in cleaned
+            or "'accepting" not in cleaned
+            or "'accepted" not in cleaned
+            or "interface: Closer" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `socks/client.ss` must enforce exact `socks-recv-exact!` framing, "
+                f"atomic `socks-proxy-claim-socket!`, `Closer` on `socks-proxy`, and two-phase "
+                f"`'accepting`/`'accepted` lifecycle on `socks-server-socket` (Rule 3x / Model 35)"
+            )
+    elif rel_path == "std/net/socks/server.ss":
+        if (
+            "thread-group-kill!" in cleaned
+            or "socks-server-state" not in cleaned
+            or "socks-state-register-socket!" not in cleaned
+            or "socks-state-unregister-socket!" not in cleaned
+            or "socks-proxy-pump" not in cleaned
+            or "SHUT_WR" not in cleaned
+            or "socks-drain-reader-to-writer!" not in cleaned
+            or "socks4-skip-userid!" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `socks/server.ss` must replace `thread-group-kill!` with "
+                f"`socks-server-state` socket registry (`socks-state-register/unregister-socket!`), "
+                f"half-close `SHUT_WR` in `socks-proxy-pump`, `socks-drain-reader-to-writer!`, and "
+                f"`socks4-skip-userid!` (Rule 3x / Model 35)"
+            )
+    elif rel_path == "std/io/bio/input.ss":
+        if "(fx= buflen 0)" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `__bio-skip-input` must guard `(fx= buflen 0)` empty buffers "
+                f"to avoid zero-progress infinite loops (Rule 3x)"
+            )
+    elif rel_path == "std/os/device.ss":
+        if "___U8VECTORP" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `std/os/device.ss` `__read`/`__write` C-FFI wrappers must validate "
+                f"`___U8VECTORP` and 64-bit slice bounds (Rule 3x)"
+            )
+    elif rel_path == "std/os/kqueue.ss":
+        if (
+            "ffi_kevent" not in cleaned
+            or "ffi_alloc_kevents" not in cleaned
+            or "%check-kevent-index!" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `std/os/kqueue.ss` must track capacity via headered `ffi_kevent` / "
+                f"`ffi_alloc_kevents` and validate indices with `%check-kevent-index!` (Rule 3x)"
+            )
+    elif rel_path == "std/os/signal.ss":
+        c_frags = extract_c_ffi_fragments(text)
+        c_joined = "\n".join(_strip_c_comments_and_strings(f) for _, f in c_frags)
+        if "pthread_sigmask" not in c_joined or re.search(r"\bsigprocmask\s*\(", c_joined):
+            errors.append(
+                f"src/{rel_path}: `std/os/signal.ss` C-FFI must call thread-safe `pthread_sigmask` "
+                f"(never process-undefined `sigprocmask(` in multithreaded SMP; Rule 3x)"
+            )
+    elif rel_path == "std/serde/marshal.ss":
+        if "BulkWriteTraits" not in cleaned or "unwind-protect" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `serde/marshal.ss` must implement `BulkWriteTraits` bulk u8vector "
+                f"serialization and guard writer resources with `unwind-protect` (Rule 3x)"
+            )
+    elif rel_path == "std/serde/unmarshal.ss":
+        if "read-exact-utf8-string" not in cleaned or "max-depth" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `serde/unmarshal.ss` must decode strings/symbols/keywords by exact "
+                f"byte count via `read-exact-utf8-string` and enforce `max-depth` (Rule 3x)"
+            )
+    elif rel_path == "std/serde/deserialize.ss":
+        if (
+            "EqHashTableBuilder" not in cleaned
+            or "GenericHashTableBuilder" not in cleaned
+            or cleaned.count("GenericHashTableBuilder::") < 6
+        ):
+            errors.append(
+                f"src/{rel_path}: `serde/deserialize.ss` must bind `ObjectBuilder::push!` on all 6 "
+                f"non-generic hash-table builder subtypes via `GenericHashTableBuilder::` (Rule 3x)"
+            )
+    elif rel_path == "std/encoding/csv.ss":
+        if "read-csv-record-fast" not in cleaned or "csv-scratch" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `encoding/csv.ss` must provide direct-buffer `read-csv-record-fast` "
+                f"with reusable `csv-scratch` (Rule 3x)"
+            )
+    elif rel_path == "std/string/misc.ss":
+        if (
+            "substring-move!" not in cleaned
+            or "(pred c)" not in cleaned
+            or "(criterion c)" in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `string/misc.ss` must use KMP `substring-move!` in `string-subst` "
+                f"and call `(pred c)` (not `(criterion c)`) in `string-delete`/`string-filter` (Rule 3x)"
+            )
+    # Rule 3y: Milestone 21 sync/lifecycle (Models 36-37), UCAN broadcast auth fix,
+    # zero-kill REPL & process cleanup, safe log rotation/compression, non-deadlocking
+    # SSL shutdown, Serde global-var safety & O(N) cycle scan, RBTree invariants,
+    # non-ASCII format bounds, and KMP linear-time glob matching.
+    elif rel_path == "std/sync/concurrent.ss":
+        if "%lfq-seg-try-push-interp!" not in cleaned or "___GC_WRITE_BARRIER" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `concurrent.ss` must keep `%lfq-seg-try-push-interp!` uninterruptible "
+                f"and clear popped `WSDeque` slots via `___GC_WRITE_BARRIER` (Rule 3y)"
+            )
+    elif rel_path == "std/ensemble/network/auth.ss":
+        if "(not token.group)" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `select-auth-candidate` must enforce `(not token.group)` "
+                f"(blocking UCAN broadcast-group authorization bypass; Rule 3y)"
+            )
+    elif rel_path == "std/net/repl.ss":
+        if (
+            "thread-terminate!" in cleaned
+            or "thread-group-kill!" in cleaned
+            or "repl-server-state" not in cleaned
+            or "repl-state-close-ports!" not in cleaned
+            or "__taint-mx" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `net/repl.ss` must eliminate `thread-terminate!`/`thread-group-kill!`, "
+                f"use `repl-server-state`/`repl-state-close-ports!`, and serialize taint under `__taint-mx` (Rule 3y)"
+            )
+    elif rel_path == "std/misc/process.ss":
+        if "thread-terminate!" in cleaned:
+            errors.append(
+                f"src/{rel_path}: `misc/process.ss` must not call violent `thread-terminate!` "
+                f"(use cooperative port close + join; Rule 3y)"
+            )
+    elif rel_path == "std/log/compress.ss":
+        if "shell-command" in cleaned or "open-process" not in cleaned or "unwind-protect" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `log/compress.ss` must replace `shell-command` with direct `open-process` "
+                f"and `unwind-protect` reaping (preventing OS command injection; Rule 3y)"
+            )
+    elif rel_path == "std/log/rotate.ss":
+        if (
+            "__rotate-seq" not in cleaned
+            or "(unless (equal? compressed-file next-file)" not in cleaned
+            or "self.thread-box" not in cleaned
+            or "unwind-protect" not in cleaned
+        ):
+            errors.append(
+                f"src/{rel_path}: `log/rotate.ss` must serialize lifecycle via `self.mx`/`self.thread-box` + "
+                f"`unwind-protect`, guard identity compressor before `delete-file`, and use `__rotate-seq` (Rule 3y / Model 36)"
+            )
+    elif rel_path == "std/net/ssl/socket.ss":
+        if "do-with-read-lock self.lock" not in cleaned or "self.ssl-mx" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `ssl/socket.ss` must run nonblocking `SSL_shutdown` under `do-with-read-lock self.lock` "
+                f"+ `self.ssl-mx` outside `with-ssl-socket-close` (preventing close deadlock; Rule 3y)"
+            )
+    elif rel_path in ("std/net/ssl/client.ss", "std/net/ssl/server.ss"):
+        if "(when (ssl-socket? raw)" not in cleaned or "sock.ssl-mx" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: SSL upgrade must reject double-upgrade `(when (ssl-socket? raw)` "
+                f"and serialize handshake under `sock.ssl-mx` (Rule 3y)"
+            )
+    elif rel_path == "std/serde/util.ss":
+        if "##global-var?" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `serde/util.ss` must guard `##global-var-ref` with `##global-var?` "
+                f"(preventing C SIGSEGV on unbound interned symbols; Rule 3y)"
+            )
+    elif rel_path == "std/serde/scan.ss":
+        if "active" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `serde/scan.ss` must track `active` O(1) cycle table in `ScanContext` "
+                f"(eliminating O(N^2) cycle-scan DoS; Rule 3y)"
+            )
+    elif rel_path == "std/struct/rbtree.ss":
+        if "make-black" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `struct/rbtree.ss` must enforce black-root invariant via `make-black` (Rule 3y)"
+            )
+    elif rel_path == "std/format/ascii.ss":
+        if "(fx< __i 128)" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `format/ascii.ss` must guard non-ASCII codepoints with `(fx< __i 128)` (Rule 3y)"
+            )
+    elif rel_path == "std/text/glob.ss":
+        if "kmp" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: `text/glob.ss` must use linear-time KMP literal-segment matching (Rule 3y)"
             )
 
     if not allow_condvar_authority:
@@ -742,6 +1359,30 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             scanned += 1
             text = ss_path.read_text(encoding="utf-8", errors="replace")
             errors.extend(check_source_file(rel, text))
+    builtin_ssxi = src_root / "gerbil" / "builtin.ssxi.ss"
+    if builtin_ssxi.is_file():
+        scanned += 1
+        bclean = strip_scheme_comments(builtin_ssxi.read_text(encoding="utf-8", errors="replace"))
+        if re.search(r"\(\s*gensym\s+(?:\[[^\]]*unchecked:|\([^)]*\)[^)]*unchecked:)", bclean, re.S):
+            errors.append(
+                "src/gerbil/builtin.ssxi.ss: `gensym` must NOT declare `unchecked:` "
+                "(would lower to Gambit's non-atomic `##gensym` under SMP; Rule 3v)"
+            )
+    pregexp_scm = src_root / "std" / "text" / "pregexp" / "pregexp.scm"
+    if pregexp_scm.is_file():
+        scanned += 1
+        pclean = strip_scheme_comments(pregexp_scm.read_text(encoding="utf-8", errors="replace"))
+        if (
+            "pregexp-join-reverse" not in pclean
+            or "(= m-i m-n)" not in pclean
+            or "pregexp-match-positions-from" not in pclean
+            or "(if (string? pat) (pregexp pat) pat)" not in pclean
+        ):
+            errors.append(
+                "src/std/text/pregexp/pregexp.scm: `pregexp-replace*`/`pregexp-replace-aux` must use "
+                "O(N) `pregexp-join-reverse` with zero-length advance `(= m-i m-n)` and `pregexp-match-positions-from` "
+                "preserving `^` anchor, and `pregexp-split` must hoist `(if (string? pat) (pregexp pat) pat)` (Rule 3x)"
+            )
     return scanned, errors
 
 

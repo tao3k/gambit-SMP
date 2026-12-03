@@ -156,6 +156,20 @@ class ModelParams:
     atom_managers: int
     cow_fcache_readers: int
     cow_fcache_updates: int
+    cow_interned_workers: int
+    cow_interned_cap: int
+    ssl_ctx_workers: int
+    ssl_ctx_conns: int
+    ws_senders: int
+    ws_receivers: int
+    ws_closers: int
+    socks_conns: int
+    socks_closers: int
+    log_rot_loggers: int
+    log_rot_controllers: int
+    compl_rst_posters: int
+    compl_rst_waiters: int
+    compl_rst_resetters: int
 
 
 def detect_cores(cli_cores: int | None) -> int:
@@ -223,6 +237,20 @@ def params_for_ci4() -> ModelParams:
         atom_managers=3,
         cow_fcache_readers=3,  # 3 HTTP readers + 2 disk updates/deletes on CoW file cache (Model 31)
         cow_fcache_updates=2,
+        cow_interned_workers=4,  # 4 concurrent symbol workers + flush on cap=2 CoW table (Model 32)
+        cow_interned_cap=2,
+        ssl_ctx_workers=3,       # 3 concurrent OpenSSL 3 init/ctx workers + 3 child SSL* conns (Model 33)
+        ssl_ctx_conns=3,
+        ws_senders=2,            # 2 senders + 2 receivers + 2 closers on full-duplex WebSocket (Model 34)
+        ws_receivers=2,
+        ws_closers=2,
+        socks_conns=2,           # 2 bidirectional proxy conns + 2 closers + client BIND accept (Model 35)
+        socks_closers=2,
+        log_rot_loggers=2,       # 2 loggers + 3 controllers (start/stop/start overlap + crash; Model 36)
+        log_rot_controllers=3,
+        compl_rst_posters=2,     # 2 posters + 2 waiters + 1 resetter + monotonic barrier (Model 37)
+        compl_rst_waiters=2,
+        compl_rst_resetters=1,
     )
 
 
@@ -280,6 +308,20 @@ def params_for_host_tlc(cores: int) -> ModelParams:
     am_m = max(3, min(4, cores // 3))
     fc_r = max(3, min(cores, 8))
     fc_u = max(2, min(4, cores // 3))
+    ic_w = max(4, min(6, cores // 2))
+    ic_c = max(2, min(3, cores // 4))
+    sl_w = max(3, min(6, cores // 2))
+    sl_c = max(3, min(4, cores // 3))
+    ws_s = max(2, min(3, cores // 4))
+    ws_r = max(2, min(3, cores // 4))
+    ws_c = max(2, min(3, cores // 4))
+    sx_c = max(2, min(3, cores // 4))
+    sx_s = max(2, min(2, cores // 4))
+    lr_l = max(2, min(4, cores // 3))
+    lr_c = max(3, min(5, cores // 2))
+    cr_p = max(2, min(4, cores // 3))
+    cr_w = max(2, min(4, cores // 3))
+    cr_r = max(1, min(2, cores // 6))
     return ModelParams(
         label=f"host({cores}c)",
         nursery_peers=nursery_scopes - 1,
@@ -335,6 +377,20 @@ def params_for_host_tlc(cores: int) -> ModelParams:
         atom_managers=am_m,
         cow_fcache_readers=fc_r,
         cow_fcache_updates=fc_u,
+        cow_interned_workers=ic_w,
+        cow_interned_cap=ic_c,
+        ssl_ctx_workers=sl_w,
+        ssl_ctx_conns=sl_c,
+        ws_senders=ws_s,
+        ws_receivers=ws_r,
+        ws_closers=ws_c,
+        socks_conns=sx_c,
+        socks_closers=sx_s,
+        log_rot_loggers=lr_l,
+        log_rot_controllers=lr_c,
+        compl_rst_posters=cr_p,
+        compl_rst_waiters=cr_w,
+        compl_rst_resetters=cr_r,
     )
 
 
@@ -395,6 +451,20 @@ def params_for_oversub_sim(cores: int) -> ModelParams:
         atom_managers=cores,
         cow_fcache_readers=oversub,
         cow_fcache_updates=cores,
+        cow_interned_workers=oversub,
+        cow_interned_cap=max(2, cores // 2),
+        ssl_ctx_workers=oversub,
+        ssl_ctx_conns=cores,
+        ws_senders=cores,
+        ws_receivers=cores,
+        ws_closers=max(2, cores // 2),
+        socks_conns=oversub,
+        socks_closers=cores,
+        log_rot_loggers=oversub,
+        log_rot_controllers=cores,
+        compl_rst_posters=cores,
+        compl_rst_waiters=oversub,
+        compl_rst_resetters=max(2, cores // 2),
     )
 
 
@@ -537,7 +607,7 @@ def run_quint_sim(
             "--verbosity",
             "1",
         ]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         out = p.stdout + "\n" + p.stderr
         if p.returncode != 0 or "[ok]" not in out:
             ok = False
@@ -1818,6 +1888,1157 @@ def self_test_static_c_gate() -> bool:
         ok &= hit
         f54.unlink()
 
+        # 55. Rule 3u: std/serde/interned.ss regression to SpinLock / mutable symbolic-table rejected
+        f55 = Path(tmp) / "src" / "std" / "serde" / "interned.ss"
+        f55.parent.mkdir(parents=True, exist_ok=True)
+        f55.write_text(
+            "(def __interned-symbolic-repr (InternedReprCache 'sys/serde/interned (SpinLock) (make-symbolic-table #f 0)))\n"
+            "(do-with-spin-lock cache.lock (symbolic-table-ref cache.table obj #f))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`InternedReprCache` must use wait-free `%SymBucketTable`/`%SymNode`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: interned.ss SpinLock/mutable table regression (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f55.unlink()
+
+        # 56. Rule 3u: std/crypto/libcrypto.ss missing OpenSSL 3 eager init / EVP_MD_fetch rejected
+        f56 = Path(tmp) / "src" / "std" / "crypto" / "libcrypto.ss"
+        f56.parent.mkdir(parents=True, exist_ok=True)
+        f56.write_text(
+            "(def-C-lambda EVP_sha256 () EVP_MD*)\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`libcrypto.ss` must bind eager `C-initialize` `OPENSSL_init_crypto`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: libcrypto.ss missing OpenSSL 3 fetch/init (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f56.unlink()
+
+        # 57. Rule 3u: std/crypto/digest.ss missing lock-free digest-bytes / EVP_Digest rejected
+        f57 = Path(tmp) / "src" / "std" / "crypto" / "digest.ss"
+        f57.parent.mkdir(parents=True, exist_ok=True)
+        f57.write_text(
+            "(def (sha256 bytes) (let (d (Digest::sha256)) (digest-update! d bytes) (digest-final! d)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`digest.ss` must route one-shot digests via lock-free `digest-bytes`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: digest.ss missing one-shot EVP_Digest (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f57.unlink()
+
+        # 58. Rule 3u: std/encoding/json/reader.ss generic make-hash-table regression rejected
+        f58 = Path(tmp) / "src" / "std" / "encoding" / "json" / "reader.ss"
+        f58.parent.mkdir(parents=True, exist_ok=True)
+        f58.write_text(
+            "(def (read-json-hash/string r o) (make-hash-table))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "JSON reader must use `is-input-buffer-instance?`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: json/reader.ss generic hash/no direct-bio regression (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f58.unlink()
+
+        # 59. Rule 3u: std/encoding/json/writer.ss missing direct-bio / write-json-hash rejected
+        f59 = Path(tmp) / "src" / "std" / "encoding" / "json" / "writer.ss"
+        f59.parent.mkdir(parents=True, exist_ok=True)
+        f59.write_text(
+            "(def (write-json-string w s) (w.write-string/escape s json-string-escape))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "JSON writer must use direct `is-output-buffer-instance?`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: json/writer.ss missing direct-bio/write-json-hash (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f59.unlink()
+
+        # 60. Rule 3u: std/string/symbol.ss symbol<=? / keyword<=? string=? bug rejected
+        f60 = Path(tmp) / "src" / "std" / "string" / "symbol.ss"
+        f60.parent.mkdir(parents=True, exist_ok=True)
+        f60.write_text(
+            "(defsymbolic symbol<=? :symbol symbol->string string=?)\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`symbol<=?`/`keyword<=?` must dispatch `string<=?`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: string/symbol.ss symbol<=? string=? bug (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f60.unlink()
+
+        # 61. Rule 3u: std/net/http/server/mux/static.ss missing . rest / hash table rejected
+        f61 = Path(tmp) / "src" / "std" / "net" / "http" / "server" / "mux" / "static.ss"
+        f61.parent.mkdir(parents=True, exist_ok=True)
+        f61.write_text(
+            "(match rest ([file: (? string? path) (? string? file-path)] (loop rest rules)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`static-mux` must bind O(1) `make-hash-table-string`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: mux/static.ss infinite-loop/linear-scan bug (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f61.unlink()
+
+        # 62. Rule 3u: std/net/http/server/handlers/directory.ss missing path-within-root? rejected
+        f62 = Path(tmp) / "src" / "std" / "net" / "http" / "server" / "handlers" / "directory.ss"
+        f62.parent.mkdir(parents=True, exist_ok=True)
+        f62.write_text(
+            "(let ((target (path-normalize subpath #f self.path))) (serve-file target))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`directory-handler` must enforce canonical `path-within-root?`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: handlers/directory.ss path-traversal CVE bug (Rule 3u)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f62.unlink()
+
+        # 63. Rule 3v: std/net/ssl/libssl.ss leaky SSL_CTX_set_app_data / missing bounds/pthread_once rejected
+        f63 = Path(tmp) / "src" / "std" / "net" / "ssl" / "libssl.ss"
+        f63.parent.mkdir(parents=True, exist_ok=True)
+        f63.write_text(
+            '(C-declare "static SSL_CTX *ffi_actor_tls_ctx(void) { SSL_CTX_set_app_data(ctx, catrust); return ctx; }")\n',
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`libssl.ss` must bind `pthread_once` `OPENSSL_init_ssl`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: ssl/libssl.ss leaky SSL_CTX_set_app_data/no bounds (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f63.unlink()
+
+        # 64. Rule 3v: std/encoding/zlib.ss missing ___U8VECTORP C bounds check rejected
+        f64 = Path(tmp) / "src" / "std" / "encoding" / "zlib.ss"
+        f64.parent.mkdir(parents=True, exist_ok=True)
+        f64.write_text(
+            '(C-declare "static int ffi_zlib_inflate(z_stream *zs, ___SCMOBJ dest, int ds, int dc) { return inflate(zs, 0); }")\n',
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`zlib.ss` C FFI must enforce `___U8VECTORP`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: encoding/zlib.ss missing C slice bounds (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f64.unlink()
+
+        # 65. Rule 3v: std/crypto/random.ss inverted (if (fx> strength 0) (RAND_bytes ...) ...) rejected
+        f65 = Path(tmp) / "src" / "std" / "crypto" / "random.ss"
+        f65.parent.mkdir(parents=True, exist_ok=True)
+        f65.write_text(
+            "(def (random-bytes! bytes (strength 0))\n"
+            "  (if (fx> strength 0)\n"
+            "    (with-libcrypto-error random-bytes! (RAND_bytes bytes))\n"
+            "    (with-libcrypto-error random-bytes! (RAND_priv_bytes bytes strength))))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`random-bytes!` must dispatch `strength > 0` to `RAND_priv_bytes`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: crypto/random.ss inverted strength branch (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f65.unlink()
+
+        # 66. Rule 3v: std/string/uuid.ss non-atomic (set! (UUID-str u) ...) & :boolean uuid-hash rejected
+        f66 = Path(tmp) / "src" / "std" / "string" / "uuid.ss"
+        f66.parent.mkdir(parents=True, exist_ok=True)
+        f66.write_text(
+            "(import :std/text/pregexp)\n"
+            "(def (uuid-hash (u : UUID)) => :boolean (equal?-hash (UUID-bytes u)))\n"
+            "(def (uuid->string u) (set! (UUID-str u) \"x\"))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`uuid.ss` must use atomic `struct-atomic-ref`/`struct-atomic-cas!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: string/uuid.ss non-atomic UUID-str / :boolean hash (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f66.unlink()
+
+        # 67. Rule 3v: std/net/url.ss pregexp-match regression on hot URL/path parser rejected
+        f67 = Path(tmp) / "src" / "std" / "net" / "url.ss"
+        f67.parent.mkdir(parents=True, exist_ok=True)
+        f67.write_text(
+            "(def (split-url-path str) (pregexp-match url-path-rx str))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`url.ss` must use zero-regex scanners" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: net/url.ss pregexp-match hot-path regression (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f67.unlink()
+
+        # 68. Rule 3v: std/net/address/parser.ss pregexp-match / `string` proc typo rejected
+        f68 = Path(tmp) / "src" / "std" / "net" / "address" / "parser.ss"
+        f68.parent.mkdir(parents=True, exist_ok=True)
+        f68.write_text(
+            '(def (parse-ip4-address str) (pregexp-match ip4-address-rx str))\n'
+            '(defrule (fail! ctx what irritant ...) (raise-bad-argument ctx (string-append "ip6 address string: " what) string irritant ...))\n',
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`address/parser.ss` must use zero-regex IPv4/DNS parsing" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: address/parser.ss pregexp/string-proc bug (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f68.unlink()
+
+        # 69. Rule 3v: std/net/uri.ss with-output-to-string port allocation regression rejected
+        f69 = Path(tmp) / "src" / "std" / "net" / "uri.ss"
+        f69.parent.mkdir(parents=True, exist_ok=True)
+        f69.write_text(
+            "(def (uri-encode str vt) (with-output-to-string [] (lambda () str)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`uri.ss` must avoid per-call `with-output-to-string`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: net/uri.ss with-output-to-string port regression (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f69.unlink()
+
+        # 70. Rule 3v: std/encoding/base64.ss 2005 FIFO-chunk regression rejected
+        f70 = Path(tmp) / "src" / "std" / "encoding" / "base64.ss"
+        f70.parent.mkdir(parents=True, exist_ok=True)
+        f70.write_text(
+            "(def (base64-substring->u8vector s a b) (let ((f (macro-make-fifo))) (fifo->u8vector f 0 0)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`base64.ss` must use direct table-driven single-allocation codec" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: encoding/base64.ss FIFO-chunk regression (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f70.unlink()
+
+        # 71. Rule 3v: gerbil/builtin.ssxi.ss unchecked: gensym (lowering to non-atomic ##gensym) rejected
+        f71 = Path(tmp) / "src" / "gerbil" / "builtin.ssxi.ss"
+        f71.parent.mkdir(parents=True, exist_ok=True)
+        f71.write_text(
+            "(gensym [(() symbol::t effect: (alloc) unchecked:)])\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`gensym` must NOT declare `unchecked:`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: builtin.ssxi.ss unchecked: gensym SMP collision bug (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f71.unlink()
+
+        # 72. Rule 3v: gerbil/runtime/util.ss missing wait-free atomic gensym rejected
+        f72 = Path(tmp) / "src" / "gerbil" / "runtime" / "util.ss"
+        f72.parent.mkdir(parents=True, exist_ok=True)
+        f72.write_text(
+            "(def (displayln . args) (void))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "must define wait-free atomic `gensym`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: runtime/util.ss missing atomic gensym (Rule 3v)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f72.unlink()
+
+        # 73. Rule 3w: std/db/sqlite.ss missing SQLITE_OPEN_FULLMUTEX default rejected
+        f73 = Path(tmp) / "src" / "std" / "db" / "sqlite.ss"
+        f73.parent.mkdir(parents=True, exist_ok=True)
+        f73.write_text(
+            "(defstruct sqlite-statement (e mx))\n(def (sqlite-open file (flags SQLITE_OPEN_READWRITE)) #f)\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "must default to `SQLITE_OPEN_FULLMUTEX`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: sqlite.ss missing FULLMUTEX / strong driver (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f73.unlink()
+
+        # 74. Rule 3w: std/db/sqlite-driver.ss missing ___U8VECTORP / INT_MAX blob guards rejected
+        f74 = Path(tmp) / "src" / "std" / "db" / "sqlite-driver.ss"
+        f74.parent.mkdir(parents=True, exist_ok=True)
+        f74.write_text(
+            "(C-declare \"static int ffi_sqlite3_bind_blob(void* s, int c, void* d) { return 0; }\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`sqlite-driver.ss` must enforce `___U8VECTORP`, `INT_MAX` bounds" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: sqlite-driver.ss missing ___U8VECTORP/INT_MAX (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f74.unlink()
+
+        # 75. Rule 3w: std/db/connpool.ss missing ##table-ref cp.out membership guard rejected
+        f75 = Path(tmp) / "src" / "std" / "db" / "connpool.ss"
+        f75.parent.mkdir(parents=True, exist_ok=True)
+        f75.write_text(
+            "(def (connection-pool-put cp conn) (##table-set! cp.out conn) (set! cp.conns (cons conn cp.conns)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`connpool.ss` must verify `##table-ref cp.out` ownership" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: connpool.ss missing cp.out ownership check (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f75.unlink()
+
+        # 76. Rule 3w: std/db/postgresql.ss missing CoW %CatalogSnap rejected
+        f76 = Path(tmp) / "src" / "std" / "db" / "postgresql.ss"
+        f76.parent.mkdir(parents=True, exist_ok=True)
+        f76.write_text(
+            "(defstruct catalog (s d))\n(def (catalog-serializer c oid) (hash-get c.s oid))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`postgresql.ss` must publish `catalog` via wait-free CoW `%CatalogSnap`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: postgresql.ss missing CoW %CatalogSnap (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f76.unlink()
+
+        # 77. Rule 3w / Model 34: std/net/websocket/socket.ss missing two-phase close / direction locks rejected
+        f77 = Path(tmp) / "src" / "std" / "net" / "websocket" / "socket.ss"
+        f77.parent.mkdir(parents=True, exist_ok=True)
+        f77.write_text(
+            "(declare (not safe))\n(defmethod {close websocket} (lambda (self) (self.reader.close) (self.writer.close) (self.sock.close)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`websocket/socket.ss` must omit top-level `(declare (not safe))`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: websocket/socket.ss unsafe two-phase close / locks (Rule 3w / Model 34)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f77.unlink()
+
+        # 78. Rule 3w: std/net/http/server/server.ss closing request.body before finalize-response! rejected
+        f78 = Path(tmp) / "src" / "std" / "net" / "http" / "server" / "server.ss"
+        f78.parent.mkdir(parents=True, exist_ok=True)
+        f78.write_text(
+            "(def (server-handler self sock) (ignore-errors (request.body.close)) (finalize-response! response))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "must call `(finalize-response! response)` BEFORE" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: http/server/server.ss HTTPS teardown order bug (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f78.unlink()
+
+        # 79. Rule 3w: std/ffi.ss missing %check-c-struct-buf in def-C-struct rejected
+        f79 = Path(tmp) / "src" / "std" / "ffi.ss"
+        f79.parent.mkdir(parents=True, exist_ok=True)
+        f79.write_text(
+            "(defsyntax (def-C-struct stx) #'(void))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/ffi.ss` must enforce `%check-c-struct-buf`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: std/ffi.ss missing %check-c-struct-buf (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f79.unlink()
+
+        # 80. Rule 3w: std/time/date.ss missing stack-copy ffi_timegm rejected
+        f80 = Path(tmp) / "src" / "std" / "time" / "date.ss"
+        f80.parent.mkdir(parents=True, exist_ok=True)
+        f80.write_text(
+            "(def-C-lambda ___timegm (scheme-object) long \"___return (timegm (TM_PTR (___arg1)));\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/time/date.ss` must stack-copy `struct tm` inside `ffi_timegm`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: time/date.ss in-place timegm SMP race (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f80.unlink()
+
+        # 81. Rule 3w: std/format/writer.ss missing ffi_format_print_float rejected
+        f81 = Path(tmp) / "src" / "std" / "format" / "writer.ss"
+        f81.parent.mkdir(parents=True, exist_ok=True)
+        f81.write_text(
+            "(def-C-lambda print-float (scheme-object char-string double) int \"___return (snprintf((char*)U8_DATA(___arg1), U8_LEN(___arg1), ___arg2, ___arg3));\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/format/writer.ss` must validate float specs via `ffi_format_print_float`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: format/writer.ss unvalidated snprintf format string (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f81.unlink()
+
+        # 82. Rule 3w: std/net/s3/sigv4.ss importing :std/text/pregexp rejected
+        f82 = Path(tmp) / "src" / "std" / "net" / "s3" / "sigv4.ss"
+        f82.parent.mkdir(parents=True, exist_ok=True)
+        f82.write_text(
+            "(import :std/text/pregexp)\n(def (aws4-canonical-request . _) \"\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/net/s3/sigv4.ss` must omit `:std/text/pregexp`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: s3/sigv4.ss pregexp regression (Rule 3w)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f82.unlink()
+
+        # 83. Rule 3x / Model 35: std/net/socks/client.ss missing socks-recv-exact! / two-phase accept rejected
+        f83 = Path(tmp) / "src" / "std" / "net" / "socks" / "client.ss"
+        f83.parent.mkdir(parents=True, exist_ok=True)
+        f83.write_text(
+            "(defstruct socks-proxy (sock))\n(def (socks5-handshake s) (s.recv (make-u8vector 2)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`socks/client.ss` must enforce exact `socks-recv-exact!` framing" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: socks/client.ss framing / two-phase accept (Rule 3x / Model 35)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f83.unlink()
+
+        # 84. Rule 3x / Model 35: std/net/socks/server.ss using violent thread-group-kill! rejected
+        f84 = Path(tmp) / "src" / "std" / "net" / "socks" / "server.ss"
+        f84.parent.mkdir(parents=True, exist_ok=True)
+        f84.write_text(
+            "(def (stop-socks-server! s) (thread-group-kill! s.tgroup))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`socks/server.ss` must replace `thread-group-kill!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: socks/server.ss thread-group-kill! / half-close (Rule 3x / Model 35)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f84.unlink()
+
+        # 85. Rule 3x: std/os/kqueue.ss missing headered ffi_kevent / %check-kevent-index! rejected
+        f85 = Path(tmp) / "src" / "std" / "os" / "kqueue.ss"
+        f85.parent.mkdir(parents=True, exist_ok=True)
+        f85.write_text(
+            "(def (make-kevents n) (malloc (* n 32)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/os/kqueue.ss` must track capacity via headered `ffi_kevent`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: os/kqueue.ss unchecked kevent array (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f85.unlink()
+
+        # 86. Rule 3x: std/os/signal.ss C-FFI calling MT-unsafe sigprocmask( rejected
+        f86 = Path(tmp) / "src" / "std" / "os" / "signal.ss"
+        f86.parent.mkdir(parents=True, exist_ok=True)
+        f86.write_text(
+            "(def-C-lambda ffi-sigprocmask (int sigset_t* sigset_t*) int \"___return(sigprocmask(___arg1, ___arg2, ___arg3));\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`std/os/signal.ss` C-FFI must call thread-safe `pthread_sigmask`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: os/signal.ss MT-unsafe sigprocmask C call (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f86.unlink()
+
+        # 87. Rule 3x: std/crypto/libcrypto.ss missing unsigned-int64 scrypt / == 1 EVP check rejected
+        f87 = Path(tmp) / "src" / "std" / "crypto" / "libcrypto.ss"
+        f87.parent.mkdir(parents=True, exist_ok=True)
+        f87.write_text(
+            "(C-initialize \"OPENSSL_init_crypto(0, 0); EVP_MD_fetch; EVP_CIPHER_fetch; ffi_EVP_Digest; ERR_clear_error; ___U8VECTORP; INT_MAX;\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`libcrypto.ss` must widen scrypt `N`/`r`/`p` parameters to `unsigned-int64`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: crypto/libcrypto.ss 32-bit scrypt / -2 truthy EVP (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f87.unlink()
+
+        # 88. Rule 3x: std/encoding/zlib.ss missing avail_in/avail_out / Z_STREAM_END / eof? rejected
+        f88 = Path(tmp) / "src" / "std" / "encoding" / "zlib.ss"
+        f88.parent.mkdir(parents=True, exist_ok=True)
+        f88.write_text(
+            "(C-declare \"int f() { return ___U8VECTORP(0) ? 0 : Z_STREAM_ERROR; }\")\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`zlib.ss` must compute byte progress from `avail_in`/`avail_out`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: encoding/zlib.ss 4GiB wrap / premature EOF (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f88.unlink()
+
+        # 89. Rule 3x: std/serde/unmarshal.ss missing read-exact-utf8-string / max-depth rejected
+        f89 = Path(tmp) / "src" / "std" / "serde" / "unmarshal.ss"
+        f89.parent.mkdir(parents=True, exist_ok=True)
+        f89.write_text(
+            "(def (parse-string reader) (reader.read-string (make-string 4)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`serde/unmarshal.ss` must decode strings/symbols/keywords by exact" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: serde/unmarshal.ss UTF-8 over-read / unbounded depth (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f89.unlink()
+
+        # 90. Rule 3x: std/encoding/csv.ss missing read-csv-record-fast / csv-scratch rejected
+        f90 = Path(tmp) / "src" / "std" / "encoding" / "csv.ss"
+        f90.parent.mkdir(parents=True, exist_ok=True)
+        f90.write_text(
+            "(def (read-csv-line p) (open-output-string))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`encoding/csv.ss` must provide direct-buffer `read-csv-record-fast`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: encoding/csv.ss slow-path-only regression (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f90.unlink()
+
+        # 91. Rule 3x: std/string/misc.ss calling (criterion c) instead of (pred c) rejected
+        f91 = Path(tmp) / "src" / "std" / "string" / "misc.ss"
+        f91.parent.mkdir(parents=True, exist_ok=True)
+        f91.write_text(
+            "(def (string-filter criterion s) (let ((pred criterion)) (criterion #\\a)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`string/misc.ss` must use KMP `substring-move!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: string/misc.ss (criterion c) crash / non-KMP (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f91.unlink()
+
+        # 92. Rule 3x: std/text/pregexp/pregexp.scm O(N^2) / infinite zero-length replace* rejected
+        f92 = Path(tmp) / "src" / "std" / "text" / "pregexp" / "pregexp.scm"
+        f92.parent.mkdir(parents=True, exist_ok=True)
+        f92.write_text(
+            "(define pregexp-replace* (lambda (pat str ins) (string-append str ins)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`pregexp-replace*`/`pregexp-replace-aux` must use" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: pregexp.scm O(N^2) / zero-length infinite loop (Rule 3x)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f92.unlink()
+
+        # 93. Rule 3y: std/sync/completion.ss missing uninterruptible publish / s==0 reset guard rejected
+        f93 = Path(tmp) / "src" / "std" / "sync" / "completion.ss"
+        f93.parent.mkdir(parents=True, exist_ok=True)
+        f93.write_text(
+            "(def (completion-reset! c) (set! c.val #f))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`completion.ss` must run `do-completion-try-post!` uninterruptibly" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: completion.ss interruptible publish / unsafe reset (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f93.unlink()
+
+        # 94. Rule 3y: std/sync/barrier.ss unconditional store 2 in barrier-error! rejected
+        f94 = Path(tmp) / "src" / "std" / "sync" / "barrier.ss"
+        f94.parent.mkdir(parents=True, exist_ok=True)
+        f94.write_text(
+            "(def (barrier-error! b exn) (struct-atomic-set! Barrier b tripped 2 sequentially-consistent))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`barrier-error!` must use monotonic `struct-atomic-cas! Barrier b tripped 0 2`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: barrier.ss non-monotonic 1->2 overwrite (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f94.unlink()
+
+        # 95. Rule 3y: std/sync/semaphore.ss missing guarded slow acquire rejected
+        f95 = Path(tmp) / "src" / "std" / "sync" / "semaphore.ss"
+        f95.parent.mkdir(parents=True, exist_ok=True)
+        f95.write_text(
+            "(def (semaphore-acquire! s) (%sem-acquire-slow! s))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`semaphore.ss` must guard slow acquire with `%sem-acquire-slow-guarded!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: semaphore.ss unguarded permit leak on abort (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f95.unlink()
+
+        # 96. Rule 3y: std/sync/wg.ss missing rc==2 drain / all-worker join rejected
+        f96 = Path(tmp) / "src" / "std" / "sync" / "wg.ss"
+        f96.parent.mkdir(parents=True, exist_ok=True)
+        f96.write_text(
+            "(def (worker wg) (%wg-spin-leave-and-relay!) (%wg-abort-clear-sleeper!) (##current-vm-processor-count))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`WG` must drain `q` on `rc == 2`, join all workers preserving `first-err`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: wg.ss dropped rc==2 item / skipped worker join (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f96.unlink()
+
+        # 97. Rule 3y: std/ensemble/network/auth.ss missing (not token.group) broadcast bypass check rejected
+        f97 = Path(tmp) / "src" / "std" / "ensemble" / "network" / "auth.ss"
+        f97.parent.mkdir(parents=True, exist_ok=True)
+        f97.write_text(
+            "(def (select-auth-candidate cands) (car cands))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`select-auth-candidate` must enforce `(not token.group)`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: ensemble/network/auth.ss UCAN group bypass (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f97.unlink()
+
+        # 98. Rule 3y: std/net/repl.ss calling thread-terminate! / thread-group-kill! rejected
+        f98 = Path(tmp) / "src" / "std" / "net" / "repl.ss"
+        f98.parent.mkdir(parents=True, exist_ok=True)
+        f98.write_text(
+            "(def (stop-repl-server! srv) (thread-group-kill! (thread-thread-group srv)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`net/repl.ss` must eliminate `thread-terminate!`/`thread-group-kill!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: net/repl.ss violent thread-group-kill! (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f98.unlink()
+
+        # 99. Rule 3y: std/misc/process.ss calling thread-terminate! rejected
+        f99 = Path(tmp) / "src" / "std" / "misc" / "process.ss"
+        f99.parent.mkdir(parents=True, exist_ok=True)
+        f99.write_text(
+            "(def (filter-with-process cmd w r) (thread-terminate! w))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`misc/process.ss` must not call violent `thread-terminate!`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: misc/process.ss violent thread-terminate! (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f99.unlink()
+
+        # 100. Rule 3y: std/log/compress.ss calling shell-command rejected
+        f100 = Path(tmp) / "src" / "std" / "log" / "compress.ss"
+        f100.parent.mkdir(parents=True, exist_ok=True)
+        f100.write_text(
+            "(def (compress-gzip file) (shell-command (string-append \"gzip \" file) #t))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`log/compress.ss` must replace `shell-command` with direct `open-process`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: log/compress.ss shell-command injection (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f100.unlink()
+
+        # 101. Rule 3y: std/log/rotate.ss missing identity-compressor / thread-box unwind-protect rejected
+        f101 = Path(tmp) / "src" / "std" / "log" / "rotate.ss"
+        f101.parent.mkdir(parents=True, exist_ok=True)
+        f101.write_text(
+            "(def (rotate self) (delete-file next-file))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`log/rotate.ss` must serialize lifecycle via `self.mx`/`self.thread-box`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: log/rotate.ss unguarded delete-file / lifecycle race (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f101.unlink()
+
+        # 102. Rule 3y: std/net/ssl/socket.ss missing read-lock SSL_shutdown outside close lock rejected
+        f102 = Path(tmp) / "src" / "std" / "net" / "ssl" / "socket.ss"
+        f102.parent.mkdir(parents=True, exist_ok=True)
+        f102.write_text(
+            "(def (ssl-socket-shutdown self) (with-ssl-socket-close self (SSL_shutdown self.ssl)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`ssl/socket.ss` must run nonblocking `SSL_shutdown` under `do-with-read-lock self.lock`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: ssl/socket.ss blocking SSL_shutdown under write lock (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f102.unlink()
+
+        # 103. Rule 3y: std/net/ssl/client.ss missing double-upgrade rejection / ssl-mx rejected
+        f103 = Path(tmp) / "src" / "std" / "net" / "ssl" / "client.ss"
+        f103.parent.mkdir(parents=True, exist_ok=True)
+        f103.write_text(
+            "(def (ssl-client-upgrade ssock) (SSL_connect ssock))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "SSL upgrade must reject double-upgrade `(when (ssl-socket? raw)`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: ssl/client.ss double-upgrade / unlocked handshake (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f103.unlink()
+
+        # 104. Rule 3y: std/serde/util.ss calling ##global-var-ref without ##global-var? guard rejected
+        f104 = Path(tmp) / "src" / "std" / "serde" / "util.ss"
+        f104.parent.mkdir(parents=True, exist_ok=True)
+        f104.write_text(
+            "(def (load-class id) (##global-var-ref (##make-global-var id)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`serde/util.ss` must guard `##global-var-ref` with `##global-var?`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: serde/util.ss unguarded ##global-var-ref SIGSEGV (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f104.unlink()
+
+        # 105. Rule 3y: std/format/ascii.ss missing (fx< __i 128) non-ASCII bounds check rejected
+        f105 = Path(tmp) / "src" / "std" / "format" / "ascii.ss"
+        f105.parent.mkdir(parents=True, exist_ok=True)
+        f105.write_text(
+            "(def (ascii-special? ch) (##vector-ref __ascii-special-chars (char->integer ch)))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`format/ascii.ss` must guard non-ASCII codepoints with `(fx< __i 128)`" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: format/ascii.ss non-ASCII OOB vector-ref (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f105.unlink()
+
+        # 106. Rule 3y: std/text/glob.ss missing KMP linear-time matcher rejected
+        f106 = Path(tmp) / "src" / "std" / "text" / "glob.ss"
+        f106.parent.mkdir(parents=True, exist_ok=True)
+        f106.write_text(
+            "(def (glob-match pat str) (equal? pat str))\n",
+            encoding="utf-8",
+        )
+        p = subprocess.run(
+            [sys.executable, str(STATIC_CHECK), "--build-lib", str(Path(tmp) / "build" / "lib")],
+            capture_output=True,
+            text=True,
+        )
+        hit = p.returncode != 0 and "`text/glob.ss` must use linear-time KMP literal-segment matching" in p.stdout
+        print(
+            f"[{'NEG-CAUGHT' if hit else 'NEG-MISSED'}] static-src gate: text/glob.ss non-KMP quadratic matcher (Rule 3y)",
+            flush=True,
+        )
+        if not hit:
+            print(p.stdout, p.stderr, flush=True)
+        ok &= hit
+        f106.unlink()
+
     return ok
 
 
@@ -2022,6 +3243,56 @@ def verify_tlc_profile(
         tmp_dir,
         "cow_file_cache",
         {"N_READERS": params.cow_fcache_readers, "N_UPDATES": params.cow_fcache_updates},
+        suffix,
+    )
+    cow_interned_qnt = instantiate_model(
+        tmp_dir,
+        "cow_interned_cache",
+        {"N_WORKERS": params.cow_interned_workers, "CAP": params.cow_interned_cap},
+        suffix,
+    )
+    ssl_ctx_qnt = instantiate_model(
+        tmp_dir,
+        "ssl_ctx_exdata_lifetime",
+        {"N_WORKERS": params.ssl_ctx_workers, "N_CONNS": params.ssl_ctx_conns},
+        suffix,
+    )
+    ws_io_qnt = instantiate_model(
+        tmp_dir,
+        "websocket_io_close_lifecycle",
+        {
+            "N_SENDERS": params.ws_senders,
+            "N_RECEIVERS": params.ws_receivers,
+            "N_CLOSERS": params.ws_closers,
+        },
+        suffix,
+    )
+    socks_qnt = instantiate_model(
+        tmp_dir,
+        "socks_proxy_lifecycle",
+        {
+            "N_CONNS": params.socks_conns,
+            "N_CLOSERS": params.socks_closers,
+        },
+        suffix,
+    )
+    log_rot_qnt = instantiate_model(
+        tmp_dir,
+        "log_rotate_lifecycle",
+        {
+            "N_LOGGERS": params.log_rot_loggers,
+            "N_CONTROLLERS": params.log_rot_controllers,
+        },
+        suffix,
+    )
+    compl_rst_qnt = instantiate_model(
+        tmp_dir,
+        "completion_reset_lifecycle",
+        {
+            "N_POSTERS": params.compl_rst_posters,
+            "N_WAITERS": params.compl_rst_waiters,
+            "N_RESETTERS": params.compl_rst_resetters,
+        },
         suffix,
     )
 
@@ -2407,6 +3678,89 @@ def verify_tlc_profile(
         ):
             ok &= run_tlc(cow_fcache_qnt, fc_tag, neg_init, "safe", expect_fail=True)
 
+    # 32. Wait-Free Atomic-Bucket CoW InternedReprCache (Zero SpinLock / Zero ARM64 Slot Tear)
+    ic_tag = f"cow_interned_cache[{params.label},{params.cow_interned_workers}W,cap={params.cow_interned_cap}]"
+    ic_temporal = "progress" if params.cow_interned_workers <= 4 else None
+    ok &= run_tlc(cow_interned_qnt, ic_tag, "initFixed", "safe", temporal=ic_temporal)
+    if run_negatives:
+        for neg_init in (
+            "initBug_PlainSlotStore",
+            "initBug_MutateBucketInPlace",
+            "initBug_ResizeDropEntry",
+            "initBug_FlushCorruptsReader",
+            "initBug_PublishTableBeforeFill",
+        ):
+            ok &= run_tlc(cow_interned_qnt, ic_tag, neg_init, "safe", expect_fail=True)
+
+    # 33. OpenSSL 3 libssl pthread_once Init & Refcount-Bound SSL_CTX Ex-Data Lifetime
+    sl_tag = f"ssl_ctx_exdata[{params.label},{params.ssl_ctx_workers}W+{params.ssl_ctx_conns}C]"
+    ok &= run_tlc(ssl_ctx_qnt, sl_tag, "initFixed", "safe", temporal="progress")
+    if run_negatives:
+        for neg_init in (
+            "initBug_FreeInCtxRelease",
+            "initBug_LeakNoExFree",
+            "initBug_LeakEarlyInitError",
+            "initBug_UninitIndexRace",
+            "initBug_DoubleFreeOnAttachFail",
+        ):
+            ok &= run_tlc(ssl_ctx_qnt, sl_tag, neg_init, "safe", expect_fail=True)
+
+    # 34. Full-Duplex Direction-Serialized WebSocket I/O & Two-Phase Socket-First Close
+    ws_tag = f"websocket_io_close[{params.label},{params.ws_senders}S+{params.ws_receivers}R+{params.ws_closers}C]"
+    ws_temporal = "progress" if (params.ws_senders + params.ws_receivers + params.ws_closers) <= 6 else None
+    ok &= run_tlc(ws_io_qnt, ws_tag, "initFixed", "safe", temporal=ws_temporal)
+    if run_negatives:
+        for neg_init in (
+            "initBug_CloseBufsWithoutLock",
+            "initBug_CheckClosedBeforeLock",
+            "initBug_NoSendLock",
+            "initBug_LockBeforeCloseSockDeadlock",
+            "initBug_NonAtomicCloseDoubleRecycle",
+        ):
+            ok &= run_tlc(ws_io_qnt, ws_tag, neg_init, "safe", expect_fail=True)
+
+    # 35. SOCKS Server Graceful Registry, Half-Close Proxy Pump & Two-Phase BIND Accept/Close
+    sx_tag = f"socks_proxy[{params.label},{params.socks_conns}C+{params.socks_closers}S]"
+    sx_temporal = "progress" if (params.socks_conns + params.socks_closers) <= 4 else None
+    ok &= run_tlc(socks_qnt, sx_tag, "initFixed", "safe", temporal=sx_temporal)
+    if run_negatives:
+        for neg_init in (
+            "initBug_BindSwapBeforeAccept",
+            "initBug_BindCloseAfterAccept",
+            "initBug_CloseBothOnNormalEof",
+            "initBug_SkipSocketRegister",
+            "initBug_ViolentThreadGroupKill",
+        ):
+            ok &= run_tlc(socks_qnt, sx_tag, neg_init, "safe", expect_fail=True)
+
+    # 36. LogRotate Lifecycle Serialization, Crash Self-Clear & Identity-Compressor Safety
+    lr_tag = f"log_rotate[{params.label},{params.log_rot_loggers}L+{params.log_rot_controllers}C]"
+    lr_temporal = "progress" if (params.log_rot_loggers + params.log_rot_controllers) <= 6 else None
+    ok &= run_tlc(log_rot_qnt, lr_tag, "initFixed", "safe", temporal=lr_temporal)
+    if run_negatives:
+        for neg_init in (
+            "initBug_UnlockedStopStart",
+            "initBug_NoSelfClearOnCrash",
+            "initBug_IdentityCompressorDelete",
+            "initBug_SkipJoinOnStop",
+            "initBug_ClearBoxBeforeStop",
+        ):
+            ok &= run_tlc(log_rot_qnt, lr_tag, neg_init, "safe", expect_fail=True)
+
+    # 37. Completion Uninterruptible 2-Phase Publish, Reset Safety & Monotonic Barrier Error CAS
+    cr_tag = f"completion_reset[{params.label},{params.compl_rst_posters}P+{params.compl_rst_waiters}W+{params.compl_rst_resetters}R]"
+    cr_temporal = "progress" if (params.compl_rst_posters + params.compl_rst_waiters + params.compl_rst_resetters) <= 6 else None
+    ok &= run_tlc(compl_rst_qnt, cr_tag, "initFixed", "safe", temporal=cr_temporal)
+    if run_negatives:
+        for neg_init in (
+            "initBug_InterruptibleClaimLivelock",
+            "initBug_ResetClearsWhenPending",
+            "initBug_ResetSkipsClaimedWait",
+            "initBug_BarrierUncondStoreError",
+            "initBug_NoWakeOnPublish",
+        ):
+            ok &= run_tlc(compl_rst_qnt, cr_tag, neg_init, "safe", expect_fail=True)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 4))) as pool:
         futs = [pool.submit(_tlc_fn, *a, **kw) for a, kw in tlc_jobs]
         for fut in futs:
@@ -2455,6 +3809,12 @@ def verify_oversub_sim(
         ("runtime_globals_once_cow", {"N_THREADS": params.rt_globals_threads}, f"runtime_globals[{params.label},{params.rt_globals_threads}T]", params.rt_globals_threads * 12),
         ("atom_managed_promotion", {"N_WRITERS": params.atom_writers, "N_MANAGERS": params.atom_managers}, f"atom_managed[{params.label},{params.atom_writers}W+{params.atom_managers}M]", (params.atom_writers + params.atom_managers) * 12),
         ("cow_file_cache", {"N_READERS": params.cow_fcache_readers, "N_UPDATES": params.cow_fcache_updates}, f"cow_file_cache[{params.label},{params.cow_fcache_readers}R+{params.cow_fcache_updates}U]", (params.cow_fcache_readers + params.cow_fcache_updates) * 12),
+        ("cow_interned_cache", {"N_WORKERS": params.cow_interned_workers, "CAP": params.cow_interned_cap}, f"cow_interned_cache[{params.label},{params.cow_interned_workers}W,cap={params.cow_interned_cap}]", params.cow_interned_workers * 14),
+        ("ssl_ctx_exdata_lifetime", {"N_WORKERS": params.ssl_ctx_workers, "N_CONNS": params.ssl_ctx_conns}, f"ssl_ctx_exdata[{params.label},{params.ssl_ctx_workers}W+{params.ssl_ctx_conns}C]", (params.ssl_ctx_workers + params.ssl_ctx_conns) * 12),
+        ("websocket_io_close_lifecycle", {"N_SENDERS": params.ws_senders, "N_RECEIVERS": params.ws_receivers, "N_CLOSERS": params.ws_closers}, f"websocket_io_close[{params.label},{params.ws_senders}S+{params.ws_receivers}R+{params.ws_closers}C]", (params.ws_senders + params.ws_receivers + params.ws_closers) * 12),
+        ("socks_proxy_lifecycle", {"N_CONNS": params.socks_conns, "N_CLOSERS": params.socks_closers}, f"socks_proxy[{params.label},{params.socks_conns}C+{params.socks_closers}S]", (params.socks_conns + params.socks_closers) * 12),
+        ("log_rotate_lifecycle", {"N_LOGGERS": params.log_rot_loggers, "N_CONTROLLERS": params.log_rot_controllers}, f"log_rotate[{params.label},{params.log_rot_loggers}L+{params.log_rot_controllers}C]", (params.log_rot_loggers + params.log_rot_controllers) * 12),
+        ("completion_reset_lifecycle", {"N_POSTERS": params.compl_rst_posters, "N_WAITERS": params.compl_rst_waiters, "N_RESETTERS": params.compl_rst_resetters}, f"completion_reset[{params.label},{params.compl_rst_posters}P+{params.compl_rst_waiters}W+{params.compl_rst_resetters}R]", (params.compl_rst_posters + params.compl_rst_waiters + params.compl_rst_resetters) * 12),
     ]
     jobs = []
     for base, consts, label, steps in specs:
@@ -2548,8 +3908,8 @@ def main() -> int:
 
     if ok:
         print(
-            f"ALL_31_PARAMETERIZED_SMP_FORMAL_MODELS_AND_184_CONTROLS_PASSED "
-            f"(cores={cores}, sim_traces={31 * args.sim_samples})",
+            f"ALL_37_PARAMETERIZED_SMP_FORMAL_MODELS_AND_266_CONTROLS_PASSED "
+            f"(cores={cores}, sim_traces={37 * args.sim_samples})",
             flush=True,
         )
         return 0

@@ -1,4 +1,4 @@
-#+TITLE: Gerbil SMP Runtime, Sync, FFI, IO & HTTP Formal Verification Suite (Models 1–31)
+#+TITLE: Gerbil SMP Runtime, Sync, FFI, IO & HTTP Formal Verification Suite (Models 1–37)
 #+SETUPFILE: ../../../modeling/org/setup.org
 #+CATEGORY: gerbil
 #+OPTIONS: toc:3 num:t
@@ -8,7 +8,7 @@
 :CUSTOM_ID: gerbil-d7-smp-runtime-verification
 :OWNER: gerbil-smp-runtime
 :AUTHORITY: GerbilArchitectureOrganization
-:STATUS: active-m16-31-models-184-controls
+:STATUS: active-m21-37-models-266-controls
 :END:
 
 Authoritative home inside =gambit-SMP/dev/gerbil/verification/= for the
@@ -19,13 +19,13 @@ synchronization, actor, IO/BIO, FFI, and HTTP server stack. Upstream
 
 ** Artifacts
 - Layer 1 static C + Scheme + FFI + Gambit-GC + code-to-model gate:
-  [[file:check-smp-static-invariants.py][check-smp-static-invariants.py]] (Rules 1–3t, 54 synthetic negative self-tests)
+  [[file:check-smp-static-invariants.py][check-smp-static-invariants.py]] (Rules 1–3y, 106 synthetic negative self-tests)
 - Layer 2 parameterized Quint/TLC + 2x-oversubscribed simulation harness:
-  [[file:verify-smp-models.py][verify-smp-models.py]] (31 models, 184 total controls: 54 static + 130 Quint, 310,000 sim traces)
+  [[file:verify-smp-models.py][verify-smp-models.py]] (37 models, 266 total controls: 106 static + 160 Quint, 370,000 sim traces)
 - Parameterized Quint models (zero hardcoded host core counts):
-  [[file:models/][models/]] (31 =.qnt= modules)
+  [[file:models/][models/]] (37 =.qnt= modules)
 
-** Model Catalog (Models 1–31)
+** Model Catalog (Models 1–37)
 | # | Quint Model | Domain / Codebase Target | Negative Controls |
 |---+-------------+--------------------------+-------------------|
 | 1 | =nursery_tgroup_teardown.qnt= | =std/sync/nursery.ss= tgroup detach & cancel | 4 |
@@ -59,6 +59,12 @@ synchronization, actor, IO/BIO, FFI, and HTTP server stack. Upstream
 | 29 | =runtime_globals_once_cow.qnt= | =gerbil/runtime/{init,eval,loader,util}.ss= atomic DCLP/CoW globals | 5 |
 | 30 | =atom_managed_promotion.qnt= | =std/sync/atom.ss= monotonic =%AtomManaged= CAS promotion | 5 |
 | 31 | =cow_file_cache.qnt= | =std/net/http/server/handlers/file.ss= wait-free monotonic CoW file cache | 4 |
+| 32 | =cow_interned_cache.qnt= | =std/serde/interned.ss= wait-free atomic-bucket interned symbol cache | 5 |
+| 33 | =ssl_ctx_exdata_lifetime.qnt= | =std/net/ssl/libssl.ss= OpenSSL 3 =pthread_once= & refcount-bound =SSL_CTX= =ex_data= lifetime | 5 |
+| 34 | =websocket_io_close_lifecycle.qnt= | =std/net/websocket/socket.ss= full-duplex direction-serialized I/O & two-phase socket-first close | 5 |
+| 35 | =socks_proxy_lifecycle.qnt= | =std/net/socks/{client,server}.ss= graceful socket registry, half-close proxy pump & two-phase BIND accept/close | 5 |
+| 36 | =log_rotate_lifecycle.qnt= | =std/log/rotate.ss= serialized start/stop lifecycle, crash self-clear unwind-protect & identity-compressor safety | 5 |
+| 37 | =completion_reset_lifecycle.qnt= | =std/sync/{completion,barrier}.ss= uninterruptible 2-phase publish, concurrent reset safety & monotonic barrier error CAS | 5 |
 
 ** Invocation
 #+begin_src sh
@@ -68,7 +74,7 @@ python3 dev/gerbil/verification/smp-runtime/check-smp-static-invariants.py \
   --src-root  .data/worktrees/gerbil-smp/src \
   --check-build
 
-# Layer 2 (Full 31 models, 184 controls, ci4 + host + 310,000 sim traces):
+# Layer 2 (Full 37 models, 266 controls, ci4 + host + 370,000 sim traces):
 python3 dev/gerbil/verification/smp-runtime/verify-smp-models.py \
   --cores 12 --sim-samples 10000 --sim-shards 4
 #+end_src
