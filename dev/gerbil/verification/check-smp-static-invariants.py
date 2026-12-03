@@ -403,7 +403,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     its Merkle key, separate interface-digest from macro-digest, fan out via memo-need-all,
     #     run compile-module with parallel: #f under B4 Broker, and materialize CAS hits before return.
     if rel_path == "std/make/compiler-graph.ss":
-        for req in ("gerbil-version-string", "interface-digest", "macro-digest", "memo-need-all", "call-with-compilation-output", "gsc-compile-dynamic-file", "cas-materialize-manifest!", "cas-publish-manifest!", "broker-memo-hooks"):
+        for req in ("gerbil-version-string", "interface-digest", "macro-digest", "memo-need-all", "call-with-compilation-output", "gsc-compile-dynamic-file", "cas-materialize-manifest!", "cas-publish-manifest!", "broker-memo-key-hooks"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3x] missing required Model-39 CompilerGraph construct `{req}`"
@@ -604,6 +604,45 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ag] missing required Model-46 unified gxtest construct `{req}`"
+                )
+
+    # Rule 3ah: Model 47 (asymmetric_broker_rss_cap_and_hybrid_gxtest.qnt) binding:
+    #   - broker.ss must provide native P-core & RAM introspection (`broker-host-perf-cores`,
+    #     `broker-host-total-mem-mb`), P-core VP cap (`broker-ensure-smp-vps!`), and dual-dimension
+    #     CPU+RSS admission (`broker-acquire-mem!`, `broker-memo-key-hooks`);
+    #   - driver.ss must bound persistent `gsc -i` workers (`gsc-worker-pool-cap`,
+    #     `gsc-worker-pool-active-count`) and reclaim worker heap (`(##gc)`);
+    #   - compiler-graph.ss & daemon.ss must drain idle `gsc` workers (`gsc-worker-pool-shutdown!`);
+    #   - gxtest.ss must provide capability-aware hybrid scheduler (`test-file-requires-process?`,
+    #     `run-hybrid-tests`) with P-core VP capping (`broker-host-perf-cores`).
+    if rel_path == "std/make/broker.ss":
+        for req in (
+            "broker-host-perf-cores",
+            "broker-host-total-mem-mb",
+            "broker-ensure-smp-vps!",
+            "broker-acquire-mem!",
+            "broker-memo-key-hooks",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ah] missing required Model-47 asymmetric/RSS broker construct `{req}`"
+                )
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in ("gsc-worker-pool-cap", "gsc-worker-pool-active-count", "(##gc)"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ah] missing required Model-47 bounded gsc-pool construct `{req}`"
+                )
+    if rel_path in ("std/make/compiler-graph.ss", "std/make/daemon.ss"):
+        if "gsc-worker-pool-shutdown!" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ah] missing required Model-47 post-wave `gsc-worker-pool-shutdown!` drain"
+            )
+    if rel_path == "tools/gxtest.ss":
+        for req in ("broker-host-perf-cores", "test-file-requires-process?", "run-hybrid-tests"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ah] missing required Model-47 hybrid gxtest construct `{req}`"
                 )
 
     return errors

@@ -1645,6 +1645,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m44_qnt = instantiate_model(tmp_dir, "http_cas_rbac_parallel_sync_and_pkg_deps", {}, "m0")
     m45_qnt = instantiate_model(tmp_dir, "manifest_lock_and_unified_build_attach", {}, "m0")
     m46_qnt = instantiate_model(tmp_dir, "gxtest_unified_cas_and_daemon_attach", {}, "m0")
+    m47_qnt = instantiate_model(tmp_dir, "asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1765,6 +1766,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugPushWithoutWriteFlag",
             "initBugRecurseIntoDotGerbilPkg",
         ]),
+        (m47_qnt, "M47_asymmetric_broker_rss_cap_and_hybrid_gxtest[tlc]", [
+            "initBugSchemeUsesECores",
+            "initBugCpuOversubscribe",
+            "initBugIgnoreMemBudget",
+            "initBugUnboundedGscPoolLeak",
+            "initBugPureCrashPoisonsOrCaches",
+            "initBugCapTestRunsInProcess",
+            "initBugDoubleReleaseMemCorrupt",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1795,6 +1805,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("http_cas_rbac_parallel_sync_and_pkg_deps", {}, f"M44_http_rbac_par_sync_deps[{sim.label},{tag_k}]", 140),
         ("manifest_lock_and_unified_build_attach", {}, f"M45_manifest_lock_unified_build[{sim.label},{tag_k}]", 140),
         ("gxtest_unified_cas_and_daemon_attach", {}, f"M46_gxtest_cas_daemon[{sim.label},{tag_k}]", 140),
+        ("asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, f"M47_asym_broker_rss_gxtest[{sim.label},{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):
