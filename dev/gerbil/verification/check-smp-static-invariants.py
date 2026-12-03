@@ -1028,6 +1028,62 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                         f"src/{rel_path}: [Rule 3as] `bounded-import-module` must NEVER hold `expand-sem` across `{forbidden}` (deadlock risk)"
                     )
 
+    # Rule 3at: Model 59 (universal_exe_obj_cas_and_ffi_header_guard.qnt) binding:
+    #   - std/make/cas.ss must provide the single authoritative `cas-make-exe-obj-cache-hook`
+    #     with `cas-scm-has-c-include?` fail-closed C-FFI `#include`/`c-declare` bypass guard.
+    #   - std/make/compiler-graph.ss must delegate `cg-make-exe-obj-cache-hook` to canonical
+    #     `cas-make-exe-obj-cache-hook` (zero duplicated exe-obj CAS logic).
+    #   - std/make.ss must lazily attach `exe-obj-cache:` ONLY on `exe:` compiles (never eager
+    #     on library-only builds) and release its `CasLease` AFTER `(execute-pending-compile-jobs!)`.
+    #   - gerbil/compiler/driver.ss must include `(gambuild-obj-config` in `obj-cc-sig` so CC/CFLAGS
+    #     changes always invalidate cached executable `.o` objects.
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "cas-scm-has-c-include?",
+            "cas-default-exe-abi-sig",
+            "cas-make-exe-obj-cache-hook",
+            "#include",
+            "c-declare",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3at] missing required Model-59 exe-obj CAS / FFI header guard `{req}`"
+                )
+    if rel_path == "std/make/compiler-graph.ss":
+        if "cas-make-exe-obj-cache-hook" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3at] `cg-make-exe-obj-cache-hook` must delegate to canonical `cas-make-exe-obj-cache-hook` in `std/make/cas.ss`"
+            )
+    if rel_path == "std/make.ss":
+        if "(import" in cleaned and ":std/make/cas" in cleaned.split("(export", 1)[0]:
+            errors.append(
+                f"src/{rel_path}: [Rule 3at] forbidden eager `(import ... :std/make/cas)` in `std/make.ss` (must lazy-load ONLY on `exe:` compiles)"
+            )
+        for req in ("current-make-exe-cas-state", "make-ensure-exe-obj-cache!", "exe-obj-cache:"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3at] missing required Model-59 lazy exe-obj CAS construct `{req}`"
+                )
+        m_make_fn = re.search(
+            r"\(def \(make buildspec \. rest\).*?\(def \(dependency-build-order",
+            cleaned,
+            re.S,
+        )
+        if not m_make_fn or "make-release-exe-cas!" not in m_make_fn.group(0):
+            errors.append(
+                f"src/{rel_path}: [Rule 3at] `make` must release scoped exe CAS lease via `make-release-exe-cas!` in `unwind-protect` AFTER `(execute-pending-compile-jobs!)`"
+            )
+    if rel_path == "gerbil/compiler/driver.ss":
+        m_sep = re.search(
+            r"\(let\* \(\(obj-cache \(pgetq exe-obj-cache: opts\)\).*?\(private \(create-temporary-directory",
+            cleaned,
+            re.S,
+        )
+        if not m_sep or "gambuild-obj-config" not in m_sep.group(0):
+            errors.append(
+                f"src/{rel_path}: [Rule 3at] `compile-executable-module/separate` must bind `(gambuild-obj-config ...)` into `obj-cc-sig` so CC/CFLAGS changes invalidate cached `.o`"
+            )
+
     return errors
 
 
