@@ -1628,10 +1628,14 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "%ct-set-slow!",
             "%ct-fixnum-probe-len",
             "%ct-fixnum-fill-cas!",
-            "___atomic_word_load(tp, 4)",
-            "___atomic_word_load(bp, 4)",
         ):
             self.assertIn(sym, conc_src)
+        self.assertTrue(
+            "___atomic_word_load(tp, 4)" in conc_src or "___atomic_word_load(tp, 1)" in conc_src
+        )
+        self.assertTrue(
+            "___atomic_word_load(bp, 4)" in conc_src or "___atomic_word_load(bp, 1)" in conc_src
+        )
         for sym in ("slow_staged", "slow_slots"):
             self.assertIn(sym, kernel_scm)
         self.assertTrue("while (i >= 2)" in kernel_scm or "___rest_build_pairs_fast" in kernel_scm)
@@ -1787,6 +1791,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             ("(pt - t) == 1" in conc_src and "(pt - t) > 1" in conc_src)
             or ("(pt < b && (b - pt) > 1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
             or ("prev_t < b_raw && (b_raw - prev_t) > ___FIX(1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
+            or ("(prev_t - t_raw) == ___FIX(1)" in conc_src and "(pt - t) > 1" in conc_src)
         )
         for sym in (
             "if (htyp == ___PERM)\n    return;",
@@ -2381,6 +2386,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             "(___s < 80u) ? 8 : 16" in thread_ops_src
             or ("___conc_yield_decide" in thread_ops_src and "if (streak < 80u) return 8u;" in conc_prim_h)
+            or ("___conc_yield_decide" in thread_ops_src and "if (streak < 24u) return 2u;\n  return 4u;" in conc_prim_h)
         )
         self.assertIn("? 256 : 32", setup_c_src)
         self.assertTrue(
@@ -2835,7 +2841,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("wb_find_mature_section", gen_src)
         self.assertIn("compute_private_scan_word_lo", copy_res_src)
         self.assertIn("private_scan_word_lo", copy_res_src)
-        self.assertIn("publish_boundary_scan_ready_cold", copy_res_src)
+        self.assertTrue(
+            "publish_boundary_scan_ready_cold" in copy_res_src
+            or ("___WORD_FETCH_OR_RELEASE_OR_PLAIN" in copy_res_src and "gc_copy_fatal_cold" in copy_res_src)
+        )
         self.assertIn("afs.last_card", copy_res_src)
         self.assertIn("mature_skip_bases_[1]", copy_res_src)
 
@@ -3408,7 +3417,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 52. Wave 48:", blueprint)
         self.assertIn("Root Cause 26 (Wave 48 — Completed)", progress)
-        self.assertIn("Root Cause 27 (Wave 49+", progress)
+        self.assertIn("Root Cause 27 (Wave 49", progress)
 
         # P1: pure zero-call grant + small key parser + 3 fast/slow rest/key hosts
         self.assertIn("___rest_fast_grant_fits_pure_inline", life_h_src)
@@ -3527,7 +3536,151 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w48["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w48["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 508)
         self.assertEqual(w48["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 108)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 108)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave49_gc_zero_spill_ldsetl_rcpc_steal_work_park_and_tc2_modularization(self) -> None:
+        """Wave 49: GC hot-loop zero-spill cold-temp isolation + inline ldsetl boundary publication
+        + tri-state major mature filter, capped-4 yield relax + RCpc ldapr Chase-Lev steal +
+        multi-thief storm filter + production-wired GC-safe Dekker work-parker in (gambit concurrent),
+        Lean 4 (20 thms / 711 cumulative), direct-include CBMC PSO (12/12 + 6/6 / 43 cumulative),
+        and lossless 0-byte-diff second compiler module gsc/_t-c-2.scm modularization
+        (4,955 lines -> 112,828 cumulative modularized lines)."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        conc_scm_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        conc_sld_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.sld").read_text()
+        conc_inc_src = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent#.scm").read_text()
+        tc2_orch = (ROOT / "vendor/gambit/gsc/_t-c-2.scm").read_text()
+        gsc_mk_src = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 53. Wave 49:", blueprint)
+        self.assertIn("Root Cause 27 (Wave 49 — Completed)", progress)
+        self.assertIn("Root Cause 28 (Wave 50+", progress)
+
+        # P1: GC inline ldsetl boundary publication + cold-temp isolation + tri-state major filter
+        self.assertIn("___WORD_FETCH_OR_RELEASE_OR_PLAIN", copy_res_src)
+        self.assertIn("gc_copy_fatal_cold", copy_res_src)
+        self.assertNotIn("publish_boundary_scan_ready_cold", copy_res_src)
+        self.assertIn("static inline ___gc_arena_fast_state load_arena_fast_state", copy_res_src)
+        self.assertIn("static __attribute__((noinline)) int scan_major_mature_is_black_cold", obj_scan_src)
+        self.assertNotIn("int *white_mature_out", obj_scan_src)
+
+        # P2: Capped-4 yield relax + RCpc ldapr Chase-Lev steal + storm filter + Dekker work-parker API
+        self.assertIn("if (streak < 8u) return 1u;", conc_hdr_src)
+        self.assertIn("if (streak < 24u) return 2u;", conc_hdr_src)
+        self.assertIn("return 4u;", conc_hdr_src)
+        self.assertIn("(prev_t - t_raw) == ___FIX(1)", conc_scm_src)
+        for api in (
+            "make-work-parker",
+            "work-parker?",
+            "work-parker-epoch",
+            "work-parker-notify-one!",
+            "work-parker-notify-all!",
+            "work-parker-park!",
+        ):
+            self.assertIn(api, conc_scm_src)
+            self.assertIn(api, conc_sld_src)
+            self.assertIn(api, conc_inc_src)
+        self.assertIn("conc_wp_park_step", conc_scm_src)
+        self.assertIn("%wp-park-step-raw!", conc_scm_src)
+
+        # P4: Lossless 0-byte-diff second core compiler module gsc/_t-c-2.scm modularization
+        self.assertIn("T_C_2_SOURCES =", gsc_mk_src)
+        self.assertIn("_t-c-2.c: $(T_C_2_SOURCES)", gsc_mk_src)
+        for frag in (
+            "proc-scan.scm",
+            "code-emit-state.scm",
+            "gvm-lower.scm",
+            "operands-and-fp-cache.scm",
+            "prim-generators.scm",
+            "inlinable-tables.scm",
+        ):
+            self.assertIn(f'(##include "_t-c-2/{frag}")', tc2_orch)
+            self.assertTrue((ROOT / "vendor/gambit/gsc/_t-c-2" / frag).is_file())
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w49 = receipt["verificationResults"]["wave49GcZeroSpillLdsetlRcpcStealWorkParkAndTc2Modularization"]
+        lean_w49 = (ROOT / w49["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w49, re.M))
+        for thm in (
+            "inline_ldsetl_exact_equiv_cold_helper",
+            "inline_ldsetl_rejects_duplicate_init",
+            "inline_ldsetl_sets_ready_and_preserves_disjoint_slots",
+            "inline_ldsetl_preserves_ready_monotone",
+            "tristate_major_mature_exact_equiv",
+            "tristate_minor_gc_never_invoked_zero_stack_store",
+            "tristate_white_mature_bypasses_hdr_filter",
+            "cold_temp_isolation_exact_refinement",
+            "yield_relax_cap4_bounds",
+            "yield_relax_cap4_monotone",
+            "yield_relax_cap4_wave45_backcompat",
+            "yield_relax_cap4_exact_sums_and_reduction",
+            "rcpc_chase_lev_last_item_mutual_exclusion",
+            "rcpc_chase_lev_multi_item_disjoint",
+            "ws_storm_filter_blocks_multi_thief_pileup",
+            "ws_storm_filter_admits_single_peer_rich_deque",
+            "pinned_work_parker_address_invariant_across_gc",
+            "work_parker_epoch_wrap_preserves_parked",
+            "gsc_tc2_modularization_line_conservation",
+            "wave49_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w49, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w49 = (ROOT / w49["cbmcWave49DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w49)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID == 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w49)
+
+        self.assertEqual(w49["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w49["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w49["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w49["lean4UnboundedNProof"]["cumulativeLean4Files"], 31)
+        self.assertEqual(w49["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 711)
+        self.assertEqual(w49["cbmcWave49DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w49["cbmcWave49DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w49["cbmcWave49DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w49["cbmcWave49DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w49["cbmcWave49DirectIncludeProductionPso"]["cumulativeCbmcModels"], 43)
+        self.assertEqual(w49["cbmcWave49PsoMutants"]["killed"], 6)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["memPublishColdRelocs"], 0)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["markArraySlowInsnsAfter"], 905)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["markCellsSlowInsnsAfter"], 872)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["scanCompleteChunkStrWzrSpAfter"], 0)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["concDmbIshCount"], 0)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["wsStealLdarCount"], 0)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["wsStealLdaprCount"], 2)
+        self.assertEqual(w49["gcZeroSpillLdsetlAndRcpcWorkPark"]["wsStealCasalCount"], 1)
+        self.assertEqual(w49["losslessGscTc2CompilerModularization"]["tc2ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w49["losslessGscTc2CompilerModularization"]["tc2ObjDisasmLinesVerified"], 197417)
+        self.assertEqual(w49["losslessGscTc2CompilerModularization"]["cumulativeModularizedLines"], 112828)
+        self.assertEqual(w49["runtimeAsanUbsanQualification"]["passed"], 88)
+        self.assertEqual(w49["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w49["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w49["runtimeTsanQualification"]["passed"], 88)
+        self.assertEqual(w49["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w49["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w49["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 522)
+        self.assertEqual(w49["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(len(receipt["artifactSha256"]), 110)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
