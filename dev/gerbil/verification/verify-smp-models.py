@@ -1646,6 +1646,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m45_qnt = instantiate_model(tmp_dir, "manifest_lock_and_unified_build_attach", {}, "m0")
     m46_qnt = instantiate_model(tmp_dir, "gxtest_unified_cas_and_daemon_attach", {}, "m0")
     m47_qnt = instantiate_model(tmp_dir, "asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, "m0")
+    m48_qnt = instantiate_model(tmp_dir, "self_hosting_incremental_build_pipeline", {}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1775,6 +1776,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugCapTestRunsInProcess",
             "initBugDoubleReleaseMemCorrupt",
         ]),
+        (m48_qnt, "M48_self_hosting_incremental_build_pipeline[tlc]", [
+            "initBugSsiCutoffStaleTrap",
+            "initBugSkipCompileWithNonEmpty",
+            "initBugReuseStaleLibgerbilOrder",
+            "initBugSkipStaleAotTool",
+            "initBugSelfBuildECoresOrShrink",
+            "initBugSkipStaleGxexec",
+            "initBugInstallOverwritesInPlace",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1806,6 +1816,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("manifest_lock_and_unified_build_attach", {}, f"M45_manifest_lock_unified_build[{sim.label},{tag_k}]", 140),
         ("gxtest_unified_cas_and_daemon_attach", {}, f"M46_gxtest_cas_daemon[{sim.label},{tag_k}]", 140),
         ("asymmetric_broker_rss_cap_and_hybrid_gxtest", {}, f"M47_asym_broker_rss_gxtest[{sim.label},{tag_k}]", 140),
+        ("self_hosting_incremental_build_pipeline", {}, f"M48_self_host_incr_build[{sim.label},{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):

@@ -332,6 +332,27 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"in core module (let invariant violations surface instead of masking them)"
                 )
 
+    # Rule 4d (No Secondary Reinvention / Native-First Fidelity — Checklist #10):
+    #   - Never reinvent a userspace Fiber / continuation scheduler on top of Gambit's
+    #     native M:N green-thread runtime (`make-thread` / `:std/sync/nursery` /
+    #     `:std/actor/nursery` / `:std/sync/completion`). `std/make/memo.ss` is the
+    #     sole legacy tracked exemption scheduled for M15 native M:N replacement.
+    #   - Never introduce duplicate lockfiles (`gerbil.lock`) or parallel build/test
+    #     entrypoints that bypass upstream `manifest.lock` / `gerbil build` / `gerbil test`.
+    if rel_path != "std/make/memo.ss" and not rel_path.startswith("std/control/"):
+        for m in re.finditer(r"\(\s*define-effect\b|\bEffectContinuation\b", cleaned):
+            ln = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"src/{rel_path}:L{ln}: [Rule 4d] forbidden userspace Fiber/effect scheduler "
+                f"`{m.group(0).strip()}` (use Gambit native M:N green threads + `:std/sync/nursery` / `:std/sync/completion`)"
+            )
+    if rel_path.startswith("std/make/") or rel_path.startswith("tools/"):
+        if '"gerbil.lock"' in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 4d] forbidden secondary lockfile `gerbil.lock` "
+                f"(use upstream native `manifest.lock`)"
+            )
+
     # Rule 3u (OpenSSL 3 SMP FFI Init Gate): libcrypto.ss must serialize OpenSSL 3
     # global namemap initialization via CRYPTO_THREAD_run_once + eager c-initialize
     # and resolve hot digests via cached EVP_MD_fetch to prevent 12-core STW-GC /
@@ -643,6 +664,32 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ah] missing required Model-47 hybrid gxtest construct `{req}`"
+                )
+
+    # Rule 3ai: Model 48 (self_hosting_incremental_build_pipeline.qnt) binding:
+    #   - std/make.ss must cap VPs to P-cores (`make-host-perf-cores`) and memoize
+    #     `shell-config` (`+shell-config-cache+`);
+    #   - std/build.ss must verify compiled-make freshness against `bundle` and `make-scm`
+    #     (avoiding Model 32 `.ssi` cutoff trap);
+    #   - tools/build-aot.ss must check per-tool incremental freshness (`aot-tool-fresh?`,
+    #     `write-aot-tool-sig!`) before spawning temp staging rebuilds.
+    if rel_path == "std/make.ss":
+        for req in ("make-host-perf-cores", "+shell-config-cache+"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ai] missing required Model-48 self-build construct `{req}`"
+                )
+    if rel_path == "std/build.ss":
+        for req in ("(file-newer? core-ssi bundle)", "(file-newer? src make-scm)"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ai] missing required Model-48 compiled-make cutoff guard `{req}`"
+                )
+    if rel_path == "tools/build-aot.ss":
+        for req in ("aot-tool-fresh?", "write-aot-tool-sig!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ai] missing required Model-48 incremental AOT construct `{req}`"
                 )
 
     return errors
