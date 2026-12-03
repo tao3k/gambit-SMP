@@ -333,13 +333,12 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 )
 
     # Rule 4d (No Secondary Reinvention / Native-First Fidelity — Checklist #10):
-    #   - Never reinvent a userspace Fiber / continuation scheduler on top of Gambit's
+    #   - NEVER reinvent a userspace Fiber / continuation scheduler on top of Gambit's
     #     native M:N green-thread runtime (`make-thread` / `:std/sync/nursery` /
-    #     `:std/actor/nursery` / `:std/sync/completion`). `std/make/memo.ss` is the
-    #     sole legacy tracked exemption scheduled for M15 native M:N replacement.
-    #   - Never introduce duplicate lockfiles (`gerbil.lock`) or parallel build/test
+    #     `:std/actor/nursery` / `:std/sync/completion`). ZERO exemptions outside `std/control/`!
+    #   - NEVER introduce duplicate lockfiles (`gerbil.lock`) or parallel build/test
     #     entrypoints that bypass upstream `manifest.lock` / `gerbil build` / `gerbil test`.
-    if rel_path != "std/make/memo.ss" and not rel_path.startswith("std/control/"):
+    if not rel_path.startswith("std/control/"):
         for m in re.finditer(r"\(\s*define-effect\b|\bEffectContinuation\b", cleaned):
             ln = cleaned.count("\n", 0, m.start()) + 1
             errors.append(
@@ -381,10 +380,10 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3v] missing required lock-striped/atomic VFS construct `{req}`"
                 )
     if rel_path == "std/make/memo.ss":
-        for req in ("+memo-shards+", "memo-need-all", "MemoFanIn", "memo-try-fast-hit"):
+        for req in ("+memo-shards+", "memo-need-all", "with-nursery", "make-completion", "current-memo-ctx", "memo-try-fast-hit"):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3v] missing required lock-free/fan-out Memo construct `{req}`"
+                    f"src/{rel_path}: [Rule 3v] missing required native M:N Memo construct `{req}`"
                 )
         for m in re.finditer(r"\(\s*with-lock\s+\(\s*MemoEngine-mx\b", cleaned):
             lock_sexp = extract_balanced_sexp(cleaned, m.start())
@@ -690,6 +689,25 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ai] missing required Model-48 incremental AOT construct `{req}`"
+                )
+
+    # Rule 3aj: Model 49 (native_mn_memo_and_fastpath_db.qnt) binding:
+    #   - std/make/broker.ss must implement thread-local native M:N capacity delegation
+    #     (`current-broker-lease-slot`, `broker-with-credit-released`);
+    #   - std/make.ss must implement stat-validated fastpath DB (`load-make-fastpath-db`,
+    #     `save-make-fastpath-db!`, `fastpath-stat-stable?`) and selective coordinator subgraph
+    #     (`spec-fastpath-inspect`).
+    if rel_path == "std/make/broker.ss":
+        for req in ("current-broker-lease-slot", "broker-with-credit-released"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aj] missing required Model-49 native capacity delegation construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in ("load-make-fastpath-db", "save-make-fastpath-db!", "fastpath-stat-stable?", "spec-fastpath-inspect"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aj] missing required Model-49 fastpath DB / selective coordinator construct `{req}`"
                 )
 
     return errors
