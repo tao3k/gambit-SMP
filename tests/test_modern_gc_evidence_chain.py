@@ -4360,7 +4360,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 58. Wave 54:", blueprint)
         self.assertIn("Root Cause 32 (Wave 54 — Completed)", progress)
-        self.assertIn("Root Cause 33 (Wave 55+", progress)
+        self.assertIn("Root Cause 33 (Wave 55", progress)
 
         # P1: conc_primitives.h Section 11 + direct -O3 leaf C rest/key hosts
         for sym in (
@@ -4525,7 +4525,171 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w54["unifiedMulticoreMatrixAndStress"]["wave54AdversarialPassed"], 4)
         self.assertEqual(w54["unifiedMulticoreMatrixAndStress"]["stressPassed"], 280)
         self.assertEqual(w54["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 120)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 120)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave55_direct_reg_rest_conc_direct_scan_and_tuniv3_modularization(self) -> None:
+        """Verify Wave 55 register-direct rest/key hosts, zero-frame concurrent ops, zero-double-fetch scan_complete_heap_chunk, gsc/_t-univ-3.scm modularization, and formal models."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        rest_hosts = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        obj_scan = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        tuniv3_orch = (ROOT / "vendor/gambit/gsc/_t-univ-3.scm").read_text()
+
+        self.assertIn("* 59. Wave 55:", blueprint)
+        self.assertIn("Root Cause 33 (Wave 55 — Completed)", progress)
+        self.assertIn("Root Cause 34 (Wave 56+", progress)
+
+        # P1: conc_primitives.h Section 12 + register-direct zero-push rest/key hosts + non-keyword early-exit
+        for sym in (
+            "___conc_rest_direct_mode",
+            "___conc_key_rest_upfront_words",
+            "___conc_key_rest_direct_push_count",
+            "___conc_conc_direct_route",
+            "___conc_scan_chunk_queue_kind",
+        ):
+            self.assertIn(sym, conc_hdr)
+        for sym in (
+            "___rest_fast_build_pairs_init",
+            "if (!___KEYWORDP(key))",
+            "___conc_rest_direct_mode(",
+            "___conc_key_rest_upfront_words(",
+            "___conc_key_rest_direct_push_count(",
+        ):
+            self.assertIn(sym, rest_hosts)
+
+        # P2: zero-frame direct-type (gambit concurrent)
+        for sym in (
+            "macro-lf-queue-direct?",
+            "macro-ws-deque-direct?",
+            "macro-concurrent-table-direct?",
+            "conc_still_vec_slot_wb_already_dirty",
+        ):
+            self.assertIn(sym, conc_scm)
+
+        # P3A: zero-double-fetch scan_complete_heap_chunk
+        self.assertIn("___conc_scan_chunk_queue_kind(", obj_scan)
+
+        # P4: lossless 0-byte-diff gsc/_t-univ-3.scm modularization (5,116 lines exact)
+        self.assertIn("T_UNIV_3_SOURCES =", gsc_mk)
+        self.assertIn("_t-univ-3.c: $(T_UNIV_3_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "defs-and-decls.scm",
+            "classes-and-returns.scm",
+            "types-and-pairs.scm",
+            "floats-and-numbers.scm",
+            "boxes-vectors-and-structs.scm",
+            "strings-symbols-calls-and-prims.scm",
+        ):
+            self.assertIn(f'(##include "_t-univ-3/{frag}")', tuniv3_orch)
+            fp = ROOT / "vendor/gambit/gsc/_t-univ-3" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in tuniv3_orch.splitlines() if '(##include "_t-univ-3/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 5116)
+
+        # P3B: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w55 = receipt["verificationResults"]["wave55DirectRegRestConcDirectAndScanQueueAndTUniv3Modularization"]
+        lean_w55 = (ROOT / w55["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w55, re.M))
+        for thm in (
+            "rest_direct_mode_invalid_iff",
+            "rest_direct_mode0_implies_na_ge_regs",
+            "rest_direct_mode0_zero_stack_growth",
+            "rest_direct_mode1_all_in_regs",
+            "rest_direct_mode2_implies_np_gt_1",
+            "rest_direct_mode_exhaustive",
+            "key_rest_upfront_covers_exact_grant",
+            "key_rest_upfront_nonneg",
+            "key_rest_direct_push_zero_for_small_arity",
+            "key_rest_direct_push_exact_partition",
+            "non_keyword_never_matches_descriptor",
+            "conc_direct_route_fast_requires_all_guards",
+            "conc_direct_split_exact_equiv",
+            "conc_direct_cross_module_uuid_never_rejected",
+            "conc_direct_non_struct_always_errors",
+            "scan_chunk_zero_double_fetch_exact_equiv",
+            "scan_chunk_skips_imm_and_mature_zero_queue",
+            "scan_chunk_live_movable_always_queued",
+            "t_univ_3_six_fragment_count",
+            "t_univ_3_exact_line_conservation",
+            "cumulative_modularized_lines_w55",
+        ):
+            self.assertRegex(lean_w55, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w55 = (ROOT / w55["cbmcWave55DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w55)
+        for sym in (
+            "MUTANT_REST_MODE0_STACK_GROW",
+            "MUTANT_KEY_UPFRONT_UNDERBOUND",
+            "MUTANT_KEY_DIRECT_PUSH_UNDER",
+            "MUTANT_CONC_UUID_DROP_ERROR",
+            "MUTANT_CONC_COW_NO_RELEASE",
+            "MUTANT_SCAN_DROP_FORW_UPDATE",
+        ):
+            self.assertIn(sym, cbmc_w55)
+            self.assertIn(sym, blueprint)
+
+        self.assertTrue(w55["zeroAbiBreak"])
+        self.assertEqual(w55["publicHeaderChurn"], 0)
+        self.assertEqual(w55["gscBootChurn"], 0)
+        self.assertEqual(w55["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w55["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w55["lean4UnboundedNProof"]["warningCount"], 0)
+        self.assertEqual(w55["lean4UnboundedNProof"]["theoremsProved"], 21)
+        self.assertEqual(w55["lean4UnboundedNProof"]["cumulativeLean4Files"], 37)
+        self.assertEqual(w55["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 835)
+        self.assertEqual(w55["cbmcWave55DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w55["cbmcWave55DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w55["cbmcWave55DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w55["cbmcWave55DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w55["cbmcWave55DirectIncludeProductionPso"]["cumulativeCbmcModels"], 49)
+        self.assertEqual(w55["cbmcWave55PsoMutants"]["killed"], 6)
+        m = w55["directRegRestConcDirectAndScanQueue"]
+        self.assertEqual(m["fastHandlerGetRestInsnsAfter"], 297)
+        self.assertEqual(m["fastHandlerGetRestBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetRestFrameBytesAfter"], 0)
+        self.assertEqual(m["fastHandlerGetRestSimdAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyRestInsnsAfter"], 248)
+        self.assertEqual(m["fastHandlerGetKeyRestBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyRestFrameBytesAfter"], 48)
+        self.assertEqual(m["fastHandlerGetKeyRestSimdAfter"], 0)
+        self.assertEqual(m["concurrentTableRefInsnsAfter"], 108)
+        self.assertEqual(m["concurrentTableRefFrameBytesAfter"], 0)
+        self.assertEqual(m["concurrentTableSetInsnsAfter"], 306)
+        self.assertEqual(m["concurrentTableSetFrameBytesAfter"], 96)
+        self.assertEqual(m["concZeroFrameHotOpsCount"], 9)
+        self.assertEqual(m["concDmbIshCount"], 0)
+        self.assertEqual(m["scanCompleteHeapChunkInsnsAfter"], 984)
+        self.assertEqual(w55["losslessGscTUniv3CompilerModularization"]["tUniv3ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w55["losslessGscTUniv3CompilerModularization"]["tUniv3ObjDisasmLinesVerified"], 169247)
+        self.assertEqual(w55["losslessGscTUniv3CompilerModularization"]["cumulativeModularizedLines"], 138897)
+        self.assertEqual(w55["runtimeAsanUbsanQualification"]["passed"], 100)
+        self.assertEqual(w55["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w55["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w55["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w55["runtimeTsanQualification"]["passed"], 100)
+        self.assertEqual(w55["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w55["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w55["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w55["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w55["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 204)
+        self.assertEqual(w55["unifiedMulticoreMatrixAndStress"]["stressPassed"], 290)
+        self.assertEqual(w55["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 606)
+        self.assertEqual(w55["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 122)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
