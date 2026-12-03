@@ -681,6 +681,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             "((t & 15) << 4) | (t >> 4)" in conc_src
             or "((t & 15) * 28) + (t >> 4)" in conc_src
+            or "___conc_lfq_phys_slot(t)" in conc_src
         )
         self.assertTrue(
             "raw_span" in cp_src
@@ -1262,7 +1263,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, os_time_h)
             self.assertIn(sym, os_time_c)
             self.assertIn(sym, setup_c)
-        self.assertIn("___gc_write_barrier_slow_val", conc_src)
+        self.assertTrue(
+            "___gc_write_barrier_slow_val" in conc_src
+            or ("___GC_WRITE_BARRIER" in conc_src and "%lfq-enq-wb-slow!" in conc_src)
+        )
 
         w24 = receipt["verificationResults"]["wave24FreshNurseryBitmaskStealClockAndLfqWb"]
         self.assertEqual(w24["lean4UnboundedNProof"]["status"], "PASS")
@@ -1714,11 +1718,14 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         for sym in ("___CURRENTTHREADSET", "___gc_satb_barrier_val", "___WORD_STORE_RELAXED(___ct_s, ___ct_v)"):
             self.assertIn(sym, gvm_ops_h)
         for sym in (
-            "lfq_deq_await_slot_slow",
             "ct_fixnum_fill_nonnursery",
             "___atomic_word_store(bp, ___FIX(b), 4)",
         ):
             self.assertIn(sym, conc_src)
+        self.assertTrue(
+            "lfq_deq_await_slot_slow" in conc_src
+            or ("while (val == ___UNB2 && wspins < 16);" in conc_src and "%conc-satb-shade-ok!" in conc_src)
+        )
         for sym in ("___ALLOC_SCMOBJ_INLINE_SAVE1", "___f64_is_pos_zero", "___f32_is_pos_zero"):
             self.assertIn(sym, cdecls_scm)
         self.assertIn("___ALLOC_SCMOBJ_INLINE_SAVE1", alloc_scm)
@@ -1796,6 +1803,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or ("(pt < b && (b - pt) > 1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
             or ("prev_t < b_raw && (b_raw - prev_t) > ___FIX(1)" in conc_src and "if (pt >= b || (b - pt) <= 1)" in conc_src)
             or ("(prev_t - t_raw) == ___FIX(1)" in conc_src and "(pt - t) > 1" in conc_src)
+            or ("___conc_ws_steal_retry_eligible(prev_t, t_raw, b_raw, ___FIX(1))" in conc_src and "(pt - t) > 1" in conc_src)
         )
         for sym in (
             "if (htyp == ___PERM)\n    return;",
@@ -3582,7 +3590,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("if (streak < 8u) return 1u;", conc_hdr_src)
         self.assertIn("if (streak < 24u) return 2u;", conc_hdr_src)
         self.assertIn("return 4u;", conc_hdr_src)
-        self.assertIn("(prev_t - t_raw) == ___FIX(1)", conc_scm_src)
+        self.assertTrue(
+            "(prev_t - t_raw) == ___FIX(1)" in conc_scm_src
+            or "___conc_ws_steal_retry_eligible(prev_t, t_raw, b_raw, ___FIX(1))" in conc_scm_src
+        )
         for api in (
             "make-work-parker",
             "work-parker?",
@@ -3713,7 +3724,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 54. Wave 50:", blueprint)
         self.assertIn("Root Cause 28 (Wave 50 — Completed)", progress)
-        self.assertIn("Root Cause 29 (Wave 51+", progress)
+        self.assertIn("Root Cause 29 (Wave 51", progress)
 
         # P1: Zero-call pure-leaf core kernel allocators + NEON fill + pure-leaf ##current-vm-processor-count
         for sym in (
@@ -3838,7 +3849,165 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w50["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w50["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 536)
         self.assertEqual(w50["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 112)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 112)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave51_zero_call_conc_rbtree_bitwise_and_front_modularization(self) -> None:
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        rbtree_scm = (ROOT / "vendor/gambit/lib/_thread/hdr-smp-queues.scm").read_text()
+        bitwise_scm = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text()
+        front_orch = (ROOT / "vendor/gambit/gsc/_front.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 55. Wave 51:", blueprint)
+        self.assertIn("Root Cause 29 (Wave 51 — Completed)", progress)
+        self.assertIn("Root Cause 30 (Wave 52+", progress)
+
+        # P1: conc_primitives.h Section 8 + zero-call pure-leaf (gambit concurrent) + zero ___ps->temp*
+        for sym in (
+            "___conc_wb_slow_needed",
+            "___conc_satb_shade_needed",
+            "___conc_ws_steal_retry_eligible",
+            "___conc_rbtree_fast_kind",
+            "___conc_fx_ash_right",
+        ):
+            self.assertIn(sym, conc_hdr)
+        self.assertIn('#include \\"../../conc_primitives.h\\"', conc_scm)
+        for helper in (
+            "(define (%conc-satb-shade-ok!",
+            "(define (%conc-satb-shade-or!",
+            "(define (%lfq-enq-wb-slow!",
+            "(define (%ws-push-slow!",
+            "(define (%ws-steal-retry-raw!",
+            "(define (%ws-steal-retry-ok!",
+            "(define (%ws-steal-retry-or!",
+        ):
+            self.assertIn(helper, conc_scm)
+        self.assertNotIn("___ps->temp", conc_scm)
+
+        # P2: Split empty/singleton RBTree fast hosts + zero-call arithmetic-shift/bitwise-not
+        self.assertIn("-general", rbtree_scm)
+        self.assertIn("##arithmetic-shift-public-slow", bitwise_scm)
+        self.assertIn("##bitwise-not-public-slow", bitwise_scm)
+
+        # P4: Lossless 0-byte-diff gsc/_front.scm modularization (4,386 lines exact)
+        self.assertIn("FRONT_SOURCES =", gsc_mk)
+        self.assertIn("_front.c: $(FRONT_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "options-and-driver.scm",
+            "program-and-emit.scm",
+            "context-and-liveness.scm",
+            "gen-expr-and-cond.scm",
+            "join-and-branch.scm",
+            "gen-call-let-fut.scm",
+        ):
+            self.assertIn(f'(##include "_front/{frag}")', front_orch)
+            fp = ROOT / "vendor/gambit/gsc/_front" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in front_orch.splitlines() if '(##include "_front/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 4386)
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w51 = receipt["verificationResults"]["wave51ZeroCallConcRbtreeBitwiseAndFrontModularization"]
+        lean_w51 = (ROOT / w51["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w51, re.M))
+        for thm in (
+            "lfq_phys_slot_in_bounds",
+            "lfq_phys_slot_injective",
+            "lfq_phys_slot_consecutive_distinct_stripe",
+            "lfq_enq_deferred_wb_exact_equiv",
+            "lfq_enq_nursery_never_triggers_slow_wb",
+            "lfq_deq_and_pop_deferred_satb_exact_equiv",
+            "ws_push_fixnum_no_satb_always_fast",
+            "ws_push_satb_old_alloc_forces_slow",
+            "ws_steal_outlined_retry_rejects_storm_and_thin",
+            "ws_steal_outlined_retry_admits_single_peer_deep",
+            "rbtree_empty_insert_black_root_and_extrema",
+            "rbtree_singleton_remove_resets_empty",
+            "rbtree_fast_kind_classifies_empty_and_singleton",
+            "rbtree_nonempty_non_singleton_routes_general",
+            "ash_fixnum_zero_identity",
+            "ash_fixnum_right_underflow_nonneg",
+            "ash_fixnum_right_underflow_neg",
+            "bitwise_not_involutive",
+            "gsc_front_modularization_line_conservation",
+            "wave51_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w51, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w51 = (ROOT / w51["cbmcWave51DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w51)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID != 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w51)
+
+        self.assertEqual(w51["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w51["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w51["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w51["lean4UnboundedNProof"]["cumulativeLean4Files"], 33)
+        self.assertEqual(w51["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 751)
+        self.assertEqual(w51["cbmcWave51DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w51["cbmcWave51DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w51["cbmcWave51DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w51["cbmcWave51DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w51["cbmcWave51DirectIncludeProductionPso"]["cumulativeCbmcModels"], 45)
+        self.assertEqual(w51["cbmcWave51PsoMutants"]["killed"], 6)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["hotConcurrentOpsZeroCallCount"], 8)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["lfqEnqFrameBytesAfter"], 16)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["lfqDeqFrameBytesAfter"], 16)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["lfqDeqOrFrameBytesAfter"], 16)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["wsPushFrameBytesAfter"], 32)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["wsStealFrameBytesAfter"], 16)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["concDmbIshCount"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["concPsTempRefs"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["arithmeticShiftInsnsAfter"], 127)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["arithmeticShiftFrameBytesAfter"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["bitwiseNotInsnsAfter"], 60)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["bitwiseNotFrameBytesAfter"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["btqInsertInsnsAfter"], 363)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["btqInsertFpSavesAfter"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["btqRemoveInsnsAfter"], 327)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["toqInsertInsnsAfter"], 354)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["toqInsertFpSavesAfter"], 0)
+        self.assertEqual(w51["zeroCallConcRbtreeAndBitwise"]["toqRemoveInsnsAfter"], 340)
+        self.assertEqual(w51["losslessGscFrontCompilerModularization"]["frontObjDisasmDiffBytes"], 0)
+        self.assertEqual(w51["losslessGscFrontCompilerModularization"]["frontObjDisasmLinesVerified"], 141196)
+        self.assertEqual(w51["losslessGscFrontCompilerModularization"]["cumulativeModularizedLines"], 124200)
+        self.assertEqual(w51["runtimeAsanUbsanQualification"]["passed"], 92)
+        self.assertEqual(w51["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w51["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w51["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w51["runtimeTsanQualification"]["passed"], 92)
+        self.assertEqual(w51["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w51["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w51["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 188)
+        self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["stressPassed"], 250)
+        self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 550)
+        self.assertEqual(w51["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 114)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
