@@ -4030,7 +4030,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 56. Wave 52:", blueprint)
         self.assertIn("Root Cause 30 (Wave 52 — Completed)", progress)
-        self.assertIn("Root Cause 31 (Wave 53+", progress)
+        self.assertIn("Root Cause 31 (Wave 53", progress)
 
         # P1: conc_primitives.h Section 9 + zero-call pure-leaf concurrent-table-set! + %ct-set-wb-slow!
         for sym in (
@@ -4166,7 +4166,177 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["stressPassed"], 260)
         self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 564)
         self.assertEqual(w52["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 116)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 116)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave53_still_wb_len_num_mutex_and_ptree1_modularization(self) -> None:
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        cfg_inc = (ROOT / "vendor/gambit/lib/_mem/configuration.inc").read_text()
+        gen_inc = (ROOT / "vendor/gambit/lib/_mem/generational.inc").read_text()
+        num_cdecl = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
+        num_str = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
+        std_scm = (ROOT / "vendor/gambit/lib/_std.scm").read_text()
+        list_scm = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        thr_mtx = (ROOT / "vendor/gambit/lib/_thread/smp-mutex.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        ptree1_orch = (ROOT / "vendor/gambit/gsc/_ptree1.scm").read_text()
+
+        self.assertIn("* 57. Wave 53:", blueprint)
+        self.assertIn("Root Cause 31 (Wave 53 — Completed)", progress)
+        self.assertIn("Root Cause 32 (Wave 54+", progress)
+
+        # P1: conc_primitives.h Section 10 + ___CONC_ALWAYS_INLINE + _Static_assert + still WB fast-exit
+        for sym in (
+            "___CONC_ALWAYS_INLINE",
+            "___conc_u32_div100_fast",
+            "___CONC_STILL_LENGTH",
+            "___CONC_STILL_DIRTY",
+            "___CONC_STILL_BODY",
+            "___CONC_STILL_FLAG_DIRTY",
+            "___CONC_STILL_FLAG_YOUNG",
+            "___CONC_STILL_FLAG_CARD_MAP",
+            "___conc_still_card_bitmap_words",
+            "___conc_still_wb_already_dirty",
+            "___conc_list_len_fast_route",
+            "___conc_mutex_unlock_handoff_kind",
+        ):
+            self.assertIn(sym, conc_hdr)
+        self.assertIn("_Static_assert(___CONC_STILL_LENGTH == ___STILL_LENGTH", cfg_inc)
+        self.assertIn("_Static_assert(___CONC_STILL_FLAG_CARD_MAP == (uint64_t)___STILL_FLAG_CARD_MAP", cfg_inc)
+        self.assertIn("___conc_still_card_bitmap_words(", cfg_inc)
+        self.assertIn("___conc_still_wb_already_dirty(", gen_inc)
+        self.assertIn("___conc_still_wb_already_dirty(", conc_scm)
+        self.assertIn("___conc_still_card_bitmap_words(", conc_scm)
+
+        # P2A: reciprocal division-free number->string + zero-poll bounded fast length/##length
+        self.assertIn("__attribute__((always_inline))", num_cdecl)
+        self.assertRegex(
+            num_str,
+            r"\(define-prim \(number->string n #!optional \(r \(macro-absent-obj\)\)\)\s*\(##declare \(not interrupts-enabled\)\)",
+        )
+        self.assertIn('#include \\"conc_primitives.h\\"', std_scm)
+        self.assertIn("_std@obj@: _std.c os.h conc_primitives.h", lib_mk)
+        self.assertIn("##length-prim-slow", list_scm)
+        self.assertIn("##length-public-slow", list_scm)
+        self.assertIn("___conc_list_len_fast_route(", list_scm)
+
+        # P2B: contended anonymous mutex-unlock handoff fast path
+        self.assertIn("##mutex-unlock-toq-remove!", thr_mtx)
+        self.assertIn("##mutex-unlock-out-of-line-general!", thr_mtx)
+        self.assertIn("___conc_mutex_unlock_handoff_kind(", thr_mtx)
+
+        # P4: lossless 0-byte-diff gsc/_ptree1.scm modularization (3,049 lines exact)
+        self.assertIn("PTREE1_SOURCES =", gsc_mk)
+        self.assertIn("_ptree1.c: $(PTREE1_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "adt-and-utils.scm",
+            "normalize-and-top.scm",
+            "pt-core-and-lambda.scm",
+            "pt-body-and-control.scm",
+            "syntax-predicates-and-bindings.scm",
+            "declarations-and-macros.scm",
+        ):
+            self.assertIn(f'(##include "_ptree1/{frag}")', ptree1_orch)
+            fp = ROOT / "vendor/gambit/gsc/_ptree1" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in ptree1_orch.splitlines() if '(##include "_ptree1/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 3049)
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w53 = receipt["verificationResults"]["wave53StillWbLengthNumStrMutexAndPtree1Modularization"]
+        lean_w53 = (ROOT / w53["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w53, re.M))
+        for thm in (
+            "still_wb_requires_both_local_escapes",
+            "still_wb_young_still_with_escapes_fast",
+            "still_wb_clean_mature_forces_slow",
+            "still_wb_unmarked_card_forces_slow",
+            "still_wb_fast_exit_exact_equiv",
+            "still_card_bitmap_words_bijective_4096_and_16384",
+            "u32_div100_fast_exact_below_10000",
+            "u32_rem100_fast_exact_below_10000",
+            "u32_div100_fast_reconstructs_value",
+            "list_len_fast_route_requires_null_and_bound",
+            "list_len_fast_slow_exact_equiv",
+            "list_len_short_proper_zero_poll",
+            "mutex_unlock_handoff_kind_exact",
+            "mutex_unlock_handoff_thread_owner_routes_general",
+            "mutex_unlock_handoff_toq_waiter_routes_general",
+            "mutex_unlock_handoff_fast_exact_equiv",
+            "mutex_unlock_handoff_lock_balance",
+            "gsc_ptree1_modularization_line_conservation",
+            "gsc_ptree1_fragment_disjoint_contiguous",
+            "wave53_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w53, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w53 = (ROOT / w53["cbmcWave53DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w53)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID == 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w53)
+
+        self.assertEqual(w53["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w53["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w53["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w53["lean4UnboundedNProof"]["cumulativeLean4Files"], 35)
+        self.assertEqual(w53["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 791)
+        self.assertEqual(w53["cbmcWave53DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w53["cbmcWave53DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w53["cbmcWave53DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w53["cbmcWave53DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w53["cbmcWave53DirectIncludeProductionPso"]["cumulativeCbmcModels"], 47)
+        self.assertEqual(w53["cbmcWave53PsoMutants"]["killed"], 6)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["ctSetBlBlrAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["concDmbIshCount"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["ycsbWbSlowSamplesAfter"], 2)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["ycsbCtSetWbSlowSamplesAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["lengthInsnsAfter"], 62)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["lengthBlAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["lengthPollsAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["numberToStringBlAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["numberToStringUdivAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["numberToStringPollsAfter"], 0)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["mutexUnlockOutOfLineInsnsAfter"], 506)
+        self.assertEqual(w53["stillWbLengthNumStrAndMutexHandoff"]["mutexUnlockOutOfLineBlAfter"], 15)
+        self.assertEqual(w53["losslessGscPtree1CompilerModularization"]["ptree1ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w53["losslessGscPtree1CompilerModularization"]["ptree1ObjDisasmLinesVerified"], 113539)
+        self.assertEqual(w53["losslessGscPtree1CompilerModularization"]["cumulativeModularizedLines"], 130744)
+        self.assertEqual(w53["runtimeAsanUbsanQualification"]["passed"], 96)
+        self.assertEqual(w53["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w53["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w53["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w53["runtimeTsanQualification"]["passed"], 96)
+        self.assertEqual(w53["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w53["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w53["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 196)
+        self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["stressPassed"], 270)
+        self.assertEqual(w53["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 578)
+        self.assertEqual(w53["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 118)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
