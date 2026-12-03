@@ -1642,6 +1642,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     m41_qnt = instantiate_model(tmp_dir, "cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": 2}, "m0")
     m42_qnt = instantiate_model(tmp_dir, "exe_object_cas_and_readthrough_mirror", {"N_WORKERS": 2}, "m0")
     m43_qnt = instantiate_model(tmp_dir, "http_cas_transport_and_monorepo_test_guard", {}, "m0")
+    m44_qnt = instantiate_model(tmp_dir, "http_cas_rbac_parallel_sync_and_pkg_deps", {}, "m0")
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1735,6 +1736,15 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugCacheFailedCrossPkgTest",
             "initBugDaemonFastPathIgnoresEpoch",
         ]),
+        (m44_qnt, "M44_http_cas_rbac_parallel_sync_and_pkg_deps[tlc]", [
+            "initBugSkipReadAuth",
+            "initBugAllowReadOnlyTokenToPut",
+            "initBugParallelPushManifestBeforeBlobs",
+            "initBugParallelPullSkipVerify",
+            "initBugDuplicateDiamondFetch",
+            "initBugBuildBeforeFetchComplete",
+            "initBugBuildDependentBeforeUpstream",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -1762,6 +1772,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         ("cas_remote_sync_and_monorepo_daemon", {"N_WORKERS": oversub_n}, f"M41_cas_sync_monorepo[{sim.label},w={oversub_n},{tag_k}]", 140),
         ("exe_object_cas_and_readthrough_mirror", {"N_WORKERS": oversub_n}, f"M42_exe_obj_readthrough[{sim.label},w={oversub_n},{tag_k}]", 140),
         ("http_cas_transport_and_monorepo_test_guard", {}, f"M43_http_cas_monorepo_test[{sim.label},{tag_k}]", 140),
+        ("http_cas_rbac_parallel_sync_and_pkg_deps", {}, f"M44_http_rbac_par_sync_deps[{sim.label},{tag_k}]", 140),
     ]
 
     def _run_sim_item(spec):
@@ -1868,8 +1879,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (11 * args.samples) // 1000
-            print(f"ALL_11_BUILD_TEST_MODELS_69_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (12 * args.samples) // 1000
+            print(f"ALL_12_BUILD_TEST_MODELS_76_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

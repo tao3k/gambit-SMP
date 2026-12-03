@@ -536,11 +536,35 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ad] missing required Model-43 monorepo test guard construct `{req}`"
                 )
-    if rel_path == "tools/gxpkg.ss":
-        for req in ("workspace-cmd-run", "open-discovered-workspace", "workspace-graph-test!"):
+
+    # Rule 3ae: Model 44 (http_cas_rbac_parallel_sync_and_pkg_deps.qnt) binding:
+    #   - cas.ss must provide Bearer auth-token support & parallel nursery bulk sync (`cas-for-each-parallel`);
+    #   - cas-http.ss must enforce constant-time Bearer RBAC (`cas-http-check-auth`, +status-401+, +status-403+);
+    #   - workspace.ss must export `workspace-parse-build-script-static` for hybrid gxpkg in-process builds;
+    #   - gxpkg.ss must provide two-phase concurrent `pkg-fetch-graph!` + `pkg-build-graph!` with single-flight
+    #     diamond deduplication and shared cross-project CAS (zero redundant `workspace` subcommand!).
+    if rel_path == "std/make/cas.ss":
+        for req in ("auth-token:", "cas-for-each-parallel", "with-nursery"):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3ad] missing required Model-43 `gxpkg workspace` construct `{req}`"
+                    f"src/{rel_path}: [Rule 3ae] missing required Model-44 HTTP auth/parallel-sync construct `{req}`"
+                )
+    if rel_path == "std/make/cas-http.ss":
+        for req in ("cas-http-token-equal?", "cas-http-check-auth", "+status-401+", "+status-403+"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ae] missing required Model-44 HTTP CAS RBAC construct `{req}`"
+                )
+    if rel_path == "std/make/workspace.ss":
+        if "workspace-parse-build-script-static" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ae] missing required Model-44 `workspace-parse-build-script-static`"
+            )
+    if rel_path == "tools/gxpkg.ss":
+        for req in ("pkg-fetch-graph!", "pkg-build-graph!", "workspace-parse-build-script-static", "pkg-shared-cas-dir"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ae] missing required Model-44 two-phase concurrent `gxpkg` construct `{req}`"
                 )
 
     return errors
