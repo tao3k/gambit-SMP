@@ -506,6 +506,43 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ac] missing required Model-42 auto-discovery construct `{req}`"
                 )
 
+    # Rule 3ad: Model 43 (http_cas_transport_and_monorepo_test_guard.qnt) binding:
+    #   - cas.ss must provide zero-trust HTTP/1.1 REST Remote CAS client (`CasHttpRemote`,
+    #     `cas-http-push-manifest!`, `cas-http-pull-manifest!`, `expected-digest:`);
+    #   - cas-http.ss must enforce 400 SHA-256 upload check & 412 dangling manifest check;
+    #   - test-engine.ss & workspace.ss must bind transitive runtime digest (`extra-dep-digest:`)
+    #     into cross-package test keys and fan out package tests in parallel (`with-nursery`);
+    #   - gxpkg.ss must expose the zero-config `workspace` monorepo CLI (`open-discovered-workspace`).
+    if rel_path == "std/make/cas.ss":
+        for req in ("CasHttpRemote", "cas-http-push-manifest!", "cas-http-pull-manifest!", "expected-digest:"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ad] missing required Model-43 HTTP CAS client construct `{req}`"
+                )
+    if rel_path == "std/make/cas-http.ss":
+        for req in ("start-cas-http-server!", "CasDigestMismatchError?", "CasMissingBlobError?", "+status-412+"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ad] missing required Model-43 HTTP CAS server construct `{req}`"
+                )
+    if rel_path == "std/make/test-engine.ss":
+        if "extra-dep-digest:" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ad] missing required Model-43 `extra-dep-digest:` cross-pkg test key binding"
+            )
+    if rel_path == "std/make/workspace.ss":
+        for req in ("extra-dep-digest:", "wg-reload-changed-runtime-modules!", "with-nursery", "workspace-graph-cancel-active!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ad] missing required Model-43 monorepo test guard construct `{req}`"
+                )
+    if rel_path == "tools/gxpkg.ss":
+        for req in ("workspace-cmd-run", "open-discovered-workspace", "workspace-graph-test!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ad] missing required Model-43 `gxpkg workspace` construct `{req}`"
+                )
+
     return errors
 
 
