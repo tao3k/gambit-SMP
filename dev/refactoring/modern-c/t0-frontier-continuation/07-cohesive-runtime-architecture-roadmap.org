@@ -2199,3 +2199,48 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =mutex-1w= (2M ops): CPU *=0.0637 -> 0.0564s (1.13x, 6/7 wins)=*; Wall *=0.1989 -> 0.0647s (3.08x, 7/7 wins)=*.
   - =rwlock-8r2w= (8 readers + 2 writers): CPU *=0.2298 -> 0.1870s (1.23x, 5/7 wins)=*; Wall *=0.0623 -> 0.0570s (1.09x, 4/7 wins)=* (regression fully eliminated by preserving P41 immediate writer-fair queuing).
 - *Next-Milestone Priority (Program P43)*: Profile =fiber-latch= (=latch-8w=), =fiber-join-set= completion queue & structured spawn-join, =fiber-once= fast path, =fiber-semaphore= contended multi-permit handoff, and =fiber-timer= wheel/heap under 12-core SMP contention.
+
+* Section 152: Program P43 (Stage M91 / Phase C144) — Unboxed Monotonic Relative Timer Scheduling, 6-State Waiter-Bit Lock-Free =fiber-task=, Lazy-Clock =fiber-timeout=, & Waiter-Bit Packed =fiber-latch=
+
+** Gate G1 Profiling & Architectural Diagnosis
+
+- Baseline 18-workload profiling across remaining structured concurrency & timer primitives on P42 HEAD (=4394fe16=) exposed three major hot-path bottlenecks:
+  1. Scoped timeout wrappers (=with-fiber-cancel-timeout= =1627 ns/op=, =with-nursery-timeout=, =fiber-timeout= =1060 ns/op= 1w / =6780 ns/op CPU= 12w): =with-fiber-cancel-timeout= and =with-nursery-timeout= invoked =%timer-schedule!= with =(+ (real-time) seconds)=, which immediately computed =(- deadline (real-time))= (2 =real-time= syscalls + 2 boxed flonums + =ceiling= + =inexact->exact= per scope entry) and wrapped =parent == #f= in a 2-closure =with-finally=; meanwhile =%timer-now-us= went through =##current-time-nanoseconds=, and =fiber-timeout= eagerly called =(+ (real-time) seconds)= before even spawning the task.
+  2. =fiber-task= completion & =fiber-async= (=async-await-1w= =472 ns/op=, =async-await-8w= =5364 ns/op CPU=): =%ftask-complete!= unconditionally acquired =task.lock= even with zero waiters, and =fiber-async= allocated 2 mutable boxes (=ok?=, =out=) + 2 closures around =with-exception-catcher=.
+  3. =fiber-latch= (=latch-1w= =79 ns/op=): =fiber-latch-count-down!= unconditionally acquired =latch.lock= on every =>0 -> 0= transition even when zero waiters (=waiter-fk=, =done-ch=, =sel-rx=) were registered.
+- Preliminary Gate G6 ABBA also verified two zero-regression exclusions:
+  - Adding idle SMP spin to =fiber-latch-wait!=, =fiber-join-set-join-next!=, or =fiber-oneshot-recv!= showed mixed/regressive CPU on 8-worker spawn workloads (=latch-8w= =0.81x=, =joinset-8w= =0.83x= Wall); =joinset.scm=, =oneshot.scm=, and =%flatch-spin-wait-c!= were cleanly reverted, and =fiber-task= retained compact 1-word =(%make-fxatom 0)= instead of 128B padding to avoid +112 B/task nursery bloat.
+
+** Gate G3 Formal Proofs (All 3 Layers Machine-Checked, 1-to-1 Aligned)
+
+- *Quint SMP Model* (=dev/refactoring/modern-c/models/quint/fiber_p43_task_latch_timer_smp.qnt=): =10,000= traces x =25= steps, *0 violations* (=inv_all= covering =inv_task_single_writer=, =inv_task_val_published=, =inv_task_no_lost_wake=, =inv_latch_bounds=, =inv_latch_no_lost_wake=).
+- *Lean 4 Proof* (=dev/refactoring/modern-c/models/lean/FiberP43TaskLatchTimerProof.lean=): *0 warnings, 0 errors, 0 =sorry=* across 11 theorems (=ftask_dekker_no_lost_wake=, =ftask_fast_cas_requires_uncontended=, =ftask_writing_excludes_second_writer=, =ftask_terminal_blocks_waiter_mark=, =flatch_pack_rem=, =flatch_pack_wb=, =flatch_done_iff_lt_two=, =flatch_countdown_preserves_wb=, =flatch_countdown_wakes_iff=, =timer_rel_dl_positive=, =timer_rel_clamp_bounded=).
+- *CBMC Bounded Model Check* (=dev/refactoring/modern-c/models/cbmc/fiber_p43_task_latch_timer_pso.c=): *VERIFICATION SUCCESSFUL (0 of 9 failed, =--mm pso=)* + *6/6 targeted negative mutants caught (rc=10)* (=MUTANT=1..6=: =fiber-task= fast complete publishing =state=3= before =val= under PSO, waiter parking without =CAS(0->1)=, =fiber-task-abort!= blind-storing =5= without =CAS(s->2)=, =fiber-latch= countdown dropping =has_waiters= bit, waiter parking without setting bit 0, and missing =+1= monotonic microsecond sentinel offset causing =dl_us == 0= collision).
+
+** Gate G4--G6 Implementation, Full Stress Gates, & Interleaved P42 vs P43 ABBA Results
+
+- *Modified Files (=lib/gambit/fiber/= — 12 files)*:
+  - =atomics.scm=: added =static inline int64_t fiber_monotonic_us(void)= (=CLOCK_MONOTONIC= microseconds + 1 sentinel offset).
+  - =_internal#.scm=: exported =%timer-rel-us-c=, =%flatch-mark-waiters!=, =%FTASK-ERR-WRAP=, =%ftask-complete-fast-c!=, =%ftask-mark-waiters!=, =%ftask-spin-wait-c!=.
+  - =timer.scm=: switched =%timer-now-us= to unboxed =fiber_monotonic_us()=, added zero-boxing =%timer-rel-us-c= (fixnum/flonum seconds -> clamped microseconds), and updated =%timer-schedule-rel!= to eliminate =real-time= syscalls and boxed flonum conversions.
+  - =pubsub.scm= & =combinators.scm=: switched =with-fiber-cancel-timeout= and =with-nursery-timeout= to =%timer-schedule-rel!=, and used =%with-finally-1= with =%timer-cancel!= for parent-free =with-fiber-cancel-timeout=.
+  - =task.scm=, =blocking.scm=, =pool.scm=, =io/process.scm=, & =select.scm=: upgraded =fiber-task= to 6-state waiter-bit encoding (=0=RUN=, =1=RUN_WAITERS=, =2=WRITING=, =3=OK=, =4=ERR=, =5=ABORTED=) with bounded-retry lock-free =%ftask-complete-fast-c!= (zero =task.lock= when uncontended), zero-box =%FTASK-ERR-WRAP= =fiber-async=, bounded idle SMP spin =%ftask-spin-wait-c!=, and lazy unboxed-start-clock =fiber-timeout=.
+  - =barriers.scm= & =select.scm=: packed =fiber-latch= count as =(remaining << 1) | has_waiters= with =%flatch-mark-waiters!= and 3-way =%flatch-countdown-c!= bypassing =latch.lock= completely when =has_waiters == 0=.
+  - =test/cancel-and-locals.scm=: added SMP stress suites #29 (6-state =fiber-task= sentinel/abort/select/timeout races) and #30 (waiter-bit =fiber-latch= + =fiber-join-set= + =fiber-oneshot= SMP stress; +15 assertions).
+- *Gate G4/G5 Verification*:
+  - Official C + JS build: *=BUILD_P43_ERR_WARN=0=* (both =@C/fiber.o1= 3.1 MB and =@js/fiber.o1= 4.4 MB verified); =GAMBIT_DIFF_HYGIENE=0=; zero unbounded C spinloops.
+  - =(gambit fiber)=: =p=1= *3892/3892*, =p=4= *3891/3891*, *5/5 consecutive =p=12= ALL PASSED* (=3888, 3891, 3890, 3891, 3887=).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+  - Scientific v2 (=gambit_fiber_bench.o1=, =p=12=): all 20 workloads clean (=ht_spawn_blocking_4k= =541.4k ops/s=, =ht_async_tcp_stream= =3.36 GB/s=, =ht_sem_fast= =92.5M ops/s=, =lexa_cap_tail= =107.4M ops/s= under concurrent host load).
+- *Gate G6 Interleaved P42 vs P43 ABBA Benchmarks (N=7 median, compiled =p=12=, CPU + Wall)*:
+  - =ctok-timeout-12w= (12 workers, =with-fiber-cancel-timeout=): CPU *=0.2843 -> 0.0317s (8.98x, 7/7 wins)=*; Wall *=0.1363 -> 0.0115s (11.85x, 7/7 wins)=*.
+  - =nursery-to-12w= (12 workers, =with-nursery-timeout=): CPU *=0.3024 -> 0.0402s (7.52x, 7/7 wins)=*; Wall *=0.1388 -> 0.0205s (6.76x, 7/7 wins)=*.
+  - =nursery-to-1w= (20k scopes): CPU *=0.0363 -> 0.0122s (2.98x, 7/7 wins)=*; Wall *=0.0494 -> 0.0104s (4.76x, 7/7 wins)=*.
+  - =timeout-fast-12w= (12 workers, =fiber-timeout=): CPU *=0.2661 -> 0.0929s (2.86x, 7/7 wins)=*; Wall *=0.0731 -> 0.0309s (2.37x, 7/7 wins)=*.
+  - =ctok-timeout-1w= (20k scopes): CPU *=0.0350 -> 0.0125s (2.80x, 7/7 wins)=*; Wall *=0.0372 -> 0.0118s (3.16x, 7/7 wins)=*.
+  - =timeout-fast-1w= (30k ops): CPU *=0.0329 -> 0.0168s (1.96x, 7/7 wins)=*; Wall *=0.0347 -> 0.0173s (2.00x, 7/7 wins)=*.
+  - =latch-1w= (500k ops): CPU *=0.0466 -> 0.0304s (1.53x, 7/7 wins)=*; Wall *=0.1220 -> 0.0383s (3.19x, 7/7 wins)=*.
+  - =async-await-1w= (50k tasks): CPU *=0.0297 -> 0.0292s (1.02x, 5/7 wins)=*; Wall *=0.0762 -> 0.0301s (2.53x, 7/7 wins)=*.
+  - =async-await-8w= (32k tasks): Wall *=0.0457 -> 0.0364s (1.26x, 5/7 wins)=* (idle SMP spin trades small spin CPU for lower end-to-end wall latency).
+  - =latch-8w= (4k rounds): CPU *=0.0743 -> 0.0753s (0.99x)=* (parity after removing counterproductive 8-worker latch spin).
+- *Next-Milestone Priority (Program P44)*: Eliminate background timer-thread wake storms on short-lived cancelled timers (deferred/lazy timer-wheel wakeup & direct =%timer-schedule-rel!= across remaining =-timeout!= primitives: =fiber-recv-timeout!=, =fiber-send-timeout!=, =fiber-await-timeout=, =fiber-mutex-lock-timeout!=, =fiber-semaphore-acquire-timeout!=, =fiber-latch-wait-timeout!=, =fiber-barrier-wait-timeout!=), plus profile =fiber-promise= and =fiber-cancel-token-child= allocation overhead.
