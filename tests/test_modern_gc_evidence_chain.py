@@ -2152,7 +2152,8 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         ):
             self.assertIn(sym, copy_res_src)
         self.assertIn("%ct-fixnum-set-fast!", conc_src)
-        self.assertIn("new_len <= 64", conc_src)
+        self.assertIn("___conc_ct_set_fast_eligible(", conc_src)
+        self.assertIn(", 64)", conc_src)
         self.assertIn("##thread-yield-steal-local-switch!", smp_thr_src)
         self.assertIn("##thread-yield-steal-switch!", smp_thr_src)
         self.assertIn("EVAL_SOURCES =", lib_mk_src)
@@ -3869,7 +3870,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 55. Wave 51:", blueprint)
         self.assertIn("Root Cause 29 (Wave 51 — Completed)", progress)
-        self.assertIn("Root Cause 30 (Wave 52+", progress)
+        self.assertIn("Root Cause 30 (Wave 52", progress)
 
         # P1: conc_primitives.h Section 8 + zero-call pure-leaf (gambit concurrent) + zero ___ps->temp*
         for sym in (
@@ -4007,7 +4008,165 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["stressPassed"], 250)
         self.assertEqual(w51["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 550)
         self.assertEqual(w51["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 114)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 114)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave52_zero_call_table_vec_mailbox_and_ptree2_modularization(self) -> None:
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        std_hdr = (ROOT / "vendor/gambit/lib/_std#.scm").read_text()
+        thr_obj = (ROOT / "vendor/gambit/lib/_thread/hdr-smp-objects.scm").read_text()
+        thr_mtx = (ROOT / "vendor/gambit/lib/_thread/smp-mutex.scm").read_text()
+        thr_mb = (ROOT / "vendor/gambit/lib/_thread/smp-mailbox.scm").read_text()
+        ptree2_orch = (ROOT / "vendor/gambit/gsc/_ptree2.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 56. Wave 52:", blueprint)
+        self.assertIn("Root Cause 30 (Wave 52 — Completed)", progress)
+        self.assertIn("Root Cause 31 (Wave 53+", progress)
+
+        # P1: conc_primitives.h Section 9 + zero-call pure-leaf concurrent-table-set! + %ct-set-wb-slow!
+        for sym in (
+            "___conc_ct_set_fast_eligible",
+            "___conc_vec_make_fast_valid",
+            "___conc_mutex_public_fast_route",
+            "___conc_mailbox_unlock_kind",
+        ):
+            self.assertIn(sym, conc_hdr)
+        self.assertIn("___conc_ct_set_fast_eligible(", conc_scm)
+        self.assertIn("(define (%ct-set-wb-slow!", conc_scm)
+        self.assertNotIn("___ps->temp", conc_scm)
+
+        # P2A: Lean public make-*vector / make-string constructors (all 12)
+        self.assertIn("prim-make-vect-public-slow", std_hdr)
+        self.assertIn("(macro-max-fixnum32)", std_hdr)
+
+        # P2B: Lean public/internal mutex & mailbox hosts + anonymous mailbox unlock
+        self.assertIn("macro-thread-direct?", thr_obj)
+        self.assertIn("macro-mutex-direct?", thr_obj)
+        self.assertIn("macro-mutex-unlock-anonymous!", thr_obj)
+        self.assertIn("##mutex-lock-public-slow!", thr_mtx)
+        self.assertIn("##mutex-unlock-public-slow!", thr_mtx)
+        self.assertIn("##mutex-unlock-thread-owner-slow!", thr_mtx)
+        self.assertIn("##thread-mailbox-wait-or-timeout!", thr_mb)
+        self.assertIn("##thread-send-public-slow", thr_mb)
+        self.assertIn("##thread-mailbox-next-public-slow", thr_mb)
+        self.assertIn("##thread-receive-public-slow", thr_mb)
+        self.assertIn("(define-prim (##thread-send-with-mb thread obj mb)", thr_mb)
+
+        # P4: Lossless 0-byte-diff gsc/_ptree2.scm modularization (3,495 lines exact)
+        self.assertIn("PTREE2_SOURCES =", gsc_mk)
+        self.assertIn("_ptree2.c: $(PTREE2_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "expand-prims-and-clone.scm",
+            "analyze-and-copy.scm",
+            "beta-reduce.scm",
+            "lambda-lift.scm",
+            "debug-and-c-intf-types.scm",
+            "c-interface-codegen.scm",
+        ):
+            self.assertIn(f'(##include "_ptree2/{frag}")', ptree2_orch)
+            fp = ROOT / "vendor/gambit/gsc/_ptree2" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in ptree2_orch.splitlines() if '(##include "_ptree2/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 3495)
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w52 = receipt["verificationResults"]["wave52ZeroCallTableVecMailboxAndPtree2Modularization"]
+        lean_w52 = (ROOT / w52["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w52, re.M))
+        for thm in (
+            "ct_set_satb_active_forces_slow",
+            "ct_set_oversized_or_low_nursery_forces_slow",
+            "ct_set_deferred_wb_exact_equiv",
+            "ct_set_still_card_miss_still_marks_wb",
+            "ct_set_count_delta_exact",
+            "ct_set_cow_bucket_length_invariant",
+            "vec_make_fast_valid_requires_nonneg_fixnum",
+            "vec_make_fast_absent_fill_uses_default",
+            "vec_make_fast_slow_exact_equiv",
+            "vec_make_wide_int_bignum_routes_slow_and_succeeds",
+            "vec_make_twelve_constructors_covered",
+            "mutex_public_fast_route_exact",
+            "mutex_lock_public_split_exact_equiv",
+            "mutex_unlock_public_split_exact_equiv",
+            "mailbox_unlock_kind_exhaustive_disjoint",
+            "mailbox_unlock_anonymous_exact_equiv",
+            "mailbox_waiter_flag_signal_no_lost_wakeup",
+            "gsc_ptree2_modularization_line_conservation",
+            "gsc_ptree2_fragment_disjoint_contiguous",
+            "wave52_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w52, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w52 = (ROOT / w52["cbmcWave52DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w52)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID != 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w52)
+
+        self.assertEqual(w52["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w52["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w52["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w52["lean4UnboundedNProof"]["cumulativeLean4Files"], 34)
+        self.assertEqual(w52["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 771)
+        self.assertEqual(w52["cbmcWave52DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w52["cbmcWave52DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w52["cbmcWave52DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w52["cbmcWave52DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w52["cbmcWave52DirectIncludeProductionPso"]["cumulativeCbmcModels"], 46)
+        self.assertEqual(w52["cbmcWave52PsoMutants"]["killed"], 6)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["ctSetBlBlrAfter"], 0)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["ctSetFrameBytesAfter"], 80)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["concDmbIshCount"], 0)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["publicVectorConstructorsOptimized"], 12)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["makeVectorInsnsAfter"], 188)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["makeF64vectorInsnsAfter"], 192)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["makeU64vectorInsnsAfter"], 107)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["makeU64vectorFrameBytesAfter"], 48)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["threadSendInsnsAfter"], 74)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["threadSendBlAfter"], 0)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["threadSendFrameBytesAfter"], 0)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["mutexLockInsnsAfter"], 500)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["mutexUnlockInsnsAfter"], 605)
+        self.assertEqual(w52["zeroCallTableVecAndMailbox"]["mailboxNextOrReceiveInsnsAfter"], 785)
+        self.assertEqual(w52["losslessGscPtree2CompilerModularization"]["ptree2ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w52["losslessGscPtree2CompilerModularization"]["ptree2ObjDisasmLinesVerified"], 122597)
+        self.assertEqual(w52["losslessGscPtree2CompilerModularization"]["cumulativeModularizedLines"], 127695)
+        self.assertEqual(w52["runtimeAsanUbsanQualification"]["passed"], 94)
+        self.assertEqual(w52["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w52["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w52["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w52["runtimeTsanQualification"]["passed"], 94)
+        self.assertEqual(w52["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w52["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w52["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 192)
+        self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["stressPassed"], 260)
+        self.assertEqual(w52["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 564)
+        self.assertEqual(w52["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 116)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
