@@ -853,6 +853,32 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3ap] duplicated `daemon.endpoint` probe (delegate to canonical `workspace-daemon-try-port` in `:std/make/daemon`)"
             )
 
+    # Rule 3aq: Model 56 (worker_heap_cap_and_lazy_ssxi_inline_rules.qnt) binding:
+    #   - std/make/broker.ss must provide canonical `broker-worker-heap-cap-kb` and
+    #     `broker-worker-gambopt` for dynamic native Gambit per-worker heap ceilings (`h<KB>`)
+    #     shared by `tools/gxtest.ss` and `std/make/test-engine.ss`.
+    #   - gerbil/compiler/optimize.ss must support lazy single-flight inline-rule registration
+    #     (`ssxi-make-lazy-inline-rule`, `declare-inline-rule!`, `declare-inline-rules!`) in
+    #     `optimizer-load-declarative-ssxi!` so all .ssxi.ss files take the fast path.
+    if rel_path == "std/make/broker.ss":
+        for req in ("broker-worker-heap-cap-kb", "broker-worker-gambopt"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aq] missing required Model-56 native per-worker heap cap construct `{req}`"
+                )
+    if rel_path in ("tools/gxtest.ss", "std/make/test-engine.ss"):
+        for req in ("broker-worker-heap-cap-kb", "broker-worker-gambopt"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aq] missing required Model-56 canonical worker GAMBOPT heap cap delegation `{req}`"
+                )
+    if rel_path == "gerbil/compiler/optimize.ss":
+        for req in ("ssxi-make-lazy-inline-rule", "declare-inline-rule!", "declare-inline-rules!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aq] missing required Model-56 lazy declarative .ssxi inline-rule construct `{req}`"
+                )
+
     return errors
 
 
