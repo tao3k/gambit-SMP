@@ -604,7 +604,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("#define ___GLOBAL_INLINE_PAGES 256", np_h)
         for sym in ("%empty-values-2", "%ct-empty-bucket", "%ct-vec-copy-range!", "%ct-vec-replace-at", "%ct-vec-delete"):
             self.assertIn(sym, conc_src)
-        prims_scm = (ROOT / "vendor/gambit/gsc/_prims.scm").read_text()
+        prims_dir = ROOT / "vendor/gambit/gsc/_prims"
+        prims_scm = (ROOT / "vendor/gambit/gsc/_prims.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(prims_dir.glob("*.scm")))
+            if prims_dir.is_dir() else ""
+        )
         self.assertIn("make-call-with-values-expander", prims_scm)
         for sym_pair in (
             ("mature_skip_section_", "mature_skip_secs_"),
@@ -3564,7 +3568,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 53. Wave 49:", blueprint)
         self.assertIn("Root Cause 27 (Wave 49 — Completed)", progress)
-        self.assertIn("Root Cause 28 (Wave 50+", progress)
+        self.assertIn("Root Cause 28 (Wave 50", progress)
 
         # P1: GC inline ldsetl boundary publication + cold-temp isolation + tri-state major filter
         self.assertIn("___WORD_FETCH_OR_RELEASE_OR_PLAIN", copy_res_src)
@@ -3680,7 +3684,161 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w49["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
         self.assertEqual(w49["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 522)
         self.assertEqual(w49["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
-        self.assertEqual(len(receipt["artifactSha256"]), 110)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 110)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave50_zero_call_alloc_yield_census_and_prims_modularization(self) -> None:
+        """Wave 50: Zero-call pure-leaf fast/slow outlining for all 13 core kernel allocators
+        + 64B/iter NEON fill + pure-leaf ##current-vm-processor-count, zero-call pure-leaf
+        ##thread-yield! + register-cached outlined-slow census_array + conc_primitives.h Section 7,
+        TSan-caught blocking-FFI c-lambda GC-stack fix in concurrent.scm, Lean 4 (20 thms / 731
+        cumulative), direct-include CBMC PSO (12/12 + 6/6 / 44 cumulative), and lossless 0-byte-diff
+        #1 remaining Gambit monolith gsc/_prims.scm (6,986 lines -> 119,814 cumulative)."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        kernel_cdecls = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
+        kernel_alloc = (ROOT / "vendor/gambit/lib/_kernel/alloc-c.scm").read_text()
+        kernel_gcvm = (ROOT / "vendor/gambit/lib/_kernel/gc-and-vm.scm").read_text()
+        thread_ops = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        prims_orch = (ROOT / "vendor/gambit/gsc/_prims.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 54. Wave 50:", blueprint)
+        self.assertIn("Root Cause 28 (Wave 50 — Completed)", progress)
+        self.assertIn("Root Cause 29 (Wave 51+", progress)
+
+        # P1: Zero-call pure-leaf core kernel allocators + NEON fill + pure-leaf ##current-vm-processor-count
+        for sym in (
+            "___init_u64_fill",
+            "___init_u32_fill",
+            "___init_u16_fill",
+            "___init_u8_fill",
+            "___init_word_fill",
+            "___init_char_fill",
+            "___ALLOC_SCMOBJ_FAST_ONLY",
+        ):
+            self.assertIn(sym, kernel_cdecls)
+        for slow_proc in (
+            "##make-vector-slow",
+            "##make-string-slow",
+            "##make-u8vector-slow",
+            "##make-f64vector-slow",
+            "##make-values-slow",
+        ):
+            self.assertIn(slow_proc, kernel_alloc)
+        self.assertIn("(define-prim (##current-vm-processor-count)", kernel_gcvm)
+
+        # P2: conc_primitives.h Section 7 + pure-leaf ##thread-yield! + outlined census_array + c-lambda fix
+        for sym in (
+            "___conc_alloc_fast_words",
+            "___conc_census_single_word_mask",
+            "___conc_census_single_word_pat",
+            "___conc_census_checked_add_u64",
+        ):
+            self.assertIn(sym, conc_hdr)
+        self.assertIn("##thread-yield-os-hint!", thread_ops)
+        self.assertIn("census_claim_section_miss_cold", copy_plan)
+        self.assertIn("census_claim_multiword_cold", copy_plan)
+        self.assertIn("(c-lambda (scheme-object int int) int", conc_scm)
+
+        # P4: Lossless 0-byte-diff #1 remaining Gambit monolith gsc/_prims.scm modularization
+        self.assertIn("PRIMS_SOURCES =", gsc_mk)
+        self.assertIn("_prims.c: $(PRIMS_SOURCES)", gsc_mk)
+        for frag in (
+            "prim-table.scm",
+            "specializers.scm",
+            "expanders-core-and-lists.scm",
+            "expanders-numeric.scm",
+            "expanders-chars-and-vectors.scm",
+            "expanders-struct-io-misc.scm",
+            "simplifiers.scm",
+        ):
+            self.assertIn(f'(##include "_prims/{frag}")', prims_orch)
+            self.assertTrue((ROOT / "vendor/gambit/gsc/_prims" / frag).is_file())
+
+        # P3: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w50 = receipt["verificationResults"]["wave50ZeroCallAllocYieldCensusAndPrimsModularization"]
+        lean_w50 = (ROOT / w50["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w50, re.M))
+        for thm in (
+            "alloc_fast_rejects_negative",
+            "alloc_fast_rejects_dev_restore_probe",
+            "alloc_fast_rejects_heap_limit_hit",
+            "alloc_fast_admitted_words_in_movable_bounds",
+            "alloc_fast_f64_256_admitted_exact",
+            "alloc_fast_still_512_routed_to_slow",
+            "alloc_fast_zero_elem_admitted",
+            "neon_fill_covers_exact_elements",
+            "yield_dispatch_tags_pairwise_disjoint",
+            "yield_direct_np_equiv_prim",
+            "yield_os_hint_cadence_rare",
+            "census_duplicate_head_idempotent",
+            "census_interior_collision_sets_failed",
+            "census_valid_claim_preserves_disjoint_slots",
+            "census_register_batch_flush_exact",
+            "census_counter_step_monotone",
+            "checked_add_sound_and_bounded",
+            "census_cached_section_never_non_evac_mature",
+            "gsc_prims_modularization_line_conservation",
+            "wave50_combined_safety_and_conservation",
+        ):
+            self.assertRegex(lean_w50, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w50 = (ROOT / w50["cbmcWave50DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w50)
+        for sym in (
+            "N_THREADS",
+            "PROP",
+            "MUTANT_ID == 1",
+            "MUTANT_ID == 2",
+            "MUTANT_ID == 3",
+            "MUTANT_ID == 4",
+            "MUTANT_ID == 5",
+            "MUTANT_ID == 6",
+        ):
+            self.assertIn(sym, cbmc_w50)
+
+        self.assertEqual(w50["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w50["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w50["lean4UnboundedNProof"]["theoremsProved"], 20)
+        self.assertEqual(w50["lean4UnboundedNProof"]["cumulativeLean4Files"], 32)
+        self.assertEqual(w50["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 731)
+        self.assertEqual(w50["cbmcWave50DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w50["cbmcWave50DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w50["cbmcWave50DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w50["cbmcWave50DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w50["cbmcWave50DirectIncludeProductionPso"]["cumulativeCbmcModels"], 44)
+        self.assertEqual(w50["cbmcWave50PsoMutants"]["killed"], 6)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["kernelPhysicalHostsCount"], 494)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["makeF64VectorInsnsAfter"], 123)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["makeF64VectorBlCallsAfter"], 0)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["makeF64VectorFrameBytesAfter"], 16)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["currentVmProcCountInsnsAfter"], 39)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["threadYieldInsnsAfter"], 220)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["threadYieldBlCallsAfter"], 0)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["censusArrayInsnsAfter"], 436)
+        self.assertEqual(w50["zeroCallAllocYieldCensusAndBlockingFfiFix"]["blockingFfiCLambdaFixStressPasses"], 90)
+        self.assertEqual(w50["losslessGscPrimsCompilerModularization"]["primsObjDisasmDiffBytes"], 0)
+        self.assertEqual(w50["losslessGscPrimsCompilerModularization"]["primsObjDisasmLinesVerified"], 167534)
+        self.assertEqual(w50["losslessGscPrimsCompilerModularization"]["cumulativeModularizedLines"], 119814)
+        self.assertEqual(w50["runtimeAsanUbsanQualification"]["passed"], 90)
+        self.assertEqual(w50["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w50["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w50["runtimeTsanQualification"]["passed"], 90)
+        self.assertEqual(w50["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w50["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w50["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 536)
+        self.assertEqual(w50["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 112)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
