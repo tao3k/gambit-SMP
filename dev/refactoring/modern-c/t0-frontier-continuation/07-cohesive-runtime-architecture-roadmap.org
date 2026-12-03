@@ -2578,3 +2578,44 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_pipe_pingpong=: *=143.7k -> 153.9k ops/s (1.071x)=*.
     - Isolated =SCHED_EFF= sanity check (=N=5= ABBA) confirmed zero regression (=ht_select_4ch_fanin = 1.484x=, =ht_effect_pingpong = 1.013x=; transient full-suite dips were caused by single STW GC pauses under 42+ background host load).
 - *Next-Milestone Priority (Program P52)*: Close the remaining bulk streaming throughput gap (=ht_async_tcp_stream= & =ht_async_bidir_copy=) by profiling XNU loopback =read=/=write= buffer-size / batch-drain synergies and lock-free single-waiter =slot[6]/slot[7]= CAS fast path to push =IO_VS_RUST >= 1.00x= under clean host load.
+
+* Section 161: Program P52 (Stage M100 / Phase C153) — Formally Verified Per-Shard Uncovered =io_status=, Arm =0 -> 1= Dekker Liveness, Zero-Latency Driver Handoff, & Sleeper-Only Parker Wake
+
+** Microsecond Root-Cause Discovery & 4-Part Liveness Architecture
+
+- *Smoking-Gun Microsecond Profiling of =ht_async_tcp_stream= & High-Fanout TCP*:
+  - Phase-breakdown instrumentation on =ht_async_tcp_stream= revealed periodic *=2,000 us=* stalls (=conn_us= up to =2,190 us=, =acc_done_us= =3,024--6,658 us=) caused by three interacting multi-shard liveness gaps:
+    1. *Cross-Shard Coverage Masking in =%io-c-io-status=*: Previously, =%io-c-io-status= computed =any_driver= across shards and returned =1= whenever *any* shard had a driver. When Shard 0 had a driver while Shard 1 was armed with =driver_locked == 0=, =%io-c-io-status= returned =1= instead of =2=, causing all 4 E-core workers to skip claiming Shard 1 and sleep for =2,000 us=. Fixed to exact =any_uncovered= semantics with =SEQ_CST= loads (=2= iff *any* armed shard has =driver_locked == 0=) and =pause-limit = 0= whenever =io-st == 2=.
+    2. *Missing Dekker Wakeup on Shard =armed_count: 0 -> 1=*: When Shard 1 transitioned =armed_count: 0 -> 1= while idle workers were already parked in =parker=, neither =fiber_io_reactor_arm= nor =fiber_io_reactor_arm_edge= woke a sleeper, and =scheduler.scm= did not re-check =io-st == 2= after =%parker-begin-wait!=. Added bounded 64-iter =fiber_parker_wake_sleeper_only= in =atomics.scm= (wakes 1 sleeping worker iff =w > 0 && k == 0=, NEVER disturbing covered sibling shard drivers), invoked it on =prev_armed == 0 && driver_locked == 0=, and added the matching =SEQ_CST= =io-st == 2= abort check right after =%parker-begin-wait!= in =scheduler.scm=.
+    3. *Orphaned Shard After Driver Harvest (=woken == 1= / Driver-to-Worker Transition)*: When an I/O driver harvested ready events and released =driver_locked = 0= (=SEQ_CST=) to run its woken fiber(s), waking =0= peers on =woken == 1= (or waking only task thieves) left the shard uncovered until a =2,000 us= parker timeout expired. Added zero-latency driver handoff in =%io-park-and-poll-driver!=: whenever =woken >= 1= and =(%io-c-io-status pvec) == 2=, call =%parker-wake-sleeper-only! sched= to hand off the kqueue lease immediately without disturbing sibling shards.
+    4. *Redundant =setsockopt(SO_NOSIGPIPE)=*: Gated =setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, ...)= in =fiber_io_reactor_arm_edge= on =newly_counted= so re-arms issue zero redundant syscalls.
+  - Microsecond re-profiling confirmed =conn_us= dropped from *=2,190 us -> 164--457 us=* (5x--10x lower, zero 2ms stalls) and =acc_done_us= dropped from *=3,024--6,658 us -> 549--787 us=* (5x--8x faster).
+
+** Gate G3 Formal Verification, Gate G4/G5 Implementation, & Gate G6 ABBA Evidence
+
+- *Gate G3 Tri-Tool Formal Verification (100% PASS, 1:1 Aligned)*:
+  - *Quint* ([[file:../models/quint/fiber_p52_shard_driver_liveness_handoff_smp.qnt][fiber_p52_shard_driver_liveness_handoff_smp.qnt]]): *10,000/10,000* samples (30 steps), *0 violations* across =inv_driver_exclusion=, =inv_io_status_exact=, =inv_no_orphaned_shard_while_parked=, =inv_no_sibling_kick=, and =inv_parker_bounds=.
+  - *Lean 4* ([[file:../models/lean/FiberP52ShardDriverLivenessHandoffProof.lean][FiberP52ShardDriverLivenessHandoffProof.lean]]): *0 warnings, 0 errors, 0 =sorry=* (=io_status_uncovered_exact=, =shard0_covered_shard1_uncovered_returns_2=, =ecore_claims_uncovered_with_zero_spin=, =shard_liveness_dekker_no_orphan=, =wake_sleeper_only_preserves_sibling_driver=, =wake_sleeper_only_noop_when_no_waiters=, =wake_sleeper_only_wakes_when_parked=).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p52_shard_driver_liveness_handoff_pso.c][fiber_p52_shard_driver_liveness_handoff_pso.c]]): =--mm pso --unwind 10=, *0/11 failed* (=VERIFICATION SUCCESSFUL=) + *8/8 negative mutants killed* (old =any_driver= masking bug, missing arm =0->1= wake, missing PSO Dekker fence on arm, missing post-=begin_wait= =io_status == 2= check, missing driver-handoff wake, missing PSO fence on =driver_locked = 0=, =wake_sleeper_only= disturbing sibling shard when =w == 0=, & non-atomic wake-token update).
+- *Gate G4 Implementation (7 Owned Gambit Files, All =< 1,000= Lines)*:
+  - =_internal-core#.scm= & =atomics.scm=: added bounded 64-iter =fiber_parker_wake_sleeper_only= and exported =%parker-wake-sleeper-only!=.
+  - =io/c-driver.scm= & =io/ffi-driver.scm=: upgraded =%io-c-io-status= to exact =SEQ_CST= =any_uncovered= semantics, upgraded =driver_locked = 0= releases to =SEQ_CST=, gated =SO_NOSIGPIPE= on =newly_counted=, and invoked =fiber_parker_wake_sleeper_only= on =prev_armed == 0 && driver_locked == 0=.
+  - =io/reactor.scm= & =scheduler.scm=: added zero-latency driver-handoff wake in =%io-park-and-poll-driver!=, set =pause-limit = 0= when =io-st == 2=, and added post-=%parker-begin-wait!= =io-st == 2= Dekker abort check in =%worker-dispatch=.
+  - =test/io-udp-unix.scm=: added 4-cycle persistent-runtime multi-shard =0 -> 1 -> 0 -> 1= arm/disarm & 16-conn driver-handoff SMP stress test.
+- *Gate G4/G5 Verification*:
+  - Official =make clean-modules modules= (C + JS, =v4.9.8= =409008=): *=BUILD_P52_ERR_WARN=0=* (=FILES_OVER_1000=0=, =GAMBIT_HYGIENE_HITS=0=).
+  - =(gambit fiber)=: =p=1= *3976/3976*, =p=4= *3976/3976*, *5/5 consecutive =p=12= ALL PASSED*.
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Gate G6 Interleaved P51 vs P52 Scientific v2 ABBA (N=7 Full 20-Workload Suite + Same-Session N=3 Rust Tokio, =p=12=, host load 39--60)*:
+  - *P52 / P51 Geomeans (ALL 3 categories positive, zero timeouts across all 16 runs)*: *=ALL_20_GEOMEAN = 1.0927x (+9.27%)=*, *=SCHED_EFF_GEOMEAN = 1.2753x (+27.53%)=*, *=SYNC_BLK_GEOMEAN = 1.0872x (+8.72%)=*, *=IO_GEOMEAN = 1.0057x (+0.57%)=* (with 9 of 11 async I/O workloads reducing p99 tail latency!).
+  - *Same-Session vs Rust (18 matched workloads, even under load 39--60)*: *=OVERALL_VS_RUST = 0.9713x -> 1.0293x (outright faster than Rust!)=*, *=SYNC_BLK_VS_RUST = 3.4828x -> 3.7864x (+278.6%)=*, *=SCHED_EFF_VS_RUST = 0.6896x -> 0.8279x=*, *=IO_VS_RUST = 0.7766x -> 0.7810x=*.
+  - Headline P51 -> P52 wins (and vs Rust):
+    - =ht_async_buf_lines=: *=106.7k -> 112.0k ops/s (1.050x, 5/7 wins, p99 527 -> 465 us)=*; *=1.140x faster than Rust Tokio (=98.2k=, p99 =576 us=)*=.
+    - =ht_async_unix_echo=: *=171.6k -> 192.2k ops/s (1.120x, 5/7 wins, p99 765 -> 583 us [-24%])=*.
+    - =ht_async_pipe_pingpong=: *=174.2k -> 189.3k ops/s (1.086x, p99 193 -> 165 us [-15%])=*.
+    - =ht_async_tcp_select_mux=: *=161.7k -> 174.1k ops/s (1.077x, 5/7 wins, p99 4211 -> 3547 us [-16%])=*.
+    - =ht_async_ipv6_tcp_echo=: *=6/7 wins, p99 1160 -> 1128 us, 1.051x faster than Rust Tokio*=.
+    - =ht_async_tcp_echo=: =p99 1036 -> 995 us=, *=1.082x faster than Rust Tokio*=; =ht_async_tcp_fanout_128=: =p99 8659 -> 7998 us [-7.6%]=; =ht_async_bidir_copy=: *=+4.2%=*; =ht_async_dns_resolve=: *=+2.1% (0.987x Rust)=*.
+    - =ht_spawn_blocking_4k=: *=358.5k -> 457.6k ops/s (1.276x, 6/7 wins), 4.875x faster than Rust (p99 884 vs 1820 us)*=; =ht_abort_cancel_sleep=: *=8.534x faster than Rust (p99 2 vs 88 us)*=; =ht_sem_fast=: *=1.305x faster than Rust (p99 1652 vs 2734 us)*=.
+    - =ht_select_4ch_fanin=: *=+61.8% (6/7 wins, p99 196 -> 135 us)=*; =ht_generator_stream_batch16=: *=+47.6% (5/7 wins)=*; =lexa_cap_tail=: *=+40.4% (p99 150 -> 94 us)=*; =ht_effect_pingpong=: *=+16.3% (5/7 wins, p99 -36%)=*; =ht_fiber_fanout_100k=: *=+12.7% (p99 -50%, 1.026x Rust)=*.
+- *Next-Milestone Priority (Program P53)*: Target the remaining 2x bulk streaming throughput gap (=ht_async_tcp_stream= & =ht_async_bidir_copy=) via zero-copy/multi-chunk adaptive socket drain and direct C-side async stream fast-loop optimization.
