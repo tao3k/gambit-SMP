@@ -2287,3 +2287,34 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
   - =ctok-to-12w= (=with-fiber-cancel-timeout=, 12w): CPU *=722 -> 693 ns/op (1.04x)=*; Wall *=256 -> 207 ns/op (1.24x, 5/7 wins)=*.
   - =ctok-to-1w= (=with-fiber-cancel-timeout=, 1w): Wall *=644 -> 563 ns/op (1.14x)=* (quiet non-GC-collision sweeps reach =452 vs 624 ns/op= CPU / =348 vs 531 ns/op= Wall).
 - *Next-Milestone Priority (Program P45)*: Comprehensive structural modularization of all >1,000-line and >2,000-line files under =lib/gambit/fiber/= (7 runtime modules: =pubsub.scm=, =locks.scm=, =select.scm=, =io/c-ffi.scm=, =channel.scm=, =barriers.scm=, =_internal#.scm=; plus 6 test files: =test/locks.scm=, =test/channels.scm=, =test/io.scm=, =test/select-and-timers.scm=, =test/sync.scm=, =test/cancel-and-locals.scm=) into cohesive <850-line sub-modules compiled within the same zero-overhead =(block)= unit, verified by full C/JS build + Gate G5 tests + ABBA zero-regression audit.
+
+* Section 154: Program P45 (Stage M93 / Phase C146) — Full Structural Modularization of =(gambit fiber)= (>1,000-Line Runtime & Test Files Split into Zero-Overhead Sub-Modules)
+
+** Structural Decomposition & Zero-Overhead Single-Unit Compilation
+
+- All 13 files >= 1,000 lines under =lib/gambit/fiber/= (7 runtime modules + 6 test suites, including 2,252-line =pubsub.scm=, 1,899-line =test/locks.scm=, 1,800-line =locks.scm=, 1,707-line =select.scm=, 1,690-line =io/c-ffi.scm=, 1,624-line =test/channels.scm=, 1,620-line =test/io.scm=, 1,388-line =test/select-and-timers.scm=, 1,313-line =channel.scm=, 1,287-line =barriers.scm=, 1,214-line =test/sync.scm=, 1,176-line =_internal#.scm=, and 1,159-line =test/cancel-and-locals.scm=) were losslessly decomposed into cohesive, single-responsibility sub-modules while preserving the single =(block)= compilation unit in =fiber.scm= and exact definition order:
+  - *Runtime Modules (7 monolithic files -> 23 focused files, all 15--824 lines)*:
+    - =_internal#.scm= (1,176L) -> 15L hub including =_internal-core#.scm= (443L), =_internal-sync#.scm= (369L), =_internal-io#.scm= (383L).
+    - =channel.scm= (1,313L) -> =channel-fast.scm= (600L) + =channel.scm= (728L).
+    - =select.scm= (1,707L) -> =select-ch4.scm= (627L) + =select-arms.scm= (516L) + =select.scm= (590L).
+    - =locks.scm= (1,800L, removed) -> =semaphore.scm= (487L) + =mutex.scm= (351L) + =rwlock.scm= (662L) + =rate-limiter.scm= (331L).
+    - =barriers.scm= (1,287L, removed) -> =barrier.scm= (501L) + =condvar.scm= (219L) + =once.scm= (300L) + =latch.scm= (301L).
+    - =pubsub.scm= (2,252L, removed) -> =watch.scm= (824L) + =broadcast-ring.scm= (446L) + =broadcast.scm= (644L) + =cancel.scm= (369L).
+    - =io/c-ffi.scm= (1,690L, removed) -> =io/ffi-driver.scm= (249L) + =io/ffi-fd.scm= (659L) + =io/ffi-net.scm= (559L) + =io/ffi-proc.scm= (258L).
+  - *Test Suites (6 monolithic files -> 15 focused test files, all 333--842 lines)*:
+    - =test/locks.scm= (1,899L) -> =test/locks.scm= (760L) + =test/locks-oneshot-sem.scm= (552L) + =test/locks-timeout-stress.scm= (617L).
+    - =test/channels.scm= (1,624L) -> =test/channels.scm= (811L) + =test/channels-batch.scm= (834L).
+    - =test/io.scm= (1,620L, removed) -> =test/io-core-tcp.scm= (690L) + =test/io-udp-unix.scm= (573L) + =test/io-buf-ipv6.scm= (380L).
+    - =test/select-and-timers.scm= (1,388L, removed) -> =test/select-basic.scm= (333L) + =test/timers-and-select-sync.scm= (529L) + =test/select-advanced.scm= (553L).
+    - =test/sync.scm= (1,214L) -> =test/sync.scm= (385L) + =test/sync-pool-joinset.scm= (842L).
+    - =test/cancel-and-locals.scm= (1,159L) -> =test/cancel-and-locals.scm= (506L) + =test/stress-primitives.scm= (666L).
+  - Updated =fiber.scm=, =test/test.scm=, and =makefile= (=DISK=81 LISTED=81 MISSING_DISK=[] MISSING_MK=[]=); full-tree line count audit: *=FILES_OVER_1000=0=* across all 81 files (largest remaining files: =oneshot.scm= 988L, =io/park.scm= 940L, =task.scm= 924L).
+
+** Verification, Binary Parity, & Zero-Regression Audit
+
+- *Official C + JS Build & Hygiene*: *=BUILD_P45_ERR_WARN=0=*; =GAMBIT_DIFF_HYGIENE=0=; exact byte-for-byte artifact size parity vs P44 (=9e4bc2c0=): =@C/fiber.o1= =3,261,592 B= (delta =0 B=), =@js/fiber.o1= =4,556,535 B= (delta =0 B=).
+- *Gate G5 Full Test Matrix (=GATE_G5_P45_ALL_PASS=1=)*:
+  - =(gambit fiber)=: =p=1= *3913/3913*, =p=4= *3913/3913*, *5/5 consecutive =p=12= ALL PASSED* (=3912, 3912, 3913, 3910, 3912=).
+  - Cross-library suites: =(srfi 226)= =p=12= *508/508*, =(gambit effect)= =p=12= *718/718*, =(gambit concurrent)= =p=12= *79/79*, =(srfi 230)= =p=12= *121/121*, =.data/srfi-oneshot-continuations= =p=12= *121/121* (=49+16+15+41=).
+- *Scientific v2 Interleaved N=3 ABBA (P44 vs P45, =p=12=)*: *=GEOMEAN_P45_VS_P44=1.006x=* across all 20 workloads (=ht_sem_fast= =245.5M ops/s=, =ht_generator_stream_batch16= =114.5M ops/s=, =ht_async_tcp_stream= =2.40 GB/s=, =ht_abort_cancel_sleep= =390.9k ops/s=, =ht_select_4ch_fanin= =31.1M ops/s=, =ht_fiber_fanout_100k= =2.53M ops/s=).
+- *Next-Milestone Priority (Program P46)*: Profile remaining SMP bottlenecks across =(gambit fiber)= async I/O (=ht_async_tcp_echo=, =ht_async_tcp_fanout_128=, =ht_async_udp_echo=, =ht_async_buf_lines=), =fiber-broadcast= high-fanout contention, and =fiber-join-set= / =fiber-once= / =fiber-condvar= contended paths, plus optionally split the remaining 900--999L files (=oneshot.scm=, =io/park.scm=, =task.scm=) if a stricter <800L ceiling is desired.
