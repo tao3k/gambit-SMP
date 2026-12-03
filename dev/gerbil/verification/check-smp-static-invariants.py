@@ -879,6 +879,56 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3aq] missing required Model-56 lazy declarative .ssxi inline-rule construct `{req}`"
                 )
 
+    # Rule 3ar: Model 57 (gsc_worker_memory_bound_and_daemon_exe_parity.qnt) binding:
+    #   - gerbil/compiler/base.ss is the single authoritative source of `available-host-mem-mb`,
+    #     `worker-heap-cap-kb`, `worker-gambopt`, and `env-with-worker-gambopt` (Rule 4d).
+    #   - std/make/broker.ss must delegate to those canonical helpers instead of duplicating
+    #     `hw.memsize` / `/proc/meminfo` probes.
+    #   - gerbil/compiler/driver.ss must bound persistent `gsc -i` workers via
+    #     `env-with-worker-gambopt` + `worker-heap-cap-kb` and self-recycle workers whose
+    #     post-GC live heap exceeds watermark (`##process-statistics` + `##get-max-heap` +
+    #     `gsc-worker-pool-recycle-count`).
+    #   - std/make/daemon.ss must support `exe-specs` via `compiler-graph-build-exes!`.
+    if rel_path == "gerbil/compiler/base.ss":
+        for req in ("available-host-mem-mb", "worker-heap-cap-kb", "worker-gambopt", "env-with-worker-gambopt"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ar] missing canonical Model-57 single-source worker memory helper `{req}`"
+                )
+        if "/usr/sbin/sysctl" in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ar] hardcoded `/usr/sbin/sysctl` path breaks Nix/sandbox portability (resolve `sysctl` via PATH)"
+            )
+    if rel_path == "std/make/broker.ss":
+        for forbidden in ("hw.memsize", "/proc/meminfo"):
+            if forbidden in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ar] duplicated `{forbidden}` host-memory probe (delegate to canonical `available-host-mem-mb` in `gerbil/compiler/base.ss`)"
+                )
+        for req in ("available-host-mem-mb", "worker-heap-cap-kb", "worker-gambopt"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ar] missing delegation to canonical Model-57 `{req}`"
+                )
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "env-with-worker-gambopt",
+            "worker-heap-cap-kb",
+            "gsc-worker-pool-recycle-count",
+            "##process-statistics",
+            "##get-max-heap",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ar] missing required Model-57 gsc worker memory-bound/recycle construct `{req}`"
+                )
+    if rel_path == "std/make/daemon.ss":
+        for req in ("exe-specs", "compiler-graph-build-exes!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ar] missing required Model-57 daemon executable parity construct `{req}`"
+                )
+
     return errors
 
 
