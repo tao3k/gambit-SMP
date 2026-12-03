@@ -2758,4 +2758,47 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_tcp_stream=: *=2,161 -> 2,228 MB/s (+3.13%, p99 5,976 -> 5,281 us [-11.6%])=*; =ht_async_dns_resolve=: *=5,469 -> 6,797 ops/s (+24.28%, p99 -9.2%, 1.305x faster than Rust)*=.
     - =ht_async_tcp_select_mux=: =p99 3,716 -> 3,366 us (-9.4%)=; focused =N=9= verification confirmed zero regression (=277.8k -> 278.7k ops/s [+0.33%], p99 down to 1,459 us, 0.953x Rust=).
     - =ht_generator_stream_batch16=: *=54.0M -> 112.9M ops/s (+109.09%, 6/7 wins, p99 -69.6%)=*; =ht_generator_stream=: *=51.2M -> 69.8M ops/s (+36.53%, 6/7 wins, 0.921x Rust)=*; =ht_effect_pingpong=: *=9.76M -> 10.45M ops/s (+7.07%, p99 -19.5%)=*; =ht_select_4ch_fanin=: *=22.5M ops/s (+19.53%, 1.932x faster than Rust)*=.
-- *Next-Milestone Priority (Program P56)*: Attack the two remaining structural gaps vs Rust Tokio: (1) bulk TCP streaming startup & stream-level straggler tail (=ht_async_tcp_stream= & =ht_async_bidir_copy= via larger adaptive socket buffers / fused accept-prearm / zero-copy splice/looping batch), and (2) single-FD echo/pingpong park-resume overhead (=ht_async_pipe_pingpong= / =ht_async_unix_echo= / =ht_async_udp_echo= via zero-graft direct park-switch and carrier-local event dispatch affinity).
+- *Next-Milestone Priority (Program P56)*: Eliminate unnecessary =___BEGIN_BLOCKING_FFI= VM processor detach/re-attach cycles on loopback events via bounded P-core adaptive micro-polling and compact unified C reactor helpers while preserving =Steal-Before-IoPoll=.
+
+* Section 165: Program P56 (Stage M104 / Phase C157) — Formally Verified Bounded P-Core Pre-Block Adaptive Micro-Poll & Unified Compact C Reactor Helpers (=+9.32%= Async I/O Geomean, =10/11= I/O p99 Reduced)
+
+** Architectural Discovery & Controlled P56v1 vs P56v2 Ablation
+
+- *Blocking-FFI Detach/Re-Attach Tax on Loopback Async I/O*:
+  - Previously, =fiber_io_reactor_acquire_or_poll= performed exactly 1 =kevent(0)= / =epoll_wait(0)= probe before immediately publishing =driver_sleeping = 1= and entering =___BEGIN_BLOCKING_FFI= (VM processor mutex detach -> kernel sleep -> kernel wakeup -> VM processor re-attach). On loopback sockets/pipes where peer replies arrive within 2--5 us, carriers repeatedly paid full blocking-FFI detach/re-attach overhead.
+- *Controlled Two-Step Ablation (P56v1 vs P56v2)*:
+  - *P56v1 (4-step micro-poll + inline =kevent(0)= inside =%io-park-edge-c-sched!=)*: Yielded =ALL_20 = +2.31%= and =ht_async_tcp_stream = +10.77%=, but regressed =IO_GEOMEAN = -1.28%= (=ht_async_udp_echo = -8.18% [0/7]=, =ht_async_unix_echo = -9.88%=, =ht_async_bidir_copy = -24.50%=) because (a) calling =kevent(0)= inside =%io-park-edge-c-sched!= violated =Steal-Before-IoPoll= (hammering kqueue before checking sibling deques) and (b) 4 back-to-back =kevent(0)= spins contended on the kernel kqueue lock under load 30+.
+  - *P56v2 (Strict =Steal-Before-IoPoll= + Bounded 2-Step P-Core Micro-Poll + Unified Compact C Helpers)*:
+    1. Restored =Steal-Before-IoPoll= by keeping =%io-park-edge-c-sched!= pure lock-free park (delegating to =%worker-dispatch= on empty local queues).
+    2. Tightened =fiber_io_reactor_acquire_or_poll= to =max_polls = allow_spin ? 2 : 1= (one single 32-yield ~2--3 us re-probe strictly gated to active P-cores with =num_workers >= 2= and =!rt_idle=, aborting immediately and releasing =driver_locked = 0= on =stop || global_pending > 0 || caller_done != 0=).
+    3. Deduplicated three hot C blocks into single-source-of-truth inline helpers: =fiber_io_harvest_once= (=io/c-driver.scm=, *-75 lines*), =fiber_io_dispatch_batch_inline= & =fiber_io_try_park_fast_inline= (=io/reactor.scm= / =io/park.scm=, *-57 lines* in =io/park.scm=*), shrinking compiled =fiber.o1= by *33 KiB* for tighter I-cache footprint.
+  - Result: Flipped =IO_GEOMEAN= from =-1.28%= (P56v1) to *=+9.32%=* (P56v2), flipping =ht_async_udp_echo= from =-8.18%= to *=+27.02% (1.135x Rust)*= and =ht_async_bidir_copy= from =-24.50%= to *=+34.86%=*!
+
+** Gate G3 Formal Verification, Gate G4/G5 Implementation, & Gate G6 ABBA Evidence
+
+- *Gate G3 Tri-Tool Formal Verification (100% PASS, 1:1 Aligned with P56v2)*:
+  - *Quint* ([[file:../models/quint/fiber_p56_inline_park_harvest_micropoll_smp.qnt][fiber_p56_inline_park_harvest_micropoll_smp.qnt]]): *10,000/10,000* samples (35 steps), *0 violations* across =inv_no_double_wake=, =inv_no_lost_slow=, =inv_lease_sound=, =inv_micropoll_bounded= (=microPolls <= 2=), =inv_sleep_requires_lock=, =inv_parker_bounds=, and =inv_lifo_consistent= (143 ms).
+  - *Lean 4* ([[file:../models/lean/FiberP56InlineParkHarvestMicropollProof.lean][FiberP56InlineParkHarvestMicropollProof.lean]]): *0 warnings, 0 errors, 0 =sorry=* (8 machine-checked theorems covering packed dispatch round-trip, slow return-code disjointness, direct-jump guard, decline rollback, surplus wake bound, =allowMicroPoll= E-core/=rt_idle=/=w<=1= gating, early-abort/hit lease release, and exhausted blocking Dekker handoff).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p56_inline_park_harvest_micropoll_pso.c][fiber_p56_inline_park_harvest_micropoll_pso.c]]): =--mm pso --unwind 10=, *0/49 failed* (=VERIFICATION SUCCESSFUL=) + *8/8 negative mutants killed*.
+- *Gate G4 Implementation (5 Owned Gambit Files, All =< 1,000= Lines)*:
+  - =io/c-driver.scm= (910 lines, -76 net): unified =fiber_io_harvest_once= & bounded 2-step P-core adaptive micro-poll in =fiber_io_reactor_acquire_or_poll= with early abort on =stop=/=gp_p=/=cd_p=.
+  - =io/ffi-driver.scm= (321 lines): extended =%io-c-acquire-or-poll-driver!= with =allow-spin?=, =gp-atom=, and =cd-atom=.
+  - =io/reactor.scm= (723 lines): extracted single-source-of-truth =fiber_io_dispatch_batch_inline= & =fiber_io_try_park_fast_inline= and wired P-core =allow-spin?= gating in =%io-park-and-poll-driver!=.
+  - =io/park.scm= (854 lines, -122 net): delegated both =%io-park-edge-and-pop-c!= and =%io-park-edge-c-sched!= to =fiber_io_try_park_fast_inline= while strictly preserving =Steal-Before-IoPoll=.
+  - =test/io-udp-unix.scm= (906 lines): added 12-lane rapid pipe ping-pong & 4-reader single-pipe multi-waiter SMP stress test.
+- *Gate G4/G5 Verification*:
+  - Official =make clean-modules modules= (C + JS, =v4.9.8= =409008=): *=ERR_WARN=0=* (=FILES_OVER_1000=0=, =FINAL_FIBER_HYGIENE_HITS=0=, =fiber.o1= 33 KiB smaller).
+  - =(gambit fiber)=: =p=1= *3985/3985*, =p=4= *3985/3985*, *5/5 consecutive =p=12= ALL PASSED*.
+  - Cross-library suites: =(srfi 226)= *508/508*, =(gambit effect)= *718/718*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*, =.data/srfi-oneshot-continuations= *121/121*.
+- *Gate G6 Interleaved P55 vs P56v2 ABBA (N=7 Full 20-Workload Suite + Same-Session N=3 Rust Tokio, =p=12=, host load 22--28, Zero Timeouts)*:
+  - *P56v2 / P55 Geomeans*: *=ALL_20_GEOMEAN = +4.99% (1.0499x)=*, *=IO_GEOMEAN = +9.32% (1.0932x)=*, *=SCHED_EFF_GEOMEAN = +1.11%=* (*10 of 11* async I/O workloads reduced p99 tail latency!).
+  - *Same-Session vs Rust Tokio (18 matched workloads)*: *=OVERALL_VS_RUST = 1.0684x -> 1.1243x=*, *=SCHED_VS_RUST = 2.1932x -> 2.2025x=*, *=IO_VS_RUST = 0.8103x -> 0.8858x (+7.55 pts)=*.
+  - Headline P55 -> P56v2 wins (and vs Rust):
+    - =ht_async_udp_echo=: *=84.3k -> 107.0k ops/s (+27.02%, p99 652 -> 486 us [-25.5%])=*; *=1.135x faster than Rust Tokio (=94.3k=)*=.
+    - =ht_async_bidir_copy=: *=721.8 -> 973.4 MB/s (+34.86%, p99 -2.2%)=*.
+    - =ht_async_tcp_echo=: *=107.9k -> 122.2k ops/s (+13.28%, 5/7 wins, p99 1,619 -> 1,253 us [-22.6%])=*; *=1.087x faster than Rust Tokio (=112.4k=)*=.
+    - =ht_async_ipv6_tcp_echo=: *=79.9k -> 82.4k ops/s (+3.10%, p99 1,450 -> 1,222 us [-15.7%])=*; *=1.123x faster than Rust Tokio (=73.3k=)*=.
+    - =ht_async_tcp_select_mux=: *=211.2k -> 223.1k ops/s (+5.63%, 5/7 wins, p99 4,764 -> 3,798 us [-20.3%])=*.
+    - =ht_async_tcp_fanout_128=: *=97.2k -> 101.2k ops/s (+4.20%, p99 -1.4%)=*; =ht_async_dns_resolve=: *=+25.47% (6/7 wins, p99 -26.1%)=*; =ht_async_pipe_pingpong=: =p99 396 -> 309 us (-22.0%)=; =ht_async_tcp_stream=: =2.82 GB/s (0.807x Rust, p99 -1.5%)=; =ht_async_buf_lines=: =0.982x Rust (p99 -4.0%)=.
+    - Non-I/O I-cache wins: =ht_generator_stream= *=+20.49% (5/7, 1.559x Rust)*=, =ht_generator_stream_batch16= *=+20.64% (5/7)*=, =ht_fiber_fanout_100k= *=+9.52% (1.375x Rust)*=, =ht_select_4ch_fanin= =p99 -67.7% (1.170x Rust)=.
+- *Next-Milestone Priority (Program P57)*: Push =IO_VS_RUST >= 1.00x= by testing single-kqueue (Tokio =mio=-exact 1-shard vs 2-shard now that P55 removed per-FD locks) + optimizing =ht_async_pipe_pingpong= / =ht_async_tcp_stream= / =ht_async_bidir_copy= steady-state & cold-start ramp.
