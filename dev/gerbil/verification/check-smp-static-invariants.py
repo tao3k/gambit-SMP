@@ -763,6 +763,18 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                         f"(must be lazily loaded via `bs-resolve` only when extended commands run)"
                     )
 
+    # Rule 3am: Model 52 (hybrid_gxtest_concurrent_overlap_and_stdlib_lang_fastpaths.qnt) binding:
+    #   - tools/gxtest.ss must partition hybrid pure+proc concurrency within host P-cores &
+    #     RAM budget (`gxtest-mem-proc-cap`, `gxtest-hybrid-budget`), use lock-free atomic
+    #     receipt sequence numbering (`make-atomic-fxbox`), and reuse precomputed cache keys
+    #     (`precomputed-ctx`) across concurrent pure+proc phases.
+    if rel_path == "tools/gxtest.ss":
+        for req in ("gxtest-mem-proc-cap", "gxtest-hybrid-budget", "make-atomic-fxbox", "precomputed-ctx"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3am] missing required Model-52 concurrent hybrid gxtest construct `{req}`"
+                )
+
     return errors
 
 
@@ -813,6 +825,12 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in sh_text:
                 errors.append(
                     f"src/build.sh: [Rule 3al] missing required Model-51 single-VM bundle / stage fast-path construct `{req}`"
+                )
+        # Rule 3am (Model 52) checks for src/build.sh stdlib/lang fast-paths & polydactyl exclusion
+        for req in ("stdlib.stamp", "lang.stamp", "! -path '*/gerbil/polydactyl*'"):
+            if req not in sh_text:
+                errors.append(
+                    f"src/build.sh: [Rule 3am] missing required Model-52 stdlib/lang fast-path construct `{req}`"
                 )
     bb_ss = src_root / "build" / "build-bundle.ss"
     if bb_ss.is_file():
