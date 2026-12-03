@@ -774,6 +774,21 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3am] missing required Model-52 concurrent hybrid gxtest construct `{req}`"
                 )
+        if "gxtest-worker-gambopt" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3an] missing required Model-53 `gxtest-worker-gambopt` worker VP clamping construct"
+            )
+
+    # Rule 3an: Model 53 (rcu_shadow_class_and_gxtest_worker_vp_clamp.qnt) binding:
+    #   - gerbil/runtime/mop.ss must use lock-free RCU copy-on-write snapshot publication
+    #     (`__shadow-classes-cell`, `raw-table-copy`, `__atomic-slot-ref`, `__atomic-slot-set!`)
+    #     for `__shadow-class` lookups instead of taking `__shadow-classes-lock` on every read.
+    if rel_path == "gerbil/runtime/mop.ss":
+        for req in ("__shadow-classes-cell", "raw-table-copy", "__atomic-slot-load", "__atomic-slot-exchange!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3an] missing required Model-53 lock-free RCU shadow-class construct `{req}`"
+                )
 
     return errors
 
