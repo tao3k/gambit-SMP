@@ -778,16 +778,33 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             errors.append(
                 f"src/{rel_path}: [Rule 3an] missing required Model-53 `gxtest-worker-gambopt` worker VP clamping construct"
             )
+        for req in ("cache-digest-db-lookup-dur", "cache-digest-db-record-dur!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ao] missing required Model-54 duration-history LPT construct `{req}`"
+                )
 
     # Rule 3an: Model 53 (rcu_shadow_class_and_gxtest_worker_vp_clamp.qnt) binding:
     #   - gerbil/runtime/mop.ss must use lock-free RCU copy-on-write snapshot publication
-    #     (`__shadow-classes-cell`, `raw-table-copy`, `__atomic-slot-ref`, `__atomic-slot-set!`)
+    #     (`__shadow-classes-cell`, `raw-table-copy`, `__atomic-slot-load`, `__atomic-slot-exchange!`)
     #     for `__shadow-class` lookups instead of taking `__shadow-classes-lock` on every read.
     if rel_path == "gerbil/runtime/mop.ss":
         for req in ("__shadow-classes-cell", "raw-table-copy", "__atomic-slot-load", "__atomic-slot-exchange!"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3an] missing required Model-53 lock-free RCU shadow-class construct `{req}`"
+                )
+
+    # Rule 3ao: Model 54 (split_std0_bundle_and_pcore_gxtest_lpt.qnt) binding:
+    #   - gerbil/runtime/loader.ss must support lazy single-flight companion bundle loading
+    #     (`__ensure-companion-bundle!`, `__loading-bundle-dir`, `libgerbil-std0.o1`) so
+    #     libgerbil.dylib executables never dlopen duplicate std0 code while gxi loads it
+    #     at most once on first :std/* demand with per-phase freshness checks.
+    if rel_path == "gerbil/runtime/loader.ss":
+        for req in ("__ensure-companion-bundle!", "__loading-bundle-dir", "libgerbil-std0.o1"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ao] missing required Model-54 split-bundle lazy loader construct `{req}`"
                 )
 
     return errors
@@ -841,19 +858,20 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 errors.append(
                     f"src/build.sh: [Rule 3al] missing required Model-51 single-VM bundle / stage fast-path construct `{req}`"
                 )
-        # Rule 3am (Model 52) checks for src/build.sh stdlib/lang fast-paths & polydactyl exclusion
-        for req in ("stdlib.stamp", "lang.stamp", "! -path '*/gerbil/polydactyl*'"):
+        # Rule 3am/3ao (Model 52/54) checks for src/build.sh stdlib/lang fast-paths, polydactyl exclusion & split std0 bundle
+        for req in ("stdlib.stamp", "lang.stamp", "! -path '*/gerbil/polydactyl*'", "libgerbil-std0.o1"):
             if req not in sh_text:
                 errors.append(
-                    f"src/build.sh: [Rule 3am] missing required Model-52 stdlib/lang fast-path construct `{req}`"
+                    f"src/build.sh: [Rule 3am/3ao] missing required Model-52/54 construct `{req}`"
                 )
     bb_ss = src_root / "build" / "build-bundle.ss"
     if bb_ss.is_file():
         bb_text = bb_ss.read_text(encoding="utf-8", errors="replace")
-        for req in ("write-bundle-link-sig!", "--after-plan", "execute-compilation-output"):
+        for req in ("write-bundle-link-sig!", "--after-plan", "execute-compilation-output",
+                    "libgerbil-std0.o1", "__ensure-companion-bundle!"):
             if req not in bb_text:
                 errors.append(
-                    f"src/build/build-bundle.ss: [Rule 3al] missing required Model-50/51 construct `{req}`"
+                    f"src/build/build-bundle.ss: [Rule 3al/3ao] missing required Model-50/51/54 construct `{req}`"
                 )
     bl_ss = src_root / "build" / "build-libgerbil.ss"
     if bl_ss.is_file():
