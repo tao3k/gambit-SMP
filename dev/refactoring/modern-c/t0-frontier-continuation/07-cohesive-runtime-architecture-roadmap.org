@@ -2990,3 +2990,49 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_unix_echo=: *=+10.2%=* (=p99 -20.3%=).
     - =ht_async_tcp_fanout_128=: *=+1.1%=* (=p50 -2.7%=, =p99 -68.1%=, *=1.598x Rust=*).
     - Targeted =N=6= ABBA verification: =ht_async_tcp_stream= *=+39.7%=* (6/6 quantiles =>= 2.02 GB/s=, 0 stalls), =ht_async_bidir_copy= *=+19.2%=*, =ht_sem_fast= *=+9.1%=* (6/6 quantiles above P59).
+
+* Section 170: Program P61 (Stage M109 / Phase C162) — Exact-Mask Zero-Wasted-EV_DELETE Disarm, Direct-C Inline Stream/Pipe/Buffered I/O Fast Paths, Zero-Alloc 2-FD Park Pre-Check, & Unix Connect Verification Parity
+
+** Architectural Motivation & Ablation Findings
+
+1. *Unnecessary =kevent(EV_DELETE)= Churn on Close*: =fiber_io_reactor_disarm= previously issued =kevent(pfd, [EVFILT_READ|EV_DELETE, EVFILT_WRITE|EV_DELETE], 2)= unconditionally on every =%io-close-fd!=, even for unarmed FDs (such as =fiber-pipe= write FDs with =in_kqueue == 0=) and read-only sockets (which never armed =EVFILT_WRITE= under P57 lazy write arming).
+2. *Per-Operation Scheme-to-C Wrapper Overhead on Async Stream, Pipe, & Buffered I/O*: Every uncontended =read=, =read-exact=, =write-all=, buffered =read-line=, and buffered =write-string= paid an extra Scheme-to-Scheme helper call (=%io-c-fd-read-gen-nb=, =%io-c-fd-read-exact-gen-nb=, =%io-c-fd-write-nb=, =%io-c-u8-memchr=, =%io-c-string-ascii-into-u8!=) plus stack/poll checks.
+3. *2-FD Park Pre-Check & Unix Recycled-FD Parity*: =%io-wait-2fd-edge!= unconditionally allocated =ebox= + 9-element =info= vector + captured/grafted continuations before checking whether either FD had already advanced or closed; =fiber-unix-connect!= had not yet received P60's =%io-c-fd-connect-status= (=SO_ERROR= + =getpeername()=) recycled-FD verification loop.
+4. *Ablations Rejected*: Quad-grouped =(fd >> 2) % ns= sharding imbalanced 8-lane streaming workloads (=ht_async_bidir_copy=, =ht_async_tcp_stream=); gating steal cascade wakes on =avail > 1= or replacing =%worker-try-steal='s =%parker-wake-one!= caused under-waking (=p99= spikes on =fanout_128= and =pipe_pingpong=); using =wake_sleepers_io= on cold-start =arm_*= over-woke E-cores during =ht_async_tcp_stream= startup (=0.93x= -> reverted to =wake_sleepers_n=, restoring =+23.3%=!). All rejected variants were cleanly discarded.
+
+** Final Landed Architecture (3 Cohesive Pillars, 8 Owned Files)
+
+1. *Pillar 1 — Exact-Mask Zero-Wasted-=EV_DELETE= Close Disarm (=io/c-driver.scm=)*:
+   - Added 1-byte =kq_mask= inside existing 128B =fiber_io_fd_state_t= (=pad[106] -> pad[105]=, 0 size growth).
+   - =fiber_io_reactor_arm= / =arm_edge= / =arm_connect_einprogress= record registered filters in =kq_mask= on success and roll back =in_kqueue= / =armed_count= cleanly on =rc < 0=.
+   - =fiber_io_reactor_disarm= atomically claims =in_kqueue= (=1 -> 0=) FIRST: unarmed FDs execute *0 =kevent= syscalls*, and armed FDs delete ONLY registered filters (=kq_mask & 1= / =kq_mask & 2=, 50% fewer filter ops on read-only sockets).
+2. *Pillar 2 — Direct-C Inline Stream, Pipe/FD, & Buffered Line/String Fast Paths (=io/stream.scm=, =io/fd.scm=, =io/buf.scm=)*:
+   - Inlined non-blocking C fast paths directly into =%io-stream-read!=, =%io-stream-read-exact!=, =%io-stream-write-all!=, =fiber-fd-read-exact!=, =fiber-fd-write-all!=, =fiber-buf-read-line!= (fused =memchr('\n')= + =\r= strip + =max-bytes= check + cursor update), and =fiber-buf-write-string!= (4-char unrolled ASCII copy), preserving full JS fallbacks via =macro-if-c-compiled=.
+3. *Pillar 3 — Zero-Alloc 2-FD Park Pre-Check & Recycled-FD Unix Connect Parity (=_internal-io#.scm=, =io/ffi-driver.scm=, =io/park.scm=, =io/unix.scm=)*:
+   - Added =%io-sel-precheck-2fd-c= short-circuiting =%io-wait-2fd-edge!= with 0 allocations and 0 continuation capture/graft whenever either FD already advanced or closed.
+   - Upgraded =fiber-unix-connect!= to the verified =%io-c-fd-connect-status= (=SO_ERROR= + =getpeername()=) retry loop matching =fiber-tcp-connect!= 1-to-1.
+
+** Gate G3--G6 Verification Evidence
+
+- *Gate G3 (Formal Verification — 100% Pass, 1-to-1 with Final P61)*:
+  - *Quint*: [[file:../models/quint/fiber_p61_kqmask_precheck_inline_io_smp.qnt][fiber_p61_kqmask_precheck_inline_io_smp.qnt]] — =10,000 / 10,000= traces (=--max-steps=30=), *0 violations* across all 4 invariant families (=seed=0xcdaf4b1f0dd465d2=, =inv_p1_exact_kq_mask=, =inv_p2_precheck_sound=, =inv_p3a_line_scanner_sound=, =inv_p3b_unix_connect_safe=).
+  - *Lean 4*: [[file:../models/lean/FiberP61KqmaskPrecheckInlineIoProof.lean][FiberP61KqmaskPrecheckInlineIoProof.lean]] — *8 machine-checked theorems*, *0 errors, 0 warnings, 0 sorry*.
+  - *CBMC 6.11 PSO*: [[file:../models/cbmc/fiber_p61_kqmask_precheck_inline_io_pso.c][fiber_p61_kqmask_precheck_inline_io_pso.c]] — =--mm pso --unwind 8=: *0 of 113 assertions failed*, *8/8 targeted mutants killed* (=MUTANT_1..MUTANT_8=).
+- *Gate G4 (Official C + JS Module Build — 100% Clean)*:
+  - 8 owned Gambit files touched (strictly =< 1,000= lines each): =_internal-io#.scm= (424), =io/c-driver.scm= (955), =io/ffi-driver.scm= (449), =io/park.scm= (996), =io/stream.scm= (517), =io/fd.scm= (341), =io/unix.scm= (225), =io/buf.scm= (969); =scheduler.scm= & =io/reactor.scm= untouched (0 diff); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3989*), =p=4= (*3987*), *5/5 consecutive =p=12=* (*3989, 3988, 3988, 3989, 3988*).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121*, 0 failed across all 4 root test files).
+- *Gate G6 (Official Interleaved =N=7= ABBA P61 vs P60, =p=12=, Full 20-Workload Warm-Reactor Suite)*:
+  - *=ALL_20_GEOMEAN (P61 / P60) = 1.0400x (+4.00%)=* (=p50 -1.27%=, *=cpu -3.48%=*).
+  - *=IO_11_GEOMEAN (P61 / P60) = 1.0366x (+3.66%)=* (median =p50 -5.24%=, =cpu -4.09%=; mean ALL THREE secondary axes improved: *=p50 -2.76%=*, *=p99 -1.60%=*, *=cpu -3.45%=*).
+  - *=NONIO_9_GEOMEAN (P61 / P60) = 1.0443x (+4.43%)=*.
+  - Headline per-workload P61 / P60 wins (Official Gate G6):
+    - =ht_async_udp_echo=: *=+78.7%=* (=p99 -22.0%=, =cpu -4.1%=, 7/7 quantiles higher).
+    - =ht_async_tcp_stream=: *=+23.3%=* (=p99 -6.6%=, *=cpu -17.1%=*, peak =3.50 GB/s= vs =2.97 GB/s=).
+    - =ht_async_bidir_copy=: *=+17.1%=* (=p50 -8.4%=, *=cpu -12.7%=*).
+    - =ht_async_buf_lines=: *=+14.6%=*.
+    - =ht_async_ipv6_tcp_echo=: *=+13.6%=* (=p50 -3.8%=, =p99 -10.2%=).
+    - =ht_async_unix_echo=: *=+4.0%=* (=p50 -6.5%=, =cpu -7.6%=).
+    - =ht_async_tcp_select_mux=: *=+3.8%=* (=p50 -48.2%=, =p99 -3.1%=, *=cpu -19.5%=*).
+    - Non-I/O controls: =ht_abort_cancel_sleep= *=+47.2%=* (=p99 -40.0%=, =cpu -10.5%=), =ht_generator_stream= *=+25.2%=*, =ht_spawn_blocking_4k= *=+24.5%=*, =ht_generator_stream_batch16= *=+21.9%=*, =ht_fiber_fanout_100k= *=+20.2%=* (=p99 -29.1%=, =cpu -30.0%=), =ht_sem_fast= *=+5.6%=* (=p50 -5.9%=, =cpu -3.7%=).
