@@ -1732,6 +1732,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         {"N_CORES": 3, "N_PCORES": 2, "N_MODS": 4},
         "m0",
     )
+    m66_qnt = instantiate_model(
+        tmp_dir,
+        "unified_bundle_exe_object_sharing",
+        {"N_MODS": 2, "N_EXES": 2},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -2033,6 +2039,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugNativeExceedsCoreCap",
             "initBugSkipWatermarkGcOom",
         ]),
+        (m66_qnt, "M66_unified_bundle_exe_object_sharing[tlc,m=2,e=2]", [
+            "initBugPrepareLinkSkipsCJobDep",
+            "initBugLinkExeSkipsObjJobDep",
+            "initBugReuseIgnoresFlagOrStatic",
+            "initBugReuseIgnoresHeaderEdit",
+            "initBugPreloadRefMismatch",
+            "initBugCleanupDeletesSharedStage",
+            "initBugStaleExecutorHandle",
+            "initBugExeAlwaysRecompilesMatchingStage",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -2137,6 +2153,14 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             {"N_CORES": 12, "N_PCORES": 8, "N_MODS": 8},
             f"M65_pipelined_three_stage_build_and_adaptive_gsc_pool[{sim.label},c=12,p=8,m=8,{m58_tag_k}]",
             160,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
+        (
+            "unified_bundle_exe_object_sharing",
+            {"N_MODS": 4, "N_EXES": 2},
+            f"M66_unified_bundle_exe_object_sharing[{sim.label},m=4,e=2,{m58_tag_k}]",
+            60,
             m58_samples,
             min(8, os.cpu_count() or 4),
         ),
@@ -2246,8 +2270,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 8 * max(1000000, args.samples)) // 1000
-            print(f"ALL_33_BUILD_TEST_MODELS_231_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 9 * max(1000000, args.samples)) // 1000
+            print(f"ALL_34_BUILD_TEST_MODELS_239_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

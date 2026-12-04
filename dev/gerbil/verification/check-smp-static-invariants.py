@@ -1436,6 +1436,52 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3az] missing required Model-65 3-stage pipeline / watermark-GC construct `{req}`"
                 )
 
+    # Rule 3ba: Model 66 (unified_bundle_exe_object_sharing.qnt) binding:
+    #   - gerbil/compiler/driver.ss:
+    #       1. Canonical `parse-cc-depfile`, `gsc-depfile-headers-fresh?`, `gsc-dynamic-obj-sig`,
+    #          and `'opt-sig-v2` signature binding `(cc-sig, link-opts, cc-cfg)`.
+    #       2. Per-executor `+active-dynamic-stage-jobs+` registry cleared via
+    #          `register-compile-executor-cleanup! clear-active-dynamic-stage-jobs!`.
+    #       3. `resolve-exe-shared-stage` enforcing `allow-shared-stage?` (non-static),
+    #          live executor identity check, `files-byte-equal?`, `gsc-depfile-headers-fresh?`,
+    #          and live-DAG chaining (`shared-c-deps` -> `prep-deps`, `shared-obj-deps` -> `link-deps`).
+    #   - std/make/cas.ss:
+    #       Single source of truth (Rule 4d): `cas-parse-cc-depfile` delegates to `parse-cc-depfile`.
+    #   - std/make.ss:
+    #       Track `rebuilt-bundle-any?` separately from `rebuilt-any?` so `exe:`-only builds do
+    #       not redundantly relink `libgerbil-bundle.o1`.
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (parse-cc-depfile",
+            "(def (gsc-depfile-headers-fresh?",
+            "(def (gsc-dynamic-obj-sig",
+            "'opt-sig-v2",
+            "(def +active-dynamic-stage-jobs+",
+            "(register-compile-executor-cleanup! clear-active-dynamic-stage-jobs!)",
+            "(def (resolve-exe-shared-stage",
+            "(append shared-c-deps",
+            "(append shared-obj-deps",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ba] missing required Model-66 unified bundle/exe object sharing construct `{req}`"
+                )
+    if rel_path == "std/make/cas.ss":
+        if "(parse-cc-depfile depfile primary-c)" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3ba] `cas-parse-cc-depfile` must delegate to canonical `parse-cc-depfile` (Rule 4d)"
+            )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def rebuilt-bundle-any? #f)",
+            "(unless (exe-spec? spec)",
+            "(or rebuilt-bundle-any?",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ba] missing required Model-66 non-redundant exe-only bundle relink guard `{req}`"
+                )
+
     return errors
 
 
