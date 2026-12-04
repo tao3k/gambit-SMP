@@ -1327,6 +1327,59 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3ax] `spec-fastpath-inspect` `exe:` branch must verify transitive runtime `static/*.scm` via `try-static-dependency-timestamp`"
             )
 
+    # Rule 3ay: Model 64 (cross_process_jobserver_and_shared_nothing_gxtest.qnt) binding:
+    #   - gerbil/compiler/base.ss: single canonical POSIX FIFO token-bucket jobserver
+    #     (`jobserver-active?`, `jobserver-try-acquire!`, `jobserver-release!`,
+    #     `jobserver-with-token`, `jobserver-with-root`, `create-fifo`, `GERBIL_JOBSERVER`)
+    #     wired into `open-compile-executor` (`wait-ready-or-closing?`, `try-next-job-into!`,
+    #     `(fx> index 0)` self-token guard, `unwind-protect` exact-once `jobserver-release!`).
+    #   - std/make/broker.ss: `phys-self-busy` + `jobserver-try-acquire!` / `jobserver-release!`
+    #     gating concurrent OS subprocesses in `broker-run-process`.
+    #   - std/make.ss: `jobserver-with-root` and `jobserver-with-token` in `build-worker`.
+    #   - tools/gxtest.ss: `jobserver-with-root` + `jobserver-with-token` in `run-isolated-tests`,
+    #     dynamic `GERBIL_BUILD_CORES` propagation when `jobserver-active?`, and high-core
+    #     (`(fx>= cores 3)`) shared-nothing `p1` persistent pool dispatch in `run-hybrid-tests`.
+    if rel_path == "gerbil/compiler/base.ss":
+        for req in (
+            "(def (jobserver-active?)",
+            "(def (jobserver-try-acquire!)",
+            "(def (jobserver-release!)",
+            "(def (jobserver-with-token",
+            "(def (jobserver-with-root",
+            "(create-fifo fifo-path)",
+            '"GERBIL_JOBSERVER"',
+            "(def (wait-ready-or-closing?)",
+            "(def (try-next-job-into!",
+            "(and (fx> index 0) (jobserver-active?))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ay] missing required Model-64 POSIX FIFO jobserver construct `{req}`"
+                )
+    if rel_path == "std/make/broker.ss":
+        for req in ("phys-self-busy", "jobserver-active?", "jobserver-try-acquire!", "jobserver-release!"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ay] missing required Model-64 broker jobserver construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in ("jobserver-with-root", "jobserver-with-token"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ay] missing required Model-64 make jobserver construct `{req}`"
+                )
+    if rel_path == "tools/gxtest.ss":
+        for req in (
+            "jobserver-with-root",
+            "jobserver-with-token",
+            "(if js-on? (max 1 cores) 1)",
+            "(if (and (fx>= cores 3) (fx> (length uncached) 2))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ay] missing required Model-64 jobserver / shared-nothing gxtest construct `{req}`"
+                )
+
     return errors
 
 
