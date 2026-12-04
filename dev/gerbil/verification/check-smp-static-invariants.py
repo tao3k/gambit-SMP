@@ -1259,6 +1259,74 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3aw] `compile-exe` must guard skipping `gxc-compile` with `current-make-exe-skip-gxc?`, not-FPO, not-force, and `file-exists?` on `static-path`"
             )
 
+    # Rule 3ax: Model 63 (ffi_depfile_cas_and_exe_fastpath.qnt) binding:
+    #   - gerbil/compiler/driver.ss: `gsc-compile-object` must emit `-MD -MF` when given
+    #     a `depfile`, and `compile-and-commit-obj` must pass `(string-append o ".d")`
+    #     into `compile-obj` and `obj-commit`.
+    #   - std/make/cas.ss: must distinguish real Gambit C-FFI forms (`cas-scm-has-c-ffi?`),
+    #     parse compiler depfiles fail-closed (`cas-parse-cc-depfile`), enforce anti-TOCTOU
+    #     `(<= h-mt o-mtime)` before C-FFI commit, and re-verify header existence + SHA-256
+    #     (`cas-file-sha256-memo`) on C-FFI lookup.
+    #   - std/make.ss: must bump `.make-fastpath.db` to `make-fastpath-db-v2`, enforce
+    #     `fastpath-stat-stable?` on BOTH `src-st` and `bin-st` in `fastpath-get-exe-deps/db`
+    #     and `fastpath-put-exe-deps/db!`, and verify transitive runtime `static/*.scm` via
+    #     `try-static-dependency-timestamp` inside `spec-fastpath-inspect`.
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            '["-MD" "-MF" depfile]',
+            '(string-append o ".d")',
+            "(obj-commit scm ref gsc-link-opts obj-cc-sig c o depf)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ax] missing required Model-63 `-MD -MF` depfile construct `{req}`"
+                )
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "(def (cas-scm-has-c-ffi?",
+            "(def (cas-parse-cc-depfile",
+            "gerbil-exe-ffi-deps-v1",
+            "gerbil-exe-ffi-obj-cas-v1",
+            "(<= h-mt o-mtime)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ax] missing required Model-63 depfile-bound C-FFI CAS construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "'make-fastpath-db-v2",
+            "(def (fastpath-get-exe-deps/db",
+            "(def (fastpath-put-exe-deps/db!",
+            "(def (try-static-dependency-timestamp",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ax] missing required Model-63 `exe:` fastpath construct `{req}`"
+                )
+        m_fp_get = re.search(
+            r"\(def \(fastpath-get-exe-deps/db(.*?)\(def \(fastpath-put-exe-deps/db!",
+            cleaned,
+            re.DOTALL,
+        )
+        if (
+            not m_fp_get
+            or "(fastpath-stat-stable? src-st now)" not in m_fp_get.group(1)
+            or "(fastpath-stat-stable? bin-st now)" not in m_fp_get.group(1)
+        ):
+            errors.append(
+                f"src/{rel_path}: [Rule 3ax] `fastpath-get-exe-deps/db` must enforce `fastpath-stat-stable?` on both `src-st` and `bin-st`"
+            )
+        m_fp_ins = re.search(
+            r"\(fastpath-get-exe-deps/db fp-db file exe-bin\)(.*?)\(def \(spec-fastpath-fresh\?",
+            cleaned,
+            re.DOTALL,
+        )
+        if not m_fp_ins or "try-static-dependency-timestamp" not in m_fp_ins.group(1):
+            errors.append(
+                f"src/{rel_path}: [Rule 3ax] `spec-fastpath-inspect` `exe:` branch must verify transitive runtime `static/*.scm` via `try-static-dependency-timestamp`"
+            )
+
     return errors
 
 
