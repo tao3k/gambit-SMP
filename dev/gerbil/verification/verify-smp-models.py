@@ -1751,6 +1751,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         },
         "m0",
     )
+    m68_qnt = instantiate_model(
+        tmp_dir,
+        "relative_ssi_resolution_and_lpt_workq",
+        {"N_MODS": 4, "N_WORKERS": 2},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -2076,6 +2082,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugWarmReusePollutedWorker",
             "initBugCyclicPreWaitDeadlock",
         ]),
+        (m68_qnt, "M68_relative_ssi_resolution_and_lpt_workq[tlc,m=4,w=2]", [
+            "initBugNoSsiRedirect",
+            "initBugIgnoreStaleSsi",
+            "initBugDivergentExportRes",
+            "initBugRedirectNonCompiling",
+            "initBugAcceptStaleHiddenInclude",
+            "initBugFifoInsteadOfLpt",
+            "initBugDropReadyItem",
+            "initBugCloseNoWake",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -2202,6 +2218,14 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
                 "MAX_JOBS_PER_WORKER": 3,
             },
             f"M67_bounded_stage0_and_pressure_admission[{sim.label},c=12,w=5,m=5,len=60,{m58_tag_k}]",
+            60,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
+        (
+            "relative_ssi_resolution_and_lpt_workq",
+            {"N_MODS": 8, "N_WORKERS": 4},
+            f"M68_relative_ssi_resolution_and_lpt_workq[{sim.label},m=8,w=4,len=60,{m58_tag_k}]",
             60,
             m58_samples,
             min(8, os.cpu_count() or 4),

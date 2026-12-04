@@ -1535,6 +1535,43 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3bb] missing required Model-67 bounded-heap Stage-0 worker pool construct `{req}`"
                 )
 
+    # Rule 3bc: Model 68 (relative_ssi_resolution_and_lpt_workq.qnt) binding:
+    #   - gerbil/expander/module.ss:
+    #       1. `core-resolve-imported-module-path` resolves packaged relative string
+    #          imports to fresh `.ssi` interfaces only when `(current-expander-compiling?)`
+    #          is true and `(not (file-newer? norm-src resolved))`.
+    #       2. All three dependency resolution sites (`prelude:`, `import`, `export (import: ...)`)
+    #          use `core-resolve-imported-module-path` consistently (`inv_ImportExportIdentityConsistent`).
+    #   - std/make.ss:
+    #       Critical-Path LPT priority ready-queue (`make-priority-workq`, `workq-put!`,
+    #       `workq-get!`, `workq-close!`, `compute-critical-path-weights`).
+    if rel_path == "gerbil/expander/module.ss":
+        for req in (
+            "(def (core-resolve-imported-module-path",
+            "(current-expander-compiling?)",
+            "(not (file-newer? norm-src resolved))",
+            "(core-resolve-imported-module-path pre path)",
+            "(core-resolve-imported-module-path hd (stx-source stx))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bc] missing required Model-68 relative `.ssi` resolution construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (make-priority-workq)",
+            "(def (workq-put!",
+            "(def (workq-get!",
+            "(def (workq-close!",
+            "(def (compute-critical-path-weights",
+            "(workq-put! workq (hash-ref cp-weights id 0)",
+            "(workq-close! workq)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bc] missing required Model-68 LPT priority ready-queue construct `{req}`"
+                )
+
     return errors
 
 
