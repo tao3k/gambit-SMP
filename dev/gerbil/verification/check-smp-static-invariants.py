@@ -1199,6 +1199,66 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3av] forbidden `:std/crypto/digest` import (must delegate SHA-256 to canonical `cas-sha256-bytes`)"
             )
 
+    # Rule 3aw: Model 62 (exe_transitive_static_freshness_and_skip_gxc.qnt) binding:
+    #   - std/make.ss must define `exe-spec?`, `current-make-exe-skip-gxc?`,
+    #     `exe-transitive-runtime-deps` (delegating to native `gxc#find-runtime-module-deps`),
+    #     and `static-library-timestamp/load-path` (delegating to native `gxc#static-module-name`).
+    #   - `invalidate-dependency-timestamp!` must invalidate BOTH `dep-timestamps` AND
+    #     `static-dep-timestamps` before posting completion.
+    #   - `spec-freshness-outputs` must use `binary-path` for exe specs (Ninja restat
+    #     semantics so `skip-gxc?` / early-cutoff preserve 0-edit NO-OP).
+    #   - `compile-exe` must gate skipping `(gxc-compile mod gsc-opts settings #f)` on
+    #     `current-make-exe-skip-gxc?`, `(not (settings-full-program-optimization settings))`,
+    #     `(not (settings-force settings))`, and `(file-exists? (static-path mod settings))`.
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (exe-spec? spec)",
+            "(def current-make-exe-skip-gxc? (make-parameter #f))",
+            "gxc#find-runtime-module-deps",
+            "gxc#static-module-name",
+            "(def (static-library-timestamp/load-path",
+            "static-dep-timestamps",
+            "static-dependency-timestamp",
+            "exe-transitive-runtime-deps",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3aw] missing required Model-62 transitive exe freshness / skip-gxc construct `{req}`"
+                )
+        m_inv = re.search(
+            r"\(def \(invalidate-dependency-timestamp! mod-id\)(.*?)\(def \(dependency-timestamp",
+            cleaned,
+            re.DOTALL,
+        )
+        if not m_inv or "static-dep-timestamps" not in m_inv.group(1):
+            errors.append(
+                f"src/{rel_path}: [Rule 3aw] `invalidate-dependency-timestamp!` must invalidate `static-dep-timestamps` before posting completion"
+            )
+        m_fresh = re.search(
+            r"\(def \(spec-freshness-outputs spec settings\)(.*?)\(def current-make-exe-cas-state",
+            cleaned,
+            re.DOTALL,
+        )
+        if not m_fresh or "binary-path modf opts settings" not in m_fresh.group(1):
+            errors.append(
+                f"src/{rel_path}: [Rule 3aw] `spec-freshness-outputs` must compare executable freshness against `binary-path`"
+            )
+        m_cexe = re.search(
+            r"\(unless\s+\(and\b(.*?)\(gxc-compile\s+mod\s+gsc-opts\s+settings\s+#f\)\)",
+            cleaned,
+            re.DOTALL,
+        )
+        if (
+            not m_cexe
+            or "(current-make-exe-skip-gxc?)" not in m_cexe.group(1)
+            or "(not (settings-full-program-optimization settings))" not in m_cexe.group(1)
+            or "(not (settings-force settings))" not in m_cexe.group(1)
+            or "(file-exists? (static-path mod settings))" not in m_cexe.group(1)
+        ):
+            errors.append(
+                f"src/{rel_path}: [Rule 3aw] `compile-exe` must guard skipping `gxc-compile` with `current-make-exe-skip-gxc?`, not-FPO, not-force, and `file-exists?` on `static-path`"
+            )
+
     return errors
 
 

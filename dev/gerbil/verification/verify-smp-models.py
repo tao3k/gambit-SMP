@@ -1706,6 +1706,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         {"N_WORKERS": 2, "N_MODS": 2},
         "m0",
     )
+    m62_qnt = instantiate_model(
+        tmp_dir,
+        "exe_transitive_static_freshness_and_skip_gxc",
+        {"N_WORKERS": 2, "N_DEPTH": 3},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -1967,6 +1973,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugLinkCleanupEnoentOnHit",
             "initBugVfsReintroducesStdIo",
         ]),
+        (m62_qnt, "M62_exe_transitive_static_freshness_and_skip_gxc[tlc,w=2,d=3]", [
+            "initBugExeChecksDirectImportsOnly",
+            "initBugExeChecksSsiOnlyNotStaticScm",
+            "initBugExeRacesBeforeTransitiveDone",
+            "initBugStaleStaticDepTsCache",
+            "initBugSkipGxcWhenMainEdited",
+            "initBugSkipGxcWhenDirectIfaceChanged",
+            "initBugSkipGxcUnderFpoOrForce",
+            "initBugUnnecessaryNoOpRelink",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -2038,6 +2054,14 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "merkle_link_info_cas_and_zero_io_make_stack",
             {"N_WORKERS": 12, "N_MODS": 6},
             f"M61_merkle_link_info_cas[{sim.label},w=12,m=6,{m58_tag_k}]",
+            160,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
+        (
+            "exe_transitive_static_freshness_and_skip_gxc",
+            {"N_WORKERS": 12, "N_DEPTH": 6},
+            f"M62_exe_transitive_static_freshness[{sim.label},w=12,d=6,{m58_tag_k}]",
             160,
             m58_samples,
             min(8, os.cpu_count() or 4),
@@ -2148,8 +2172,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 4 * max(1000000, args.samples)) // 1000
-            print(f"ALL_29_BUILD_TEST_MODELS_199_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 5 * max(1000000, args.samples)) // 1000
+            print(f"ALL_30_BUILD_TEST_MODELS_207_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
