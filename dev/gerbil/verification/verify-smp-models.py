@@ -1738,6 +1738,19 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         {"N_MODS": 2, "N_EXES": 2},
         "m0",
     )
+    m67_qnt = instantiate_model(
+        tmp_dir,
+        "bounded_stage0_and_pressure_admission",
+        {
+            "N_CORES": 3,
+            "N_STAGE0_CAP": 2,
+            "N_MODS": 4,
+            "RAM_BUDGET": 6,
+            "WORKER_HEAP_CAP": 4,
+            "MAX_JOBS_PER_WORKER": 2,
+        },
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -2049,6 +2062,20 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugStaleExecutorHandle",
             "initBugExeAlwaysRecompilesMatchingStage",
         ]),
+        (m67_qnt, "M67_bounded_stage0_and_pressure_admission[tlc,c=3,w=2,m=4]", [
+            "initBugInProcessAstLeak",
+            "initBugNoWorkerRecycle",
+            "initBugIgnoreAimdCap",
+            "initBugIgnoreMemBudget",
+            "initBugTokenLeakOnCrash",
+            "initBugCompileStaleHiddenDep",
+            "initBugOverflowLeaksSlot",
+            "initBugNoShutdownBeforeLink",
+            "initBugCpuLoadSelfStarvation",
+            "initBugStage0StarvesNativeQueue",
+            "initBugWarmReusePollutedWorker",
+            "initBugCyclicPreWaitDeadlock",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -2164,6 +2191,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             m58_samples,
             min(8, os.cpu_count() or 4),
         ),
+        (
+            "bounded_stage0_and_pressure_admission",
+            {
+                "N_CORES": 12,
+                "N_STAGE0_CAP": 5,
+                "N_MODS": 5,
+                "RAM_BUDGET": 14,
+                "WORKER_HEAP_CAP": 5,
+                "MAX_JOBS_PER_WORKER": 3,
+            },
+            f"M67_bounded_stage0_and_pressure_admission[{sim.label},c=12,w=5,m=5,len=60,{m58_tag_k}]",
+            60,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
     ]
 
     def _run_sim_item(spec):
@@ -2270,8 +2312,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 9 * max(1000000, args.samples)) // 1000
-            print(f"ALL_34_BUILD_TEST_MODELS_239_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 10 * max(1000000, args.samples)) // 1000
+            print(f"ALL_35_BUILD_TEST_MODELS_248_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

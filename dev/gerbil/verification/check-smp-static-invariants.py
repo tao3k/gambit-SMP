@@ -1350,7 +1350,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             '"GERBIL_JOBSERVER"',
             "(def (wait-ready-or-closing?)",
             "(def (try-next-job-into!",
-            "(and (fx> index 0) (jobserver-active?))",
+            "(and js-on? (not (jobserver-try-acquire!)))",
         ):
             if req not in cleaned:
                 errors.append(
@@ -1480,6 +1480,59 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ba] missing required Model-66 non-redundant exe-only bundle relink guard `{req}`"
+                )
+
+    # Rule 3bb: Model 67 (bounded_stage0_and_pressure_admission.qnt) binding:
+    #   - gerbil/compiler/base.ss:
+    #       1. Native OS pressure telemetry (`sample-host-pressure!`), closed-loop AIMD
+    #          (`admission-aimd-update-locked!`), memory-weighted admission
+    #          (`compile-job-est-mem-mb`, `admission-try-acquire!`, `admission-release!`,
+    #          `admission-with-slot`) with slot-0 forward-progress floor.
+    #       2. Single canonical delegation (Rule 4d): `jobserver-with-token` delegates to
+    #          `admission-with-slot` and `compile-executor` uses `admission-try-acquire!`
+    #          with `peek-ready-mem-mb`.
+    #   - std/make.ss:
+    #       1. Process-isolated bounded-heap Stage-0 worker pool (`make-stage0-worker-pool`,
+    #          `+stage0-worker-loop-expr+`, `+stage0-worker-max-jobs+`, `stage0-compile-spec!`),
+    #          pinned via `env-with-worker-gambopt`, delegating native handoff via
+    #          `current-compilation-output` + `gsc-submit-dynamic-file-jobs!`.
+    #       2. Guaranteed Stage-0 pool teardown in `unwind-protect` before native tail drain.
+    if rel_path == "gerbil/compiler/base.ss":
+        for req in (
+            "(def (sample-host-pressure!",
+            "(def (admission-aimd-update-locked!",
+            "(cpu-load-floor (fxmax 1 (fxmin cap (fxquotient (fx* cap 2) 3))))",
+            "(fxmax cpu-load-floor (fxquotient cur-eff 2))",
+            "(def (admission-try-acquire!",
+            "(def (admission-release!",
+            "(def (admission-with-slot",
+            "(def (compile-job-est-mem-mb",
+            "(def (compile-executor-pending-count)",
+            "(admission-with-slot slot-index (available-build-cores) mem-mb thunk)",
+            "(admission-try-acquire! index cap (peek-ready-mem-mb))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bb] missing required Model-67 closed-loop AIMD/memory admission construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def +stage0-worker-max-jobs+",
+            "(def +stage0-worker-loop-expr+",
+            "(def (make-stage0-worker-pool",
+            "(def (stage0-acquire-elastic-slot!)",
+            "(compile-executor-pending-count)",
+            "(def (stage0-compile-spec-once!",
+            "(env-with-worker-gambopt #f #f cap-kb)",
+            "(core-read-module file)",
+            "(def (prune-active-pre-deps-cycles!",
+            "(core-invalidate-module! srcpath)",
+            "(gsc-submit-dynamic-file-jobs!",
+            "((vector-ref pool 1))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bb] missing required Model-67 bounded-heap Stage-0 worker pool construct `{req}`"
                 )
 
     return errors
@@ -1983,18 +2036,19 @@ def check_build_freshness(build_lib: Path) -> list[str]:
 
     if std_root.is_dir():
         bundle = build_lib / "libgerbil-std.o1"
+        bundle0 = build_lib / "libgerbil-std0.o1"
         if bundle.is_file():
             bundle_mtime = bundle.stat().st_mtime
+            bundle0_mtime = max(bundle_mtime, bundle0.stat().st_mtime) if bundle0.is_file() else bundle_mtime
             stale_bundle: list[str] = []
             for dp, _, files in os.walk(std_root):
                 for fname in files:
-                    # Compiled phase units (`*~0.scm`, `*~1.scm`, ...) must never be
-                    # newer than libgerbil-std.o1; pure manifest loader `<mod>.scm`
-                    # files are content-checked via `.link-sig` and advance mtime as
-                    # Ninja restat freshness markers under Model 32 runtime cutoff.
+                    # Compiled phase units (`*~0.scm` in libgerbil-std0.o1 or libgerbil-std.o1;
+                    # `*~1.scm`+ in libgerbil-std.o1) must never be newer than their bundle.
                     if fname.endswith(".scm") and "~" in fname:
                         scm = os.path.join(dp, fname)
-                        if os.path.getmtime(scm) > bundle_mtime + 0.5:
+                        target_mtime = bundle0_mtime if fname.endswith("~0.scm") else bundle_mtime
+                        if os.path.getmtime(scm) > target_mtime + 0.5:
                             stale_bundle.append(os.path.relpath(scm, std_root))
             if stale_bundle:
                 errors.append(

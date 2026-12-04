@@ -229,4 +229,92 @@ theorem c12_burst_delta_contraction_core_invariant
     after - base = 0 ∧ peak - base > 0 := by
   omega
 
+/- ==========================================================================
+   7. max_heap GC-Thrashing Livelock Circuit Breaker (Fail-Fast Recoverable Overflow)
+   ========================================================================== -/
+
+/-- Minimum proportional survival headroom (`usableMaxWords / 16 = 6.25%`)
+    required after a full collection pinned against `max_heap`. -/
+def thrashHeadroomWords (usableMaxWords : Nat) : Nat :=
+  usableMaxWords / 16
+
+/-- State transition of the `max_heap` GC-thrashing circuit breaker in `resize_heap`:
+    - Unbounded (`maxHeapBounded = false`): never fires, resets streak to 0.
+    - Minor GC (`isFullGc = false`): preserves existing streak without firing
+      (prevents intermediate Minor GCs from resetting an active thrash streak).
+    - Full GC (`!is_minor || major_action == REMARK`): when pinned at `upper_bound`
+      with `thrashHeadroom > overflowReserve` and `freeSpace < thrashHeadroom`,
+      advances `streak`; on the 4th consecutive saturated full GC (`streak + 1 >= 4`),
+      raises recoverable `overflow = true` and resets streak to 0. -/
+def maxHeapThrashStep
+    (maxHeapBounded isFullGc pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat) : Nat × Bool :=
+  if !maxHeapBounded then
+    (0, false)
+  else if !isFullGc then
+    (streak, false)
+  else if pinnedAtCap && thrashHeadroom > overflowReserve && freeSpace < thrashHeadroom then
+    let nextStreak := streak + 1
+    if nextStreak ≥ 4 then (0, true) else (nextStreak, false)
+  else
+    (0, false)
+
+theorem thrash_unbounded_never_triggers
+    (isFullGc pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat) :
+    maxHeapThrashStep false isFullGc pinnedAtCap freeSpace thrashHeadroom overflowReserve streak =
+      (0, false) := by
+  simp [maxHeapThrashStep]
+
+theorem thrash_minor_gc_preserves_streak
+    (pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat) :
+    maxHeapThrashStep true false pinnedAtCap freeSpace thrashHeadroom overflowReserve streak =
+      (streak, false) := by
+  simp [maxHeapThrashStep]
+
+theorem thrash_small_heap_preserves_legacy_reserve
+    (pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat)
+    (hSmall : thrashHeadroom ≤ overflowReserve) :
+    maxHeapThrashStep true true pinnedAtCap freeSpace thrashHeadroom overflowReserve streak =
+      (0, false) := by
+  unfold maxHeapThrashStep
+  have hGt : (thrashHeadroom > overflowReserve) = false := by
+    simp [Nat.not_lt.mpr hSmall]
+  simp [hGt]
+
+theorem thrash_reclaimed_resets_streak
+    (pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat)
+    (hFree : freeSpace ≥ thrashHeadroom) :
+    maxHeapThrashStep true true pinnedAtCap freeSpace thrashHeadroom overflowReserve streak =
+      (0, false) := by
+  unfold maxHeapThrashStep
+  have hLt : (freeSpace < thrashHeadroom) = false := by
+    simp [Nat.not_lt.mpr hFree]
+  simp [hLt]
+
+theorem thrash_transient_spike_no_false_overflow
+    (pinnedAtCap : Bool)
+    (freeSpace thrashHeadroom overflowReserve streak : Nat)
+    (hTransient : streak < 3) :
+    (maxHeapThrashStep true true pinnedAtCap freeSpace thrashHeadroom overflowReserve streak).2 =
+      false := by
+  unfold maxHeapThrashStep
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  split
+  · have hNot4 : ¬ (streak + 1 ≥ 4) := by omega
+    simp [hNot4]
+  · rfl
+
+theorem thrash_bounded_termination_at_4_full_gcs
+    (freeSpace thrashHeadroom overflowReserve : Nat)
+    (hLarge : thrashHeadroom > overflowReserve)
+    (hLow : freeSpace < thrashHeadroom) :
+    maxHeapThrashStep true true true freeSpace thrashHeadroom overflowReserve 3 =
+      (0, true) := by
+  unfold maxHeapThrashStep
+  simp [hLarge, hLow]
+
 end GambitAdaptiveHeapScaling

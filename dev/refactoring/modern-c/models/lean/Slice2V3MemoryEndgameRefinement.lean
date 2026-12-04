@@ -160,4 +160,58 @@ theorem slab_munmap_only_when_empty_preserves_invariant (c : SlabChunkState)
     simp [slabMunmapEmpty]
     omega
 
+/- ==========================================================================
+   5. P2-4: max_heap-Bounded Concurrent Major GC Trigger Pacing
+      (Preempting the STW-Copying Cliff Under Explicit -:h<N>)
+   ========================================================================== -/
+
+/-- Under `capSecs > 0`, cap the adaptive Major GC trigger at `capSecs - runway`
+    (while always preserving the `mcnt + 8` anti-busy-loop floor) so Concurrent
+    SATB Immix Major GC starts and sweeps dead mature sections in-place BEFORE
+    `nb_msections_mature_` collides with `capSecs` and aborts into STW copying. -/
+def cappedMajorTrigger (mcnt effPct capSecs runway : Nat) : Nat :=
+  let raw := adaptiveMajorTrigger mcnt effPct
+  if capSecs > runway then
+    let capTrig := Nat.max (mcnt + 8) (capSecs - runway)
+    Nat.min raw capTrig
+  else
+    raw
+
+theorem capped_major_trigger_always_has_floor
+    (mcnt effPct capSecs runway : Nat) :
+    cappedMajorTrigger mcnt effPct capSecs runway ≥ mcnt + 8 := by
+  unfold cappedMajorTrigger
+  have hRaw := adaptive_major_trigger_always_has_floor mcnt effPct
+  split
+  · exact Nat.le_min.mpr ⟨hRaw, Nat.le_max_left _ _⟩
+  · exact hRaw
+
+theorem capped_major_trigger_preempts_max_heap_cliff
+    (mcnt effPct capSecs runway : Nat)
+    (hRun : runway > 0) (hCap : capSecs > runway)
+    (hRoom : mcnt + 8 ≤ capSecs - runway) :
+    cappedMajorTrigger mcnt effPct capSecs runway ≤ capSecs - runway ∧
+    cappedMajorTrigger mcnt effPct capSecs runway < capSecs := by
+  unfold cappedMajorTrigger
+  simp only [hCap, ↓reduceIte]
+  have hMax : Nat.max (mcnt + 8) (capSecs - runway) = capSecs - runway :=
+    Nat.max_eq_right hRoom
+  rw [hMax]
+  have hLe : Nat.min (adaptiveMajorTrigger mcnt effPct) (capSecs - runway) ≤ capSecs - runway :=
+    Nat.min_le_right _ _
+  exact ⟨hLe, by omega⟩
+
+theorem capped_major_trigger_unbounded_unchanged
+    (mcnt effPct runway : Nat) :
+    cappedMajorTrigger mcnt effPct 0 runway = adaptiveMajorTrigger mcnt effPct := by
+  unfold cappedMajorTrigger
+  have hNot : ¬ (0 > runway) := by omega
+  simp [hNot]
+
+theorem capped_major_trigger_4096_concrete :
+    adaptiveMajorTrigger 2200 50 = 4400 ∧
+    cappedMajorTrigger 2200 50 4096 512 = 3584 ∧
+    3584 < 4096 := by
+  native_decide
+
 end GambitSlice2V3Endgame

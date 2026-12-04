@@ -271,5 +271,63 @@ int main(void) {
   if (msg_available && cv_waiters) {
     assert(sender_signaled);
   }
+
+  /* 6. max_heap-bounded Concurrent Major GC trigger & GC-thrashing circuit breaker
+   *    (exact 64-bit unsigned-overflow-free arithmetic across 2 MiB .. UINT64_MAX). */
+  {
+    static const uint64_t mh_table[6] = {
+      0ull, 2ull << 20, 32ull << 20, 256ull << 20, 4096ull << 20, 65536ull << 20
+    };
+    int mh_i, mcnt_i, st_i;
+    __CPROVER_assume(mh_i >= 0 && mh_i < 6);
+    __CPROVER_assume(mcnt_i >= 0 && mcnt_i < 4);
+    __CPROVER_assume(st_i >= 0 && st_i <= 3);
+    uint64_t mh = mh_table[mh_i];
+    uint64_t cap_secs = (mh >> 3) / 131072ull; /* words / ___MSECTION_SIZE */
+    uint64_t mcnt_vals[4] = { 0ull, 64ull, 2200ull, (cap_secs > 1024ull ? cap_secs - 600ull : 16ull) };
+    uint64_t mcnt = mcnt_vals[mcnt_i];
+    uint64_t runway = cap_secs >> 3; /* cap_secs / 8 */
+    uint64_t min_runway = 2ull * 8ull + 16ull;
+    if (runway < min_runway) runway = min_runway;
+    uint64_t raw_trig = (mcnt == 0ull) ? 8ull : (mcnt * 2ull);
+    if (raw_trig < mcnt + 8ull) raw_trig = mcnt + 8ull;
+    uint64_t capped_trig = raw_trig;
+    if (mh > 0ull && cap_secs > runway) {
+      uint64_t limit = cap_secs - runway;
+      if (limit < mcnt + 8ull) limit = mcnt + 8ull;
+      if (capped_trig > limit) capped_trig = limit;
+    }
+    assert(capped_trig >= mcnt + 8ull);
+    if (mh > 0ull && cap_secs > runway && mcnt + 8ull <= cap_secs - runway) {
+      assert(capped_trig <= cap_secs - runway);
+      assert(capped_trig < cap_secs);
+    }
+
+    /* Thrash circuit breaker: usable_max_words >> 4 (6.25% headroom) */
+    uint64_t usable_words = (cap_secs > 1ull) ? ((cap_secs - 1ull) * (131072ull - 2ull * 9220ull)) : 0ull;
+    uint64_t thrash_headroom = usable_words >> 4;
+    uint64_t ovf_reserve = 270344ull; /* ___DEFAULT_NORMAL_OVERFLOW_RESERVE */
+    int streak = st_i;
+    int overflow_fired = 0;
+    if (mh > 0ull && thrash_headroom > ovf_reserve) {
+      /* Saturated full GC with free_space = ovf_reserve < thrash_headroom */
+      uint64_t free_space = ovf_reserve;
+      if (free_space < thrash_headroom) {
+        streak++;
+        if (streak >= 4) {
+          streak = 0;
+          overflow_fired = 1;
+        }
+      }
+      if (st_i == 3) {
+        assert(overflow_fired == 1 && streak == 0);
+      } else {
+        assert(overflow_fired == 0 && streak == st_i + 1);
+      }
+    } else {
+      /* Unbounded or small max_heap (<= 32 MiB): legacy overflow_reserve unchanged */
+      assert(overflow_fired == 0);
+    }
+  }
   return 0;
 }

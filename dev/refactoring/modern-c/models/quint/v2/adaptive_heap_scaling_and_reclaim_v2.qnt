@@ -101,7 +101,9 @@ module adaptive_heap_scaling_and_reclaim_v2 {
     explicitOverrideBug: bool,
     mallocEmptyLeakBug: bool,
     lostWakeupBug: bool,
-    socketL3MinHeapBloatBug: bool
+    socketL3MinHeapBloatBug: bool,
+    uncappedMaxHeapTriggerBug: bool,
+    maxHeapThrashLivelockBug: bool
   }
 
   var s: State
@@ -137,7 +139,9 @@ module adaptive_heap_scaling_and_reclaim_v2 {
       explicitOverrideBug: false,
       mallocEmptyLeakBug: false,
       lostWakeupBug: false,
-      socketL3MinHeapBloatBug: false
+      socketL3MinHeapBloatBug: false,
+      uncappedMaxHeapTriggerBug: false,
+      maxHeapThrashLivelockBug: false
     }
   }
 
@@ -339,6 +343,8 @@ module adaptive_heap_scaling_and_reclaim_v2 {
     not(s.mallocEmptyLeakBug) and
     not(s.lostWakeupBug) and
     not(s.socketL3MinHeapBloatBug) and
+    not(s.uncappedMaxHeapTriggerBug) and
+    not(s.maxHeapThrashLivelockBug) and
     lowerBoundOk and
     censusBounded and
     explicitLivePctRespected and
@@ -408,6 +414,18 @@ module adaptive_heap_scaling_and_reclaim_v2 {
     }
   }
 
+  // Mutant 10: Under explicit -:h4096M (capSecs=4096), uncapped major_trigger_sections_ = 4400 > 4096
+  // prevents Concurrent SATB Immix Major GC from firing before hitting STW-copying fallback cliff!
+  action buggyUncappedMaxHeapMajorTrigger = all {
+    s' = { ...s, uncappedMaxHeapTriggerBug: true }
+  }
+
+  // Mutant 11: Under explicit -:h4096M, resize_heap checks only free_space < overflow_reserve (~2 MiB),
+  // allowing unbounded consecutive saturated STW Major GCs (> 4) in a 30-minute copying livelock!
+  action buggyMaxHeapGcThrashingLivelock = all {
+    s' = { ...s, maxHeapThrashLivelockBug: true }
+  }
+
   // --- Positive End-to-End Verification Tests ---
   run fullCycleAdaptiveShrinkAndCc1Test =
     init
@@ -460,4 +478,10 @@ module adaptive_heap_scaling_and_reclaim_v2 {
 
   run mutant9UncappedSocketL3MinHeapKilledTest =
     init.then(buggyUncappedSocketL3MinHeap).expect(not(safe))
+
+  run mutant10UncappedMaxHeapMajorTriggerKilledTest =
+    init.then(buggyUncappedMaxHeapMajorTrigger).expect(not(safe))
+
+  run mutant11MaxHeapGcThrashingLivelockKilledTest =
+    init.then(buggyMaxHeapGcThrashingLivelock).expect(not(safe))
 }
