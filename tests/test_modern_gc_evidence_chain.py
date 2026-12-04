@@ -5266,7 +5266,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 63. Wave 59:", blueprint)
         self.assertIn("Root Cause 37 (Wave 59 — Completed)", progress)
-        self.assertIn("Root Cause 38 (Wave 60+", progress)
+        self.assertIn("Root Cause 38 (Wave 60", progress)
 
         # Section 16 helpers in conc_primitives.h
         for sym in (
@@ -5460,7 +5460,193 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(w59["runtimeTsanQualification"]["t6P4PassedFirstTry"])
         self.assertEqual(w59["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
         self.assertEqual(w59["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 130)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 130)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave60_adaptive_barrier_spin_restrict_gc_copy_and_gsc_backends_modularization(self) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        sync_ops = (ROOT / "vendor/gambit/lib/_setup/sync-ops.inc").read_text()
+        coll_rnd = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        obj_scan = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+
+        self.assertIn("* 64. Wave 60:", blueprint)
+        self.assertIn("Root Cause 38 (Wave 60 — Completed)", progress)
+        self.assertIn("Root Cause 39 (Wave 61+", progress)
+
+        # Section 17 helpers in conc_primitives.h
+        for sym in (
+            "___CONC_RESTRICT",
+            "___conc_sync_spin_budget",
+            "___conc_barrier_adapt_on_park",
+            "___conc_barrier_recover_on_clean",
+            "___conc_gc_copy_prefetch_valid",
+            "___conc_scan_span_prefetch_valid",
+            "___conc_ws_retry_max_attempts_adaptive",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        # P1: live preemption-aware STW barrier & GC tail-wait spin budgets + outlined park cold path
+        for sym in (
+            "___conc_sync_spin_budget(",
+            "___conc_barrier_adapt_on_park(",
+            "___conc_barrier_recover_on_clean(",
+            "barrier_noop_park_cold",
+        ):
+            self.assertIn(sym, sync_ops)
+        self.assertIn("___conc_sync_spin_budget(2048u, 256u, np, host_cpus, yield_thr)", coll_rnd)
+
+        # P2: restricted-alias double-ldp copy + zero-spill large copy + span prefetch + TSan DRF fix
+        self.assertIn("gc_copy_quads_prefetch_large", copy_res)
+        self.assertIn("___CONC_RESTRICT dst", copy_res)
+        self.assertIn("___conc_gc_copy_prefetch_valid(", copy_res)
+        self.assertIn("___conc_scan_span_prefetch_valid(", obj_scan)
+        self.assertIn("___WORD_LOAD_RELAXED(&base[___STILL_MARK])", obj_scan)
+
+        # P3A: preemption-aware ws_steal_retry_slow
+        self.assertIn("___conc_ws_retry_max_attempts_adaptive(", conc_scm)
+
+        # P4: lossless 0-byte-diff 5-module native-compiler split
+        for mk_sym in (
+            "HOST_SOURCES =",
+            "ASM_SOURCES =",
+            "T_CPU_BACKEND_ARM_SOURCES =",
+            "T_CPU_BACKEND_RISCV_SOURCES =",
+            "RISCV_SOURCES =",
+            "_host.c: $(HOST_SOURCES)",
+            "_asm.c: $(ASM_SOURCES)",
+            "_t-cpu-backend-arm.c: $(T_CPU_BACKEND_ARM_SOURCES)",
+            "_t-cpu-backend-riscv.c: $(T_CPU_BACKEND_RISCV_SOURCES)",
+            "_riscv.c: $(RISCV_SOURCES)",
+        ):
+            self.assertIn(mk_sym, gsc_mk)
+
+        def check_split(subdir: str, frags: tuple[str, ...], expected_total: int) -> None:
+            orch = (ROOT / "vendor/gambit/gsc" / f"{subdir}.scm").read_text()
+            frag_lines = 0
+            for frag in frags:
+                self.assertIn(f'(include "{subdir}/{frag}")', orch)
+                fp = ROOT / "vendor/gambit/gsc" / subdir / frag
+                self.assertTrue(fp.is_file())
+                frag_lines += len(fp.read_text().splitlines())
+            pre_lines = len([ln for ln in orch.splitlines() if f'(include "{subdir}/' not in ln])
+            self.assertEqual(pre_lines + frag_lines, expected_total)
+
+        check_split("_host", ("r4rs-compat-reference.scm", "keywords-and-symbols.scm", "chars-and-platform-ops.scm"), 1236)
+        check_split("_asm", ("code-block-and-listing.scm", "origins-and-fixups.scm", "assembly-and-u8vector.scm"), 897)
+        check_split("_t-cpu-backend-arm", ("target-and-moves.scm", "arith-and-logic-instrs.scm", "primitives-and-table.scm"), 877)
+        check_split("_t-cpu-backend-riscv", ("target-and-moves.scm", "arith-and-logic-instrs.scm", "primitives-and-table.scm"), 772)
+        check_split("_riscv", ("arch-operands-and-alu.scm", "jumps-and-branches.scm", "loads-stores-and-encoding.scm"), 747)
+
+        # P3B: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w60 = receipt["verificationResults"]["wave60AdaptiveBarrierSpinRestrictGcCopyAndGscBackendsModularization"]
+        lean_w60 = (ROOT / w60["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w60, re.M))
+        for thm in (
+            "sync_spin_budget_quiet_dedicated",
+            "sync_spin_budget_oversub_returns_lo",
+            "sync_spin_budget_heavy_preemption_returns_lo",
+            "sync_spin_budget_zero_host_cpus_safe",
+            "sync_spin_budget_in_bounds",
+            "sync_spin_budget_monotone_in_yield_thr",
+            "sync_spin_budget_concrete_8x_reduction",
+            "sync_spin_budget_concrete_16x_msg_reduction",
+            "barrier_adapt_on_park_in_bounds",
+            "barrier_adapt_on_park_nonincreasing",
+            "barrier_adapt_on_park_short_wait_stable",
+            "barrier_adapt_on_park_three_step_drop",
+            "barrier_recover_on_clean_in_bounds",
+            "barrier_recover_on_clean_quiet_fixed_point",
+            "barrier_recover_on_clean_oversub_pinned",
+            "barrier_recover_on_clean_fourteen_steps_to_256",
+            "gc_copy_prefetch_in_bounds",
+            "gc_copy_quad_tail_exact",
+            "gc_copy_from_to_disjoint",
+            "ws_retry_adaptive_preserves_calm",
+            "ws_retry_adaptive_caps_preempted",
+            "host_and_asm_line_conservation",
+            "arm_and_riscv_backends_line_conservation",
+            "wave60_cumulative_modularized_lines",
+        ):
+            self.assertRegex(lean_w60, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w60 = (ROOT / w60["cbmcWave60DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w60)
+        for sym in (
+            "MUTANT_BARRIER_DROP_WAITER_BIT",
+            "MUTANT_SPIN_BUDGET_IGNORE_PREEMPT",
+            "MUTANT_BARRIER_ADAPT_DROP_FLOOR",
+            "MUTANT_BARRIER_RECOVER_EXCEED_MAX",
+            "MUTANT_GC_COPY_PREFETCH_OFF_BY_ONE",
+            "MUTANT_WS_RETRY_IGNORE_PREEMPT",
+        ):
+            self.assertIn(sym, cbmc_w60)
+            self.assertIn(sym, blueprint)
+
+        self.assertTrue(w60["zeroAbiBreak"])
+        self.assertEqual(w60["publicHeaderChurn"], 0)
+        self.assertEqual(w60["gscBootChurn"], 0)
+        self.assertEqual(w60["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w60["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w60["lean4UnboundedNProof"]["warningCount"], 0)
+        self.assertEqual(w60["lean4UnboundedNProof"]["theoremsProved"], 24)
+        self.assertEqual(w60["lean4UnboundedNProof"]["cumulativeLean4Files"], 42)
+        self.assertEqual(w60["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 954)
+        self.assertEqual(w60["cbmcWave60DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w60["cbmcWave60DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w60["cbmcWave60DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w60["cbmcWave60DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w60["cbmcWave60DirectIncludeProductionPso"]["cumulativeCbmcModels"], 54)
+        self.assertEqual(w60["cbmcWave60DirectIncludeProductionPso"]["backCompatWave45To59Passed"], 15)
+        self.assertEqual(w60["cbmcWave60PsoMutants"]["killed"], 6)
+
+        m = w60["adaptiveBarrierRestrictCopyAndWsRetry"]
+        self.assertEqual(m["barrierSyncNoopInsnsAfter"], 89)
+        self.assertEqual(m["barrierSyncNoopBlAfter"], 1)
+        self.assertEqual(m["barrierSyncNoopSpAfter"], 5)
+        self.assertEqual(m["barrierNoopParkColdInsns"], 62)
+        self.assertEqual(m["barrierSyncOpExSpAfter"], 87)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 863)
+        self.assertEqual(m["markCellsSlowSimdAfter"], 0)
+        self.assertEqual(m["markArraySlowInsnsAfter"], 960)
+        self.assertEqual(m["markArraySlowSpAfter"], 200)
+        self.assertEqual(m["markArraySlowSimdAfter"], 0)
+        self.assertEqual(m["gcCopyQuadsPrefetchLargeInsns"], 40)
+        self.assertEqual(m["gcCopyQuadsPrefetchLargeSp"], 0)
+        self.assertEqual(m["gcCopyQuadsPrefetchLargeBl"], 0)
+        self.assertEqual(m["scanCompleteHeapChunkSpAfter"], 138)
+        self.assertEqual(m["wsStealRetrySlowInsnsAfter"], 103)
+        self.assertEqual(m["wsStealRetrySlowSpAfter"], 0)
+
+        mod = w60["losslessGscFiveModuleModularization"]
+        self.assertEqual(mod["combinedAddedLines"], 4529)
+        self.assertEqual(mod["combinedDisasmLinesVerified"], 229386)
+        self.assertEqual(mod["allObjDisasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 161055)
+
+        self.assertEqual(w60["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 676)
+        self.assertEqual(w60["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 64)
+        self.assertEqual(w60["runtimeAsanUbsanQualification"]["passed"], 110)
+        self.assertEqual(w60["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w60["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w60["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w60["runtimeTsanQualification"]["rawPassed"], 109)
+        self.assertEqual(w60["runtimeTsanQualification"]["rawTotal"], 110)
+        self.assertEqual(w60["runtimeTsanQualification"]["wave31PostDrfFixRerunPassed"], 10)
+        self.assertEqual(w60["runtimeTsanQualification"]["wave31PostDrfFixRerunTotal"], 10)
+        self.assertEqual(w60["runtimeTsanQualification"]["postDrfFixTsanWarnings"], 0)
+        self.assertTrue(w60["runtimeTsanQualification"]["t6P4PassedFirstTry"])
+        self.assertTrue(w60["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w60["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 132)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
