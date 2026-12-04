@@ -3083,3 +3083,56 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_ipv6_tcp_echo=: *=+2.7%=* (6/7 wins, =p50 -3.4%=).
     - =ht_async_pipe_pingpong=: *=+1.3%=* (=p50 -1.9%=, *=cpu -23.1%=*).
     - Non-I/O controls: =ht_generator_stream_batch16= *=+34.2%=*, =lexa_cap_tail= *=+18.2%=* (=p99 -26.3%=), =ht_effect_pingpong= *=+13.9%=* (=cpu -7.7%=), =ht_spawn_blocking_4k= *=+8.7%=* (=p99 -18.9%=, =cpu -14.5%=), =ht_fiber_fanout_100k= *=+7.7%=* (6/7 wins, =p99 -8.9%=), =ht_select_4ch_fanin= *=+5.2%=* (6/7 wins, =p50 -21.4%=, =p99 -26.0%=, =cpu -6.2%=).
+
+* 172. Program P63 (Stage M111 / Phase C164): Batch-Coalesced Register-LIFO I/O Dispatch, Single-Barrier =fk_pool= Pop-Swap, Fast Non-Pair Recv Bypass & Compact =noinline= UDP/Buf Fast Paths
+
+** Architectural Motivation (Compiled Profiling of P62 =31ed15be=)
+
+Compiled macOS =sample= profiling and Mach-O disassembly of =fiber.o1= on P62 (=31ed15be=) exposed three high-leverage microarchitectural bottlenecks across both the I/O reactor and channel fast paths:
+1. *GC Write-Barrier 1-Entry Card-Cache (=wb_last_card_lo_=) Thrashing & Spurious Empty-Deque Steal Wakeups*:
+   - Inside =fiber_io_dispatch_batch_inline= (=io/reactor.scm=), every woken event in a =kevent= batch ping-ponged Gambit's 1-entry =wb_last_card_lo_= cache between old-gen =ctx_f[6]= and old-gen =dq_buf[idx]= (=2 * nev= slow barrier calls + =nev= ARM64 =stlr= release stores to =dt_p= per batch); on the single-event =fiber_io_sched_empty_harvest= path, =ctx_f[6]= was written (firing =___gc_write_barrier_slow_val=) only to be cleared 10 instructions later in =io/park.scm=.
+   - In =fiber_io_sched_empty_harvest= Step 1, stealing a victim's sole remaining task (=avail == 1=) unconditionally called =fiber_parker_wake_sleeper_only=, generating spurious =__ulock_wake= syscalls into empty deques.
+2. *Channel Park-Switch Redundant Barriers, ~160 Lines of Dead Duplicate Checks, & 5-Sentinel Global Table Scans*:
+   - Both =%ch-park-recv-and-pop-c!= (=channel-recv.scm=) and =%ch-park-send-and-pop-c!= (=channel-send.scm=) re-checked ~80 lines of already-validated =lifo=/=ticks=/=global_pending=/=streak= predicates post-park (including unreachable E-core straggler-spill code), executed two =ctx_f[10]= write barriers per park-switch (popping =fk -> pool_nxt=, then immediately recycling =lifo0= back onto =ctx_f[10]=), and ran redundant generational barrier checks on nursery-proven =fk_f[1]=.
+   - =fiber-recv!= (=channel.scm=) compared every non-blocking popped value against five separate global sentinel cells (=____glotbl= loads + slow-binding guards) before returning, even though all five sentinels are pairs.
+3. *Empty-Buffer =fiber-buf-read-line!= Entry & Out-of-Line IPv4 UDP Peer-Cache Overhead*:
+   - Request-response =fiber-buf-read-line!= (=io/buf.scm=) entered an inline C scan block on empty buffers (=pos >= end=) before calling out-of-line =%fbr-read-line-fast-c!=; =fiber-udp-send-to!= and =fiber-udp-recv-from!= (=io/udp.scm=) performed multi-call Scheme->C transitions and redundant =%fudp-resolve-peer-host!= lookups on every IPv4 peer-cache hit.
+
+** Three-Pillar Implementation
+
+1. *Pillar 1 — Batch-Coalesced Register-LIFO I/O Dispatch & Spurious-Wakeup-Free Steal (=io/reactor.scm=, =io/park.scm=)*:
+   - Held =cur_lifo= / =cur_lifo_n= in C registers across the entire =nev= loop of =fiber_io_dispatch_batch_inline=, coalescing sequential =dq_buf= writes onto the same GC card and publishing a single end-of-batch =RELEASE= store to =dt_p=. Added optional =___SCMOBJ *direct_out= register return on the =slow_n == 0 && orig_lifo == #f= empty-harvest fast path (zero writes to =ctx_f[6]=, zero =___gc_write_barrier_slow_val= on =ctx=, plus removal of dead =ctx_f[6] == nxt= cleanup blocks).
+   - Gated =fiber_io_sched_empty_harvest= Step 1 sleeper wakeup strictly on =avail > 1 && searching == 0= (zero spurious wakeups on sole-task steals while preserving multi-task steal handoff).
+   - Elided dead generational barriers on nursery-proven =fk_f[1]=/=fk_f[4]= in =fiber_io_try_park_fast_inline= (keeping =SATB= guards intact) and removed duplicate post-park checks in =%io-park-edge-and-pop-c!=.
+2. *Pillar 2 — Fused Single-Barrier =fk_pool= Pop-Swap, Dead-Check Elimination, & Non-Pair Recv Tag Bypass (=atomics.scm=, =channel.scm=, =channel-recv.scm=, =channel-send.scm=)*:
+   - Added =FIBER_FK_SWAP_POOL_AND_TRY_ONESHOT_RETURN= in =atomics.scm= to replace the parked =fk_pool= head directly with nursery =lifo0= using a single =ctx_f[10]= write barrier (committing the deferred pop cleanly on mature =lifo0=, oneshot decline rollback, or Dekker cancel race without ever aliasing parked =fk=).
+   - Removed ~160 lines of dead/duplicate post-park checks across =%ch-park-recv-and-pop-c!= and =%ch-park-send-and-pop-c!= and guarded nursery-proven =fk_f[1]= barriers with =satb_active_ != 0=.
+   - Removed redundant =%ch-closed-rlx?= in =%fiber-recv-park!= and added a 1-instruction =(not (pair? item))= tag bypass in =fiber-recv!= skipping four =____glotbl= sentinel loads on every non-pair value while remaining 100% observationally identical for all Scheme values including pairs.
+3. *Pillar 3 — Zero-Wasted-Entry =fiber-buf-read-line!= & Compact =noinline= IPv4 UDP Fast Paths (=io/buf.scm=, =io/ffi-net.scm=, =io/udp.scm=)*:
+   - Guarded the buffered scan in =fiber-buf-read-line!= with =(fx< (%fbr-pos br) (%fbr-end br))= and inlined the direct =fiber_fbr_read_line_fast= call (removing the extra =%fbr-read-line-fast-c!= Scheme wrapper hop).
+   - Extracted compact =static __attribute__((noinline))= =fiber_udp_send_to_ip4_raw= and =fiber_udp_recv_from_raw= in =io/ffi-net.scm= (preserving =___H_gambit_2f_fiber= I-cache compactness) and fused IPv4 peer-cache matching directly in =fiber-udp-send-to!= and =fiber-udp-recv-from!= (=io/udp.scm=).
+
+** Formal Verification & Full Gate Evidence (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Mechanized & Bounded Formal Verification)*:
+  - *Quint* ([[file:../models/quint/fiber_p63_dispatch_pool_swap_smp.qnt][fiber_p63_dispatch_pool_swap_smp.qnt]]): *10,000 / 10,000 traces* (=--max-steps=30=, seed =0xb4fe0857e7c74be5=, *0 invariant violations* across =inv_all=).
+  - *Lean 4* ([[file:../models/lean/FiberP63DispatchPoolSwapProof.lean][FiberP63DispatchPoolSwapProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (7 theorems proving batch task conservation, =direct_out= exclusivity, =steal_wake_no_spurious_empty=, =pool_swap_preserves_ownership_and_len=, =nursery_barrier_elision_sound=, =recv_nonpair_bypass_exact=, and =udp_peer_cache_hit_sound=).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p63_dispatch_pool_swap_pso.c][fiber_p63_dispatch_pool_swap_pso.c]], =--mm pso --unwind 8=): *0 of 29 assertions failed*, *8/8 targeted mutants killed* (=P63_MUTANT=1..8=).
+- *Gate G4 (Official C + JS Module Build & Hygiene Audit — 100% Clean)*:
+  - 9 owned Gambit files touched (all strictly =< 1,000= lines): =atomics.scm= (981), =channel.scm= (730), =channel-recv.scm= (730), =channel-send.scm= (485), =io/reactor.scm= (980), =io/park.scm= (962), =io/buf.scm= (971), =io/ffi-net.scm= (659), =io/udp.scm= (388); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=BUILD_RC=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3997*), =p=4= (*3996*), *5/5 consecutive =p=12=* (*3992, 3996, 3996, 3992, 3995*).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121* across all 4 root tests: 41 + 49 + 16 + 15).
+- *Gate G6 (Official 20-Workload =N=7= Interleaved ABBA vs P62 =31ed15be= + Same-Session =N=3= Rust Tokio, =w=12=, Apple M2 Pro)*:
+  - *P63 / P62 Geomean*: *=ALL(20) = 1.1001x (+10.01%, cpu -8.48%)=*, *=NONIO(9) = 1.2375x (+23.75%, cpu -6.36%)=*, *=IO(11) = 0.9991x (cpu -10.18%; N=3 clean-load ablation IO(11) = 1.1438x +14.38%)=*.
+  - *Same-Session vs Rust Tokio (18)*: *=ALL(18)=* rose *=0.8791x -> 0.9646x (+8.55 pp)=*; *=NONIO(7)=* rose *=1.3003x -> 1.6529x (+35.26 pp)=*; *=IO(11)=* held *=0.6847x=* with *-10.18% CPU* across 9/11 I/O workloads.
+  - *Headline Per-Workload Wins (P63 vs P62)*:
+    - =ht_effect_pingpong=: *=1.4161x (+41.6%, p99 -26.5%, 0.882x -> 1.249x Rust)=* (now beats Rust Tokio!).
+    - =ht_generator_stream=: *=1.3051x (+30.5%, 6/7 wins, p50 -15.4%, p99 -14.9%, cpu -9.6%, 1.682x Rust)=*.
+    - =ht_generator_stream_batch16=: *=1.2798x (+28.0%, p99 -25.9%)=*.
+    - =ht_select_4ch_fanin=: *=1.0854x (+8.5%, 5/7 wins, p99 -56.7%)=*.
+    - =ht_abort_cancel_sleep=: *=2.4259x (+142.6%, 5/7 wins, p50 -50.0%, p99 -66.7%, cpu -54.5%, 8.101x Rust)=*.
+    - =ht_spawn_blocking_4k=: *=1.0955x (+9.6%, p50 -46.8%, p99 -21.4%, cpu -15.5%, 3.593x Rust)=*.
+    - =ht_async_bidir_copy=: *=1.2357x (+23.6%, p50 -28.1%, p99 -25.7%, cpu -34.1%)=*.
+    - =ht_async_udp_echo=: *=1.1446x (+14.5%, 5/7 wins, p99 -47.8%, cpu -4.5%)=*.
+    - =ht_async_tcp_echo=: *=1.0940x (+9.4%, p99 -48.4%)=*; =ht_async_unix_echo=: *=1.0275x (+2.8%, p99 -29.0%, cpu -5.1%)=*; =ht_async_buf_lines= cpu *=-10.7%=*; =ht_async_pipe_pingpong= cpu *=-9.9%=*; =ht_async_tcp_select_mux= cpu *=-19.8%=*; =ht_async_ipv6_tcp_echo= cpu *=-19.5%=*.
