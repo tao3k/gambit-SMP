@@ -2888,3 +2888,57 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_unix_echo=: *=+4.1%=* (=p99 -15.0%=, *=0.99x Rust=*).
     - =ht_async_tcp_select_mux=: =+0.2%= (=p50 -28.3%=, =p99 -20.0%=, =cpu -28.2%=; =+15.5%= in isolated =N=11= ABBA).
     - Untouched controls stable: =lexa_cap_tail = 1.008x=, =ht_sem_fast = 0.991x=, =ht_async_bidir_copy = 0.994x=.
+
+* Section 168: Program P59 (Stage M107 / Phase C160) — Zero-=EVFILT_USER= Sleeper-Only Active Switch, Direct Driver =%fiber-k= Jump, Sibling-Only Post-Harvest Poll & Lock-Free 2-FD Select
+
+** Root-Cause X-Ray & Controlled Multi-Stage Ablation
+
+- *Flamegraph & =rusage= X-Ray of Async I/O Wakeup Storms*:
+  - macOS =sample= CPU profiling and =/usr/bin/time -l= diagnostics on =ht_async_pipe_pingpong= and =ht_async_tcp_stream= at =p=12= exposed three root-cause amplifiers:
+    1. *Duplicate =home=-shard =kevent(0)= storm on empty parks*: =fiber_io_sched_empty_harvest= polled =home = wid % 2= (=60= samples) and returned =rc = 1= -> =%worker-dispatch ctx 0= -> =poll-mode = 2= (=scan_all = #t=), immediately re-polling =home= before =sibling= (=118= samples), followed by =acquire_or_poll= (=100= samples) — totaling =278= =kevent(0)= samples vs =225= actual =read/write= samples.
+    2. *=EVFILT_USER= friendly-fire eviction of covering sibling kqueue drivers*: active I/O switching paths (=io/park.scm= inline LIFO/deque handoff and =%sched-switch-next!= when =(%sched-io sched)= is active) called =%parker-wake-one!= / =fiber_parker_wake_one_ptr=, which falls through to =fiber_parker_wake_io_driver_once= whenever =os_sleepers == 0=, firing =EVFILT_USER= into the sibling shard's covering blocking =kevent()= driver and triggering unnecessary VM-processor detach/re-attach stalls.
+    3. *Unaccelerated multi-FD select/bidir parks & redundant bulk EAGAIN syscalls*: =%select-tcp4-park-on-sched!= and =%io-wait-2fd-on-sched!= lacked =fiber_io_sched_empty_harvest= direct steal/harvest; =%io-wait-2fd-on-sched!= took per-FD spinlocks & Scheme list allocations instead of lock-free =slot[8/9]= CAS; and =%io-stream-read!= / =%io-stream-write-all!= paid double =read=/=write= EAGAIN syscalls on bulk =>= 4096B= slices.
+- *Disciplined Ablation Rejections (Not Shipped)*:
+  - *P59-Exp1 (bypassing =driver_sleeping == 0= + =scan_all = 1= in empty harvest)*: lowered =p50= (=-3.18%=) but caused XNU =kq_lock= herd contention (=IO_11_P99 +24.34%=, =cpu +5.31%=, =IO_11_GEOMEAN -1.08%=); reverted.
+  - *P59v2 (=scan_all = 1= + extra =drain_i= loops)*: doubled =kevent(0)= syscalls (=IO_11_CPU +6.84%=, =IO_11_GEOMEAN -3.33%=); reverted.
+  - *P59v3 (64-iter =fiber_io_reactor_wait_owned= absorption loop + FD-shard empty-harvest skew)*: trapped idle drivers inside =___BEGIN_BLOCKING_FFI= while peer tasks waited and imbalanced shard polling (=ht_async_tcp_echo 0.903x, p99 +36.8%=; =ht_async_unix_echo p99 +42.4%=); reverted (=io/c-driver.scm= kept at clean P58).
+  - *P59v4 (direct =%sched-switch-next!= after driver harvest without sleeper-only guard)*: improved =pipe_pingpong= (=+21.8%=) and =buf_lines= (=+17.6%=) when =w > 0=, but exposed =%sched-switch-next!='s =%parker-wake-one!= =EVFILT_USER= eviction when =w == 0= (=unix_echo 0.482x, p99 +116.7%=); fixed in P59v5.
+  - *P59v6 (skipping sibling shard poll entirely via =idle-spins = 1= + =max_polls = 1=)*: cut CPU (=-4.42%= median, =-20.8%= on =unix_echo=) but regressed tail latency (=IO_11_P99 +12.2%=, =select_mux 0.840x=); refined in P59v7 to poll ONLY the complementary sibling shard.
+- *Winning Program P59 Architecture (Four Composed Pillars)*:
+  1. *Pillar 1 — Zero-=EVFILT_USER= Sleeper-Only Active I/O Switching & Direct Zero-Hop Driver =%fiber-k= Jump (=scheduler.scm=, =io/park.scm=)*:
+     - Active I/O switching paths (=io/park.scm= inline LIFO/deque handoff and =%sched-switch-next!= when =(%sched-io sched)= is active) wake parked OS sleepers ONLY (=fiber_parker_wake_sleeper_only= / =%parker-wake-sleepers-n!= gated on =searching == 0=), eliminating =EVFILT_USER= friendly-fire against covering sibling kqueue drivers while leaving non-I/O paths 100% untouched.
+     - Immediately after =%io-park-and-poll-driver!= returns =#t= (=scheduler.scm=), if =ctx.lifo= holds a freshly harvested =%fiber-k= and =(not (%sched-caller0-done? ctx sched))=, recycle =fk=, reset =lifo-streak=, and jump directly via =%return-oneshot!= without bouncing through =%worker-dispatch= / =%worker-poll-task= / =%parker-wake-one!=.
+  2. *Pillar 2 — Sibling-Only Post-Harvest Poll (=rc = 9= -> =idle-spins = -1= -> =poll-mode = 3=) & Unified Multi-FD Empty Harvest (=io/reactor.scm=, =io/park.scm=, =select.scm=, =scheduler.scm=, =_internal-io#.scm=)*:
+     - =fiber_io_sched_empty_harvest= returns =rc = 9= when its balanced home-shard (=wid % ns=) =kevent(0)= yields 0 events; =%io-sched-finish-harvest!= enters =(%worker-dispatch ctx -1)= -> =poll-mode = 3=, polling ONLY sibling shard =(wid + 1) % ns= (0 extra syscalls when =W < 4= / =ns == 1=), eliminating duplicate =home= =kevent(0)= syscalls while preserving full 2-shard tail coverage.
+     - Exported =%io-sched-empty-harvest-c!= and =%io-sched-finish-harvest!= and wired them into =%select-tcp4-park-on-sched!= (=select.scm=) and =%io-wait-2fd-on-sched!= (=io/park.scm=).
+  3. *Pillar 3 — Out-of-Line Lock-Free 2-FD =slot[8/9]= CAS Registration/Unregistration (=io/ffi-driver.scm=, =io/park.scm=)*:
+     - Added =fiber_io_sel_reg_2fd= and =fiber_io_sel_unreg_2fd= with single-word Dekker =publish_waiter_and_gen=, CAS prefix rollback of =slot1= on =fd2= abort/fallback (returning =0= immediate retry if reactor already popped =slot1=), and ABA-safe CAS unregistration preserving co-resident peer entries.
+  4. *Pillar 4 — Zero-Double-EAGAIN Bulk Stream Read/Write (=io/stream.scm=)*:
+     - Eliminated double =read=/=write= EAGAIN syscalls on =>= 4096B= slices in =%io-stream-read!= and =%io-stream-write-all!=.
+
+** Gate G3--G6 Verification Evidence
+
+- *Gate G3 (Formal Verification — 100% Pass, 1-to-1 with Final P59)*:
+  - *Quint*: [[file:../models/quint/fiber_p59_driver_jump_sibling_2fd_smp.qnt][fiber_p59_driver_jump_sibling_2fd_smp.qnt]] — =10,000 / 10,000= traces, *0 violations* across all 8 safety invariants (=seed=0x6061ba6ad17d33b=, =inv_no_evfilt_friendly_fire=, =inv_driver_direct_jump_exact=, =inv_no_duplicate_home_poll=, =inv_harvest_discipline=, =inv_fk_at_most_once=, =inv_aba_safe_unreg=, =inv_no_dangling_entry_on_abort=, =inv_park_resume_consistency=).
+  - *Lean 4*: [[file:../models/lean/FiberP59DriverJumpSibling2FdProof.lean][FiberP59DriverJumpSibling2FdProof.lean]] — *8 machine-checked theorems*, *0 errors, 0 warnings, 0 sorry*.
+  - *CBMC 6.11 PSO*: [[file:../models/cbmc/fiber_p59_driver_jump_sibling_2fd_pso.c][fiber_p59_driver_jump_sibling_2fd_pso.c]] — =--mm pso --unwind 8=: *0 of 123 assertions failed*, *8/8 targeted mutants killed* (=MUTANT_1..MUTANT_8=).
+- *Gate G4 (Official C + JS Module Build — 100% Clean)*:
+  - 7 owned Gambit files touched (strictly =< 1,000= lines each): =_internal-io#.scm= (422), =io/ffi-driver.scm= (423), =io/reactor.scm= (971), =io/park.scm= (994), =io/stream.scm= (452), =select.scm= (810), =scheduler.scm= (997); =io/c-driver.scm= untouched (0 diff); *=FILES_OVER_1000=0=*, *=HYGIENE_HITS=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3989*), =p=4= (*3983*), *5/5 consecutive =p=12=* (*3987, 3988, 3989, 3986, 3988*).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121*, 0 failed across all 4 root test files).
+- *Gate G6 (Official Interleaved =N=7= ABBA P59 vs P58 + Same-Session =N=3= Rust Tokio, =p=12=, Full 20-Workload Warm-Reactor Suite)*:
+  - *Official Gate G6 Run (Host Load 28.6 -> 15.2)*:
+    - *=ALL_20_GEOMEAN (P59 / P58) = 1.0269x (+2.69%)=* (validation run: *=1.0414x (+4.14%)=*).
+    - *=IO_11_GEOMEAN (P59 / P58) = 1.0188x (+1.88%)=* (validation run: *=1.0203x (+2.03%)=*), improving ALL THREE secondary axes simultaneously: *=IO_11_P50 = -0.35% (mean -3.25%)=*, *=IO_11_P99 = -3.01% (mean -7.21%; validation run -14.03% median)=*, *=IO_11_CPU = -1.31% (mean -3.29%)=*.
+    - *=NONIO_9_GEOMEAN = 1.0370x (+3.70%)=* (validation run: *=1.0678x (+6.78%)=*).
+    - *Same-Session vs Rust Tokio (18 matched)*: *=ALL_VS_RUST = 1.0471x=* (validation run: *=1.2237x=*), *=SCHED_VS_RUST = 1.5924x=*, *=IO_VS_RUST = 0.8019x=* (validation run: *=0.9630x=*).
+  - Headline per-workload P59 / P58 wins (Official Gate G6):
+    - =ht_async_ipv6_tcp_echo=: *=+10.2%=* (=p99 -0.9%=, =cpu -0.8%=).
+    - =ht_async_dns_resolve=: *=+4.1%=* (=p50 -6.7%=, =p99 -10.9%=, =cpu -14.7%=, *=1.024x Rust=*).
+    - =ht_async_tcp_stream=: *=+3.6%=* (=p50 -5.7%=, =p99 -8.2%=, =cpu -5.1%=).
+    - =ht_async_buf_lines=: *=+3.1%=* (=p99 -38.5%=).
+    - =ht_async_tcp_select_mux=: *=+1.9%=* (=p50 -21.3%=, =p99 -27.3%=, *=0.972x Rust=*).
+    - =ht_async_bidir_copy=: *=+0.4%=* (=p50 -4.1%=, =p99 -4.0%=, =cpu -16.2%=).
+    - =ht_async_unix_echo=: *=+0.3%=* (=cpu -18.8%=).
+    - Non-I/O controls: =ht_select_4ch_fanin= *=+31.0%=* (=p50 -12.5%=, =cpu -7.9%=, *=1.238x Rust=*), =ht_generator_stream_batch16= *=+9.9%=*, =ht_effect_pingpong= *=+8.6%=* (=p99 -40.4%=), =lexa_cap_tail= *=+5.1%=*, =ht_abort_cancel_sleep= *=+3.9%=* (=p99 -33.3%=, *=7.43x Rust=*).
