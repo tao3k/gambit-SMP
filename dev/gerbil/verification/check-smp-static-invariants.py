@@ -1143,6 +1143,62 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3au] parallel executable DAG must wire `stub-gen` -> `prep-deps` and `stub-obj` -> `link-deps`"
             )
 
+    # Rule 3av: Model 61 (merkle_link_info_cas_and_zero_io_make_stack.qnt) binding:
+    #   - std/make/cas.ss must provide stat-validated `cas-file-sha256-memo`, fail-closed
+    #     `cas-extract-c-linker-info`, `-warnings` bypass, and 5-slot exe-obj CAS hook
+    #     (`link-lookup-fn` / `link-commit-fn`).
+    #   - gerbil/compiler/driver.ss must unpack `link-lookup` / `link-commit`, check
+    #     `link-lookup` inside `prepare-link`, skip `compile-obj #f output_-c` on hit via
+    #     `compile-and-commit-link-stub-obj`, and guard `delete-file` with `file-exists?`.
+    #   - std/make/vfs.ss must NOT import `:std/io` or `:std/crypto/digest`;
+    #     compiler-graph.ss, test-engine.ss, workspace.ss must NOT import `:std/crypto/digest`
+    #     (all delegate SHA-256 to canonical `cas-sha256-*`).
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "cas-file-sha256-memo",
+            "cas-extract-c-linker-info",
+            "gerbil-exe-link-obj-cas-v1",
+            '"-warnings"',
+            "link-lookup-fn",
+            "link-commit-fn",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3av] missing required Model-61 Merkle link-info CAS construct `{req}`"
+                )
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "link-lookup",
+            "link-commit",
+            "compile-and-commit-link-stub-obj",
+            "(when (file-exists? f) (delete-file f))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3av] missing required Model-61 link-stub CAS construct `{req}`"
+                )
+    if rel_path == "std/make/vfs.ss":
+        hdr = cleaned.split("(export", 1)[0]
+        for forbidden_imp in (":std/io", ":std/crypto/digest"):
+            if forbidden_imp in hdr:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3av] forbidden `{forbidden_imp}` import in `std/make/vfs.ss` (must delegate SHA-256 to canonical `cas-sha256-*`)"
+                )
+        if "cas-sha256-file" not in cleaned or "cas-sha256-bytes" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3av] `std/make/vfs.ss` must delegate SHA-256 to `cas-sha256-file` and `cas-sha256-bytes`"
+            )
+    if rel_path in (
+        "std/make/compiler-graph.ss",
+        "std/make/test-engine.ss",
+        "std/make/workspace.ss",
+    ):
+        hdr = cleaned.split("(export", 1)[0]
+        if ":std/crypto/digest" in hdr:
+            errors.append(
+                f"src/{rel_path}: [Rule 3av] forbidden `:std/crypto/digest` import (must delegate SHA-256 to canonical `cas-sha256-bytes`)"
+            )
+
     return errors
 
 
