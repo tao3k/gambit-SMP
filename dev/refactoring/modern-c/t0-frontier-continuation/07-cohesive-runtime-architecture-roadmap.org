@@ -2942,3 +2942,51 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_bidir_copy=: *=+0.4%=* (=p50 -4.1%=, =p99 -4.0%=, =cpu -16.2%=).
     - =ht_async_unix_echo=: *=+0.3%=* (=cpu -18.8%=).
     - Non-I/O controls: =ht_select_4ch_fanin= *=+31.0%=* (=p50 -12.5%=, =cpu -7.9%=, *=1.238x Rust=*), =ht_generator_stream_batch16= *=+9.9%=*, =ht_effect_pingpong= *=+8.6%=* (=p99 -40.4%=), =lexa_cap_tail= *=+5.1%=*, =ht_abort_cancel_sleep= *=+3.9%=* (=p99 -33.3%=, *=7.43x Rust=*).
+
+* Section 169: Program P60 (Stage M108 / Phase C161) — Recycled-FD TCP Connect Verification, Uncovered-Shard-Guaranteed Sleeper-Only I/O Wakeup, & Direct C-Inline Single-Atomic Semaphore Fast Paths
+
+** Architectural Motivation & Root-Cause Findings
+
+1. *Latent Recycled-FD =EINPROGRESS= Connect Race (=ENOTCONN=)*: Under high-churn loopback TCP connect/close workloads (=4,800= rapid recycled-FD connects at =p=12=), a newly opened socket reusing a recently closed FD number can receive a delayed =EVFILT_WRITE= from the prior FD immediately after =%io-prearm-tcp-fd-gen!= snapshots =seen-w=. Because =getsockopt(SO_ERROR)= returns =0= while a handshake is still =EINPROGRESS=, =fiber-tcp-connect!= previously returned an unconnected socket, triggering =write failed 57= (=ENOTCONN=) on the first write.
+2. *Uncovered-Shard Starvation Behind In-Flight Task Thieves*: In =fiber_parker_wake_sleepers_n=, =if (target <= k) break;= suppressed waking a replacement blocking kqueue shard driver whenever =k >= 1= task-stealing sleeper was already waking, producing bimodal tail stalls (=2.4ms= vs =6.4ms=) on =ht_async_tcp_stream=, =ht_async_tcp_select_mux=, and =ht_async_bidir_copy=. Ablation confirmed that raising the surplus cap from =woken >> 1= (=WHALF=) to =woken - 1= over-woke E-cores under load, whereas separating =surplus= from =uncovered= with an anti-snowball cap (=min(max(surplus, k) + uncovered, surplus + uncovered + 1)=) eliminates uncovered-shard stalls while keeping =WHALF= discipline and zero =EVFILT_USER= friendly-fire.
+3. *Semaphore Fast-Path Helper Overhead*: =fiber-semaphore-try-acquire!=, =fiber-semaphore-acquire!=, and =fiber-semaphore-release!= previously paid an extra Scheme-to-Scheme call (=%fsem-try-acquire-status-c!= / =%fsem-release-fast-c!=) on every uncontended operation (=4.8M= extra procedure calls in =ht_sem_fast=).
+
+** Final Landed Architecture (3 Cohesive Pillars, 7 Owned Files)
+
+1. *Pillar 1 — Recycled-FD Connect Status Verification (=io/ffi-fd.scm=, =io/tcp.scm=, =_internal-io#.scm=)*:
+   - Added =%io-c-fd-connect-status= checking both =getsockopt(SO_ERROR)= and =getpeername()=, returning =0= (truly connected), =-1= (still =ENOTCONN=/=EINPROGRESS=), or => 0= (errno).
+   - Updated =fiber-tcp-connect!= to loop cleanly on =-1= with a fresh =%io-prearm-tcp-fd-gen!= snapshot, eliminating =ENOTCONN= 100% under recycled-FD churn.
+2. *Pillar 2 — Uncovered-Shard-Guaranteed Sleeper-Only I/O Wakeup (=atomics.scm=, =io/reactor.scm=, =_internal-core#.scm=)*:
+   - Added =fiber_parker_wake_sleepers_io(p, surplus, uncovered)= and =%parker-wake-sleepers-io!= (with =fiber_parker_wake_sleepers_n= delegating to =uncovered = 0=).
+   - Preserves =k <= w= and zero =EVFILT_USER= eviction against covered sibling shard drivers while guaranteeing replacement shard coverage when =uncovered > 0= without snowballing =k= beyond =surplus + uncovered + 1=.
+   - Wired both driver-harvest wakeup sites in =%io-park-and-poll-driver!= (=io/reactor.scm=) with exact =WHALF= (=woken >> 1=) surplus cap.
+3. *Pillar 3 — Direct C-Inline Single-Atomic Semaphore Fast Paths (=semaphore.scm=)*:
+   - Inlined the single-atomic packed-word CAS (=(count << 2) | (closed << 1) | has_waiters=) directly into =fiber-semaphore-try-acquire!=, =fiber-semaphore-acquire!=, and =fiber-semaphore-release!= via =macro-if-c-compiled=, eliminating helper call overhead on C while preserving exact JS fallback semantics.
+
+** Gate G3--G6 Verification Evidence
+
+- *Gate G3 (Formal Verification — 100% Pass, 1-to-1 with Final P60)*:
+  - *Quint*: [[file:../models/quint/fiber_p60_connect_verify_sem_io_wake_smp.qnt][fiber_p60_connect_verify_sem_io_wake_smp.qnt]] — =10,000 / 10,000= traces (=--max-steps=30=), *0 violations* across all 7 invariants (=seed=0xbce02dc565c24b1=, =inv_p1_never_returns_unconnected=, =inv_p1_failed_has_error=, =inv_p2_k_le_w=, =inv_p2_zero_evfilt_friendly_fire=, =inv_p2_uncovered_progress_and_bounded=, =inv_p3_sem_conservation=, =inv_p3_sem_closed_and_fifo=).
+  - *Lean 4*: [[file:../models/lean/FiberP60ConnectVerifySemIoWakeProof.lean][FiberP60ConnectVerifySemIoWakeProof.lean]] — *9 machine-checked theorems*, *0 errors, 0 warnings, 0 sorry*.
+  - *CBMC 6.11 PSO*: [[file:../models/cbmc/fiber_p60_connect_verify_sem_io_wake_pso.c][fiber_p60_connect_verify_sem_io_wake_pso.c]] — =--mm pso --unwind 8=: *0 of 142 assertions failed*, *8/8 targeted mutants killed* (=MUTANT_1..MUTANT_8=).
+- *Gate G4 (Official C + JS Module Build — 100% Clean)*:
+  - 7 owned Gambit files touched (strictly =< 1,000= lines each): =_internal-core#.scm= (458), =_internal-io#.scm= (423), =atomics.scm= (936), =io/ffi-fd.scm= (840), =io/tcp.scm= (417), =io/reactor.scm= (971), =semaphore.scm= (555); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3989*), =p=4= (*3987*), *5/5 consecutive =p=12=* (*3987, 3984, 3987, 3988, 3985*).
+  - 600-iteration recycled-FD TCP connect stress test (=4,800= rapid connects at =p=12=): *0 errors PASS* (=1.90 GB/s= sustained).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121*, 0 failed across all 4 root test files).
+- *Gate G6 (Official Interleaved =N=7= ABBA P60 vs P59 + Same-Session =N=3= Rust Tokio, =p=12=, Full 20-Workload Warm-Reactor Suite)*:
+  - *Official Gate G6 Run*:
+    - *=ALL_20_GEOMEAN (P60 / P59) = 1.1087x (+10.87%)=* (=p50 -8.60%=, *=p99 -19.96%=*).
+    - *=IO_11_GEOMEAN (P60 / P59) = 1.1183x (+11.83%)=* (median =p50 -3.64%=, *=p99 -33.40%=*; mean =p50 -2.88%=, *=p99 -25.21%=*).
+    - *=NONIO_9_GEOMEAN (P60 / P59) = 1.0971x (+9.71%)=*.
+    - *Same-Session vs Rust Tokio (18 matched)*: *=VS_RUST_ALL = 1.4506x=*, *=VS_RUST_SCHED = 2.2491x=*, *=VS_RUST_IO = 1.0973x=* (beating Rust Tokio across all 11 async I/O workloads combined by =+9.73%=).
+  - Headline per-workload P60 / P59 wins (Official Gate G6 & targeted =N=6= ABBA):
+    - =ht_async_dns_resolve=: *=+62.0%=* (=p50 -11.1%=, =p99 -73.7%=, =cpu -4.8%=, =0.966x Rust=).
+    - =ht_async_udp_echo=: *=+58.4%=* (=p50 -20.8%=, =p99 -48.6%=, *=1.479x Rust=*).
+    - =ht_async_buf_lines=: *=+34.1%=* (=p50 -7.0%=, =p99 -0.6%=, *=1.701x Rust=*).
+    - =ht_async_tcp_select_mux=: *=+28.8%=* (=p50 -25.0%=, =p99 -9.3%=, =cpu -7.9%=, *=1.007x Rust=*).
+    - =ht_async_pipe_pingpong=: *=+13.4%=* (=p99 -58.1%=).
+    - =ht_async_unix_echo=: *=+10.2%=* (=p99 -20.3%=).
+    - =ht_async_tcp_fanout_128=: *=+1.1%=* (=p50 -2.7%=, =p99 -68.1%=, *=1.598x Rust=*).
+    - Targeted =N=6= ABBA verification: =ht_async_tcp_stream= *=+39.7%=* (6/6 quantiles =>= 2.02 GB/s=, 0 stalls), =ht_async_bidir_copy= *=+19.2%=*, =ht_sem_fast= *=+9.1%=* (6/6 quantiles above P59).
