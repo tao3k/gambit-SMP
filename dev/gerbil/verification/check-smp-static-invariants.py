@@ -1380,6 +1380,62 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3ay] missing required Model-64 jobserver / shared-nothing gxtest construct `{req}`"
                 )
 
+    # Rule 3az: Model 65 (pipelined_three_stage_build_and_adaptive_gsc_pool.qnt) binding:
+    #   - gerbil/compiler/driver.ss:
+    #       1. `gsc-worker-pool-cap` scales adaptively via `available-build-cores`,
+    #          `available-perf-cores`, and `available-host-mem-mb` (forbids hardcoded `(min 4`).
+    #       2. Decoupled 2-stage native DAG (`gsc-dynamic-stage-plan`, `gsc-run-dynamic-to-c!`,
+    #          `gsc-run-dynamic-to-obj!`, `gsc-submit-dynamic-file-jobs!`, `generate-module-c`,
+    #          `compile-module-object`).
+    #   - std/make.ss:
+    #       1. P-core frontend worker cap (`frontend-worker-count`) and non-starving
+    #          `pipeline-parallel?` guard so frontend expansion never starves `compile-executor`.
+    #       2. Heap-watermark GC (`make-heap-over-watermark?`, `##process-statistics`, `##get-max-heap`).
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (gsc-dynamic-stage-plan",
+            "(def (gsc-run-dynamic-to-c!",
+            "(def (gsc-run-dynamic-to-obj!",
+            "(def (gsc-submit-dynamic-file-jobs!",
+            "`(generate-module-c ,input)",
+            "`(compile-module-object ,input)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3az] missing required Model-65 decoupled 2-stage native DAG construct `{req}`"
+                )
+        m_cap = re.search(r"\(def \(gsc-worker-pool-cap\)(.*?)\n\(def ", cleaned, re.DOTALL)
+        if not m_cap:
+            errors.append(
+                f"src/{rel_path}: [Rule 3az] missing `(def (gsc-worker-pool-cap))` definition"
+            )
+        else:
+            cap_body = m_cap.group(1)
+            for req in ("available-build-cores", "available-perf-cores", "available-host-mem-mb"):
+                if req not in cap_body:
+                    errors.append(
+                        f"src/{rel_path}: [Rule 3az] `gsc-worker-pool-cap` must scale adaptively using `{req}`"
+                    )
+            if "(min 4 " in cap_body:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3az] forbidden hardcoded `(min 4 ...)` ceiling in `gsc-worker-pool-cap`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (make-heap-over-watermark?)",
+            "##process-statistics",
+            "##get-max-heap",
+            "(def pipeline-parallel?",
+            "(def frontend-worker-count",
+            "(quotient (fx+ build-worker-count 3) 4)",
+            "(ensure-smp-build-runtime! frontend-worker-count)",
+            "(when (and check-gc? (make-heap-over-watermark?))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3az] missing required Model-65 3-stage pipeline / watermark-GC construct `{req}`"
+                )
+
     return errors
 
 
@@ -1401,6 +1457,13 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         for ss_path in sorted(root.rglob("*.ss")):
             rel = ss_path.relative_to(src_root).as_posix()
             if ss_path.name.endswith("-test.ss"):
+                # Rule 3az: keep `src/std/` free of milestone-numbered `m[0-9]+-test.ss` pollution
+                # (build/test milestone suites belong under `src/gerbil/test/build/`).
+                if rel.startswith("std/") and re.match(r"^m[0-9]+-test\.ss$", ss_path.name):
+                    errors.append(
+                        f"src/{rel}: [Rule 3az] forbidden milestone test `{ss_path.name}` under `src/std/` "
+                        f"(place build/test suites under `src/gerbil/test/build/`)"
+                    )
                 continue
             if any(rel.startswith(p) for p in excluded_prefixes):
                 continue

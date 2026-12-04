@@ -428,6 +428,8 @@ def run_quint_sim(
             str(shard_samples),
             "--max-steps",
             str(steps),
+            "--verbosity",
+            "1",
         ]
         if eff_shards > 1:
             cmd.extend(["--seed", str(10007 + shard_idx * 7919)])
@@ -1724,6 +1726,12 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         {"N_CAP": 3, "N_OUTER": 2, "N_INNER": 2},
         "m0",
     )
+    m65_qnt = instantiate_model(
+        tmp_dir,
+        "pipelined_three_stage_build_and_adaptive_gsc_pool",
+        {"N_CORES": 3, "N_PCORES": 2, "N_MODS": 4},
+        "m0",
+    )
 
     tlc_suite = [
         (m33_qnt, "M33_memo_dice_epoch_invalidation[tlc]", [
@@ -2015,6 +2023,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "initBugFreshProcReusesPersistentWorker",
             "initBugRootFailsToCleanupFifo",
         ]),
+        (m65_qnt, "M65_pipelined_three_stage_build_and_adaptive_gsc_pool[tlc,c=3,p=2,m=4]", [
+            "initBugFrontendHoldsJobserverTokens",
+            "initBugFrontendSpillsToECores",
+            "initBugHardcodedGscCap4",
+            "initBugCcStartsBeforeGscDone",
+            "initBugCcSkipsOnChangedC",
+            "initBugGscPoolExceedsCap",
+            "initBugNativeExceedsCoreCap",
+            "initBugSkipWatermarkGcOom",
+        ]),
     ]
     def _run_tlc_group(item):
         qnt_path, tag, negs = item
@@ -2110,6 +2128,14 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             "cross_process_jobserver_and_shared_nothing_gxtest",
             {"N_CAP": 12, "N_OUTER": 8, "N_INNER": 6},
             f"M64_cross_process_jobserver_and_shared_nothing_gxtest[{sim.label},cap=12,o=8,i=6,{m58_tag_k}]",
+            160,
+            m58_samples,
+            min(8, os.cpu_count() or 4),
+        ),
+        (
+            "pipelined_three_stage_build_and_adaptive_gsc_pool",
+            {"N_CORES": 12, "N_PCORES": 8, "N_MODS": 8},
+            f"M65_pipelined_three_stage_build_and_adaptive_gsc_pool[{sim.label},c=12,p=8,m=8,{m58_tag_k}]",
             160,
             m58_samples,
             min(8, os.cpu_count() or 4),
@@ -2220,8 +2246,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 7 * max(1000000, args.samples)) // 1000
-            print(f"ALL_32_BUILD_TEST_MODELS_223_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 8 * max(1000000, args.samples)) // 1000
+            print(f"ALL_33_BUILD_TEST_MODELS_231_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
