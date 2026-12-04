@@ -2841,3 +2841,50 @@ Hardware =sample(1)= profiling on P24 (=e18fa5dc=) and subsequent open-loop =Q_S
     - =ht_async_tcp_stream= (isolated =N=11= ABBA): *=2.839 -> 2.936 GB/s (+3.4%, peak 3.44 GB/s, p99 4,571 -> 3,584 us [-21.6%])=*.
     - Non-I/O wins: =ht_generator_stream= *=+41.7% (1.10x Rust)*=, =ht_abort_cancel_sleep= *=+28.0% (8.87x Rust)*=, =ht_spawn_blocking_4k= *=+5.1% (3.14x Rust)*=.
 - *Next-Milestone Priority (Program P58)*: Close the remaining bulk-stream & Unix/pipe gap vs Rust Tokio by investigating zero-copy/vectored kernel-buffer sizing (=SO_SNDBUF=/=SO_RCVBUF= tuning or fused multi-chunk read/write drain loops) and reducing continuation capture/graft overhead on empty-queue I/O parks in =ht_async_pipe_pingpong= & =ht_async_unix_echo=.
+
+* Section 167: Program P58 (Stage M106 / Phase C159) — Lock-Free =rx-fast= Channel Recv Park on =sched-k= & Fused Empty-Queue Sticky-Victim Steal + Home-Shard I/O Harvest
+
+** Root-Cause X-Ray & Controlled Multi-Stage Ablation
+
+- *Empty-Queue =park_graft= & Cross-Core Channel Spinlock Audit*:
+  - C-side kernel/park counter X-ray on P57v2 showed that *=65%--90% of RPC async I/O parks=* (=ht_async_pipe_pingpong= 78%, =ht_async_udp_echo= 90%, =ht_async_buf_lines= 80%, =ht_async_tcp_echo= 65%, =ht_async_unix_echo= 43%) grafted onto =sched-k= because local =lifo= & =dq= were empty, bouncing through 9 Scheme/C frames and hammering the global =sched.searching= atomic on every empty park before polling kqueue.
+  - Code audit of =channel-recv.scm= revealed that whenever a bounded channel receiver parked with =ctx.lifo == #f= (the dominant cross-core case in =ht_effect_pingpong= & =ht_generator_stream=), =%ch-park-recv-and-pop-c!= returned =4= to graft onto =sched-k=, where =%park-recv-buf-slow4-on-sched!= unconditionally fell back to =ch.lock= spinlock + =rwq= (=rxw++=), completely bypassing lock-free =rx-fast= single-waiter handoff on both receiver and sender.
+- *Disciplined Ablation Rejections (Not Shipped)*:
+  - *P58v1 (=fiber_io_ensure_shard_covered= on fast park + 8-tick poll)*: =SEQ_CST= bouncing on =driver_locked=/=park_state= during active nowait harvesting regressed =IO_11_GEOMEAN = -10.46%=, =IO_11_P99 = +54.80%=; rejected.
+  - *P58v2 (=pause-limit = 0= when =ior-armed?=)*: cut =IO_P99 = -7.0%= but regressed bulk streaming (=ht_async_tcp_stream = 0.807x=, =ht_async_bidir_copy = 0.794x=); rejected.
+  - *P58v3/v4 (lock-free =tx-fast= on =sched-k= & removing =channel-fast.scm:511= near-full guard)*: trapping woken producer inside consumer's private =ctx.lifo= or waking onto =ctx.dq= at 31/32 occupancy regressed =ht_generator_stream= (=-7.8%= to =-28.3%=, =cpu +39.1%=); =channel-fast.scm= & =channel-send.scm= kept at clean P57v2.
+  - *P58v5 (=if (avail > 1)= gated steal cascade)*: suppressed steal-cascade wakeups on =avail == 1=, starving sleeping peers on =ht_async_bidir_copy= (=cpu -19%=, =-7.3%= ops); upgraded to unconditional sleeper-only =fiber_parker_wake_sleeper_only=.
+- *Winning Program P58 Architecture (Two Composed Out-of-Line =sched-k= Pillars)*:
+  1. *Pillar 1 — Out-of-Line Lock-Free =rx-fast= Recv Park on =sched-k= (=channel-recv.scm=)*:
+     - Added out-of-line C helper =fiber_ch_park_recv_sched= invoked from =%park-recv-buf-slow4-on-sched!= (priming 1 nursery =%fiber-k= if =fk-pool= is empty): performs lock-free single-waiter =rx-fast= CAS + =SEQ_CST= =rx_wait= bit 1 Dekker check with exact 3-way ABA-free =exchange(rxf, #f)= cancel (self-reclaim =prev == fk= returns =%CH-RETRY= directly via =%return-oneshot!=; ABA displaced peer =prev != fk= wakes =prev= via =%park-buf-cancel-on-sched!=; already-claimed =prev == #f= parks cleanly) and zero-graft =%worker-dispatch ctx 0= when =lifo == #f && dq_empty=.
+  2. *Pillar 2 — Out-of-Line Fused Empty-Queue Sticky-Victim Direct Steal + Home-Shard =kevent(0)= Harvest (=io/reactor.scm= & =io/park.scm=)*:
+     - Added out-of-line C helper =fiber_io_sched_empty_harvest= invoked inside =%io-park-edge-c-sched!= immediately after lock-free =fiber_io_try_park_fast_inline= parks cleanly on =sched-k=:
+       - Preserves =Steal-Before-IoPoll=, 16-tick fairness (=ticks & 15 == 15 -> 5=), =caller0_done=, and =global_pending= priority.
+       - *Step 1 (Direct Sticky-Victim Steal, 0 =sched.searching= RMW)*: scans peer deques starting at =ctx.steal_cursor=; when first non-empty victim has =avail <= 12= and a clean =%fiber-k= head (=tc == #f=), claims 1 task via single Chase-Lev =CAS(vhead, vh -> vh + 1)=, updates =ctx.steal_cursor=, issues unconditional sleeper-only cascade wake (=fiber_parker_wake_sleeper_only=, never disturbing covered =kevent= drivers), and jumps directly via =FIBER_FK_RECYCLE_AND_TRY_ONESHOT_RETURN=.
+       - *Step 2 (Home-Shard =kevent(0)= Harvest)*: only when ALL peer deques are empty, runs non-blocking home-shard =fiber_io_reactor_poll_nowait(r, wid, 0, ...)= + =fiber_io_dispatch_batch_inline=, preserves =slow_n > 0= residual dispatch (code =8=), issues =WHALF= (=woken >> 1=) sleeper wakeups, jumps directly into harvested =%fiber-k=, and defers to =%worker-dispatch ctx 0= (code =1=) when home shard is empty/busy so sibling-shard =poll-mode = 2= remains intact.
+
+** Gate G3--G6 Verification Evidence
+
+- *Gate G3 (Formal Verification — 100% Pass)*:
+  - *Quint*: [[file:../models/quint/fiber_p58_sched_fastpark_ioharvest_smp.qnt][fiber_p58_sched_fastpark_ioharvest_smp.qnt]] — =10,000 / 10,000= traces, *0 violations* across all 5 safety/liveness invariants (=inv_p1_no_double_wake=, =inv_p1_reclaim_exclusive=, =inv_p1_no_lost_wakeup=, =inv_p2_steal_before_iopoll=, =inv_p2_cascade_and_whalf=).
+  - *Lean 4*: [[file:../models/lean/FiberP58SchedFastparkIoHarvestProof.lean][FiberP58SchedFastparkIoHarvestProof.lean]] — *8 machine-checked theorems*, *0 warnings, 0 sorry* (exact single-resume linearity across all 3 ABA-free =exchange= outcomes, Dekker linearization order, =Steal-Before-IoPoll=, unconditional steal-cascade wake, zero =slow_n= drop, and =WHALF= wakeup bound).
+  - *CBMC 6.11 PSO*: [[file:../models/cbmc/fiber_p58_sched_fastpark_ioharvest_pso.c][fiber_p58_sched_fastpark_ioharvest_pso.c]] — =--mm pso --unwind 8=: *0 of 18 assertions failed*, *8/8 targeted mutants killed* (=MUTANT_1..MUTANT_8=).
+- *Gate G4 (Official C + JS Module Build — 100% Clean)*:
+  - 3 owned Gambit files touched (strictly =< 1,000= lines each): =channel-recv.scm= (783 lines), =io/reactor.scm= (904 lines), =io/park.scm= (987 lines); *=FILES_OVER_1000=0=*, *=HYGIENE_HITS=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3989*), =p=4= (*3988*), *5/5 consecutive =p=12=* (*3987, 3988, 3989, 3987, 3988*).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121*, 0 failed across all 4 root files).
+- *Gate G6 (Interleaved =N=7= ABBA P58 vs P57v2 + Same-Session =N=3= Rust Tokio, =p=12=, Host Load 11.2)*:
+  - *P58 / P57v2 Geomeans*: *=ALL_20_GEOMEAN = 1.0415x (+4.15%)=*, *=IO_11_GEOMEAN = 1.0453x (+4.53%)=* (*=IO_11_P50 = -3.41%=*, *=IO_11_P99 = +0.08%=* / *=-5.11%=* in isolated =N=11= tight ABBA, *=IO_11_CPU = -4.01%=*), *=SCHED_7_GEOMEAN = 1.0675x (+6.75%)=*.
+  - *Same-Session vs Rust Tokio (18 matched)*: *=OVERALL_VS_RUST = 1.2247x=*, *=SCHED_VS_RUST = 2.2363x=*, *=IO_VS_RUST = 0.8349x=* (up from =0.8079x= at P57v2).
+  - Headline per-workload P58 / P57v2 wins:
+    - =ht_generator_stream=: *=+45.8%=* (=53.6M -> 78.1M=, =p50 -7.7%=, =p99 -18.9%=, =cpu -11.7%=, *=1.78x Rust=*).
+    - =ht_effect_pingpong=: *=+18.5%=* (=9.24M -> 10.95M=, =p50 -4.8%=, =cpu -6.0%=, *=1.46x Rust=*).
+    - =ht_async_dns_resolve=: *=+33.2%=* (=p99 -13.6%=, *=1.32x Rust=*).
+    - =ht_async_udp_echo=: *=+17.7%=* (=p50 -16.1%=, =cpu -2.6%=, *=1.00x Rust=*).
+    - =ht_async_buf_lines=: *=+17.5%=* (=p99 -40.6%=, =cpu -2.9%=).
+    - =ht_async_pipe_pingpong=: *=+8.2%=* (=p50 -5.9%=; =p99 -36.2%= in isolated =N=11= ABBA).
+    - =ht_async_tcp_fanout_128=: *=+4.7%=* (=p99 -19.1%=, =cpu -1.5%=).
+    - =ht_async_unix_echo=: *=+4.1%=* (=p99 -15.0%=, *=0.99x Rust=*).
+    - =ht_async_tcp_select_mux=: =+0.2%= (=p50 -28.3%=, =p99 -20.0%=, =cpu -28.2%=; =+15.5%= in isolated =N=11= ABBA).
+    - Untouched controls stable: =lexa_cap_tail = 1.008x=, =ht_sem_fast = 0.991x=, =ht_async_bidir_copy = 0.994x=.
