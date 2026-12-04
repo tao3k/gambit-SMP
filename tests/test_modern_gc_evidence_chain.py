@@ -5292,7 +5292,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         # P1A/P1B: convoy-breaking zero-alloc local-switch OS hint + AIMD threshold feedback
         for sym in (
             "___conc_yield_local_switch_os_hint(",
-            "___conc_yield_adapt_threshold(",
+            "___conc_yield_adapt_threshold",
             "___time_get_monotonic_ns",
         ):
             self.assertIn(sym, thr_ops)
@@ -5867,7 +5867,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 66. Wave 62:", blueprint)
         self.assertIn("Root Cause 40 (Wave 62 — Completed)", progress)
-        self.assertIn("Root Cause 41 (Wave 63+", progress)
+        self.assertIn("Root Cause 41 (Wave 63", progress)
 
         # Section 19 helpers in conc_primitives.h
         for sym in (
@@ -6059,7 +6059,155 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(w62["runtimeTsanQualification"]["compiledSrfi230O1Tsan"])
         self.assertEqual(w62["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
         self.assertEqual(w62["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]["gambitOutrightWins"], 4)
-        self.assertEqual(len(receipt["artifactSha256"]), 136)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 136)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave63_census_drain_batch_rollover_pair_and_tuniv2_modularization(self) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        w63 = receipt["verificationResults"][
+            "wave63CensusDrainBatchRolloverPairAndTUniv2Modularization"
+        ]
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        thr_ops = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        tuniv2_coord = (ROOT / "vendor/gambit/gsc/_t-univ-2.scm").read_text()
+
+        self.assertIn("* 67. Wave 63:", blueprint)
+        self.assertIn("Root Cause 41 (Wave 63 — Completed)", progress)
+        self.assertIn("Root Cause 42 (Wave 64+", progress)
+
+        for sym in (
+            "___conc_census_queue_prefetch_valid",
+            "___conc_census_drain_dispatch",
+            "___conc_census_batch_flush_needed",
+            "___conc_census_drain_must_continue",
+            "___conc_mark_prefetch_useful",
+            "___conc_yield_adapt_threshold_severe",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        for sym in (
+            "___conc_census_drain_must_continue(",
+            "___conc_census_queue_prefetch_valid(",
+            "___conc_census_drain_dispatch(",
+            "___conc_census_batch_flush_needed(",
+        ):
+            self.assertIn(sym, copy_plan)
+
+        self.assertIn("gc_rollover_pair", copy_res)
+        self.assertIn("___conc_mark_prefetch_useful(", copy_res)
+        self.assertIn("___conc_yield_adapt_threshold_severe(", thr_ops)
+
+        self.assertIn("T_UNIV_2_SOURCES =", gsc_mk)
+        self.assertIn("_t-univ-2.c: $(T_UNIV_2_SOURCES)", gsc_mk)
+        for fn in (
+            "macros-and-class-helpers.scm",
+            "rtlib-features.scm",
+            "old-rtlib-features.scm",
+            "module-hooks-and-gen.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/gsc/_t-univ-2" / fn).is_file())
+            self.assertIn(f'(include "_t-univ-2/{fn}")', tuniv2_coord)
+
+        lean_txt = (ROOT / w63["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertEqual(w63["lean4UnboundedNProof"]["publicTheorems"], 24)
+        self.assertEqual(w63["lean4UnboundedNProof"]["cumulativeLeanFiles"], 45)
+        self.assertEqual(w63["lean4UnboundedNProof"]["cumulativeLeanTheorems"], 1026)
+        self.assertEqual(w63["lean4UnboundedNProof"]["sorryCount"], 0)
+        for thm in (
+            "census_q_prefetch_in_bounds",
+            "census_q_prefetch_empty_false",
+            "census_q_prefetch_boundary_false",
+            "census_q_prefetch_monotone_count",
+            "census_dispatch_leaf_zero",
+            "census_dispatch_empty_zero",
+            "census_dispatch_small_plain_one",
+            "census_dispatch_large_plain_two",
+            "census_dispatch_special_three",
+            "census_dispatch_exhaustive",
+            "census_batch_fits_after_flush",
+            "census_batch_zero_no_flush",
+            "census_batch_overflow_triggers_flush",
+            "census_drain_incomplete_when_batch_nonempty",
+            "census_drain_incomplete_when_queue_nonempty",
+            "census_drain_stops_on_failure",
+            "census_drain_done_implies_both_empty",
+            "mark_prefetch_skips_inside_mature",
+            "mark_prefetch_allows_zero_mskip",
+            "mark_prefetch_allows_outside_mature",
+            "yield_severe_in_bounds",
+            "yield_severe_drops_32_to_16",
+            "yield_severe_recovers_16_to_32",
+            "tuniv2_split_cumulative_lines",
+        ):
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+
+        cbmc_txt = (ROOT / w63["cbmcWave63DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        for mut in (
+            "MUTANT_CENSUS_PREFETCH_OFF_BY_ONE",
+            "MUTANT_CENSUS_DISPATCH_WEAK_AS_PLAIN",
+            "MUTANT_CENSUS_BATCH_NO_FLUSH_OVERFLOW",
+            "MUTANT_CENSUS_DRAIN_DROP_TAIL_RECHECK",
+            "MUTANT_MARK_PREFETCH_MATURE_NOT_SKIPPED",
+            "MUTANT_YIELD_SEVERE_STUCK_AT_ZERO_OR_32",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w63["zeroAbiBreak"])
+        self.assertEqual(w63["publicHeaderChurn"], 0)
+        self.assertEqual(w63["gscBootChurn"], 0)
+        self.assertEqual(w63["cbmcWave63DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w63["cbmcWave63DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w63["cbmcWave63DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w63["cbmcWave63DirectIncludeProductionPso"]["cumulativeCbmcModels"], 57)
+        self.assertEqual(w63["cbmcWave63DirectIncludeProductionPso"]["backCompatWave45To62Passed"], 18)
+        self.assertEqual(w63["cbmcWave63PsoMutants"]["killed"], 6)
+
+        m = w63["censusDrainBatchAndRolloverPairCodegen"]
+        self.assertEqual(m["gcMarkRolloverChunkColdInsnsBefore"], 30)
+        self.assertEqual(m["gcMarkRolloverChunkColdInsnsAfter"], 10)
+        self.assertEqual(m["gcMarkRolloverChunkColdSpMemAfter"], 2)
+        self.assertEqual(m["censusArrayInsnsAfter"], 495)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 880)
+        self.assertEqual(m["markArraySlowInsnsAfter"], 985)
+        self.assertEqual(m["threadYieldInsnsAfter"], 240)
+        self.assertEqual(m["threadYieldBlAfter"], 0)
+
+        mod = w63["losslessFinalTUniv2Modularization"]
+        self.assertEqual(mod["origLines"], 6324)
+        self.assertEqual(mod["disasmBodyLinesVerified"], 307265)
+        self.assertEqual(mod["disasmFullLinesVerified"], 307266)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 173152)
+
+        self.assertEqual(w63["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 718)
+        self.assertEqual(w63["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 70)
+        self.assertEqual(w63["runtimeAsanUbsanQualification"]["passed"], 116)
+        self.assertEqual(w63["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w63["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w63["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w63["runtimeTsanQualification"]["passed"], 116)
+        self.assertEqual(w63["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w63["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w63["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w63["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(w63["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]["gambitOutrightWins"], 5)
+        self.assertAlmostEqual(
+            w63["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]["gambitOverRustGeomean"],
+            1.0426,
+            places=4,
+        )
+        self.assertEqual(len(receipt["artifactSha256"]), 138)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
