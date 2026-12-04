@@ -4889,7 +4889,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 61. Wave 57:", blueprint)
         self.assertIn("Root Cause 35 (Wave 57 — Completed)", progress)
-        self.assertIn("Root Cause 36 (Wave 58+", progress)
+        self.assertIn("Root Cause 36 (Wave 58", progress)
 
         # Section 14 helpers in conc_primitives.h
         for sym in (
@@ -5042,7 +5042,211 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["stressPassed"], 310)
         self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 634)
         self.assertEqual(w57["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 126)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 126)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave58_steal_preflight_yield_key_rest_and_arm_x86_modularization(self) -> None:
+        """Verify Wave 58 steal pre-flight gate, fast-relax yield guard, sentinel-eliminated get_key_rest, 2-stage GC prefetch, gsc/_arm.scm + gsc/_x86.scm modularization, and formal models."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        thr_ops = (ROOT / "vendor/gambit/lib/_thread/smp-thread-ops.scm").read_text()
+        thr_tq = (ROOT / "vendor/gambit/lib/_thread/smp-time-and-queues.scm").read_text()
+        rest_hosts = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        arm_orch = (ROOT / "vendor/gambit/gsc/_arm.scm").read_text()
+        x86_orch = (ROOT / "vendor/gambit/gsc/_x86.scm").read_text()
+
+        self.assertIn("* 62. Wave 58:", blueprint)
+        self.assertIn("Root Cause 36 (Wave 58 — Completed)", progress)
+        self.assertIn("Root Cause 37 (Wave 59+", progress)
+
+        # Section 15 helpers in conc_primitives.h
+        for sym in (
+            "___CONC_STEAL_PREFLIGHT_SKIP",
+            "___CONC_STEAL_PREFLIGHT_CLEAR_BIT",
+            "___CONC_STEAL_PREFLIGHT_ATTEMPT",
+            "___conc_steal_preflight",
+            "___conc_yield_fast_relax_due",
+            "___conc_key_rest_reg2_match_sentinel",
+            "___conc_key_rest_pair_rem",
+            "___conc_gc_prefetch_stage_valid",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        # P1A/P1B: lock-free 3-way steal pre-flight + outlined stale-bit clearer + fast-relax yield + DRF runq_bit_active_
+        for sym in (
+            "##thread-yield-steal-clear-stale!",
+            "___conc_steal_preflight(",
+            "___conc_yield_fast_relax_due(",
+        ):
+            self.assertIn(sym, thr_ops)
+        self.assertIn("___WORD_LOAD_RELAXED(&tps->mem.runq_bit_active_)", thr_tq)
+        self.assertIn("___WORD_STORE_RELAXED(&tps->mem.runq_bit_active_, 1)", thr_tq)
+        self.assertIn("___WORD_STORE_RELAXED(&tps->mem.runq_bit_active_, 0)", thr_tq)
+
+        # P2: algebraic sentinel keyword matching & descending scan pointer
+        self.assertIn("___conc_key_rest_reg2_match_sentinel(", rest_hosts)
+        self.assertIn("while (scan - fp_cur >= 2)", rest_hosts)
+
+        # P3A: 2-stage read-only GC prefetch in mark_cells_slow & lookahead in census_array
+        self.assertIn("___conc_gc_prefetch_stage_valid(", copy_res)
+        self.assertIn("cells[7]", copy_res)
+        self.assertIn("cells[4]", copy_res)
+        self.assertIn("___conc_gc_prefetch_stage_valid(", copy_plan)
+        self.assertIn("start[5]", copy_plan)
+
+        # P4: lossless 0-byte-diff gsc/_arm.scm (2,084L) & gsc/_x86.scm (2,046L) modularization
+        self.assertIn("ARM_SOURCES =", gsc_mk)
+        self.assertIn("X86_SOURCES =", gsc_mk)
+        self.assertIn("_arm.c: $(ARM_SOURCES)", gsc_mk)
+        self.assertIn("_x86.c: $(X86_SOURCES)", gsc_mk)
+        arm_frags = (
+            "arch-operands-and-branches.scm",
+            "shifts-and-alu.scm",
+            "compare-move-and-mul.scm",
+            "load-store.scm",
+            "encoding-and-thumb.scm",
+        )
+        arm_lines = 0
+        for frag in arm_frags:
+            self.assertIn(f'(include "_arm/{frag}")', arm_orch)
+            fp = ROOT / "vendor/gambit/gsc/_arm" / frag
+            self.assertTrue(fp.is_file())
+            arm_lines += len(fp.read_text().splitlines())
+        arm_pre = len([ln for ln in arm_orch.splitlines() if '(include "_arm/' not in ln])
+        self.assertEqual(arm_pre + arm_lines, 2084)
+
+        x86_frags = (
+            "arch-operands-and-listing.scm",
+            "encoding-and-pseudo.scm",
+            "alu-and-system.scm",
+            "control-stack-and-shifts.scm",
+            "unary-mul-and-extend.scm",
+            "bitops-cmov-and-io.scm",
+        )
+        x86_lines = 0
+        for frag in x86_frags:
+            self.assertIn(f'(include "_x86/{frag}")', x86_orch)
+            fp = ROOT / "vendor/gambit/gsc/_x86" / frag
+            self.assertTrue(fp.is_file())
+            x86_lines += len(fp.read_text().splitlines())
+        x86_pre = len([ln for ln in x86_orch.splitlines() if '(include "_x86/' not in ln])
+        self.assertEqual(x86_pre + x86_lines, 2046)
+
+        # P3B: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w58 = receipt["verificationResults"]["wave58StealPreflightYieldKeyRestAndArmX86Modularization"]
+        lean_w58 = (ROOT / w58["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w58, re.M))
+        for thm in (
+            "steal_preflight_contended_skips",
+            "steal_preflight_unlocked_nonempty_attempts",
+            "steal_preflight_stale_bit_clears",
+            "steal_preflight_clean_empty_skips",
+            "steal_preflight_attempt_iff",
+            "steal_preflight_clear_bit_iff",
+            "steal_preflight_no_local_lock_unless_attempt",
+            "steal_preflight_clear_bit_lock_savings",
+            "clear_bit_under_lock_no_lost_enqueue",
+            "yield_fast_relax_disjoint_peer_poll",
+            "yield_fast_relax_exact_equivalence",
+            "yield_relax_iters_bounds",
+            "yield_fast_relax_density_in_block",
+            "reg2_sentinel_match_exact",
+            "reg2_sentinel_nbkey1_never_slot1",
+            "pair_rem_bounded",
+            "pair_rem_step",
+            "pair_rem_matches_legacy_fnk",
+            "pair_rem_exhausted",
+            "gc_prefetch_index_in_bounds",
+            "gc_prefetch_two_stage_monotonic",
+            "arm_split_line_conservation",
+            "x86_split_line_conservation",
+            "wave58_cumulative_modularized_lines",
+        ):
+            self.assertRegex(lean_w58, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w58 = (ROOT / w58["cbmcWave58DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w58)
+        for sym in (
+            "MUTANT_CLEAR_WITHOUT_RECHECK",
+            "MUTANT_IGNORE_CONTENDED_LOCK",
+            "MUTANT_FAST_RELAX_ON_STRIDE8",
+            "MUTANT_WRONG_KW1_SENTINEL",
+            "MUTANT_OFF_BY_ONE_PAIR_REM",
+            "MUTANT_PREFETCH_OOB_BOUND",
+        ):
+            self.assertIn(sym, cbmc_w58)
+            self.assertIn(sym, blueprint)
+
+        self.assertTrue(w58["zeroAbiBreak"])
+        self.assertEqual(w58["publicHeaderChurn"], 0)
+        self.assertEqual(w58["gscBootChurn"], 0)
+        self.assertEqual(w58["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w58["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w58["lean4UnboundedNProof"]["warningCount"], 0)
+        self.assertEqual(w58["lean4UnboundedNProof"]["theoremsProved"], 24)
+        self.assertEqual(w58["lean4UnboundedNProof"]["cumulativeLean4Files"], 40)
+        self.assertEqual(w58["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 906)
+        self.assertEqual(w58["cbmcWave58DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w58["cbmcWave58DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w58["cbmcWave58DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w58["cbmcWave58DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w58["cbmcWave58DirectIncludeProductionPso"]["cumulativeCbmcModels"], 52)
+        self.assertEqual(w58["cbmcWave58DirectIncludeProductionPso"]["backCompatWave45To57Passed"], 13)
+        self.assertEqual(w58["cbmcWave58PsoMutants"]["killed"], 6)
+
+        m = w58["stealPreflightYieldKeyRestAndGcPrefetch"]
+        self.assertEqual(m["threadYieldSpAfter"], 4)
+        self.assertEqual(m["threadYieldFrameBytesAfter"], 32)
+        self.assertEqual(m["threadYieldBlAfter"], 0)
+        self.assertEqual(m["threadYieldStealClearStaleInsns"], 125)
+        self.assertEqual(m["fastHandlerGetKeyRestInsnsAfter"], 268)
+        self.assertEqual(m["fastHandlerGetKeyRestSpAfter"], 3)
+        self.assertEqual(m["fastHandlerGetKeyRestCcmpX12After"], 0)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 889)
+        self.assertEqual(m["markCellsSlowSpAfter"], 202)
+        self.assertEqual(m["markCellsSlowPrfmAfter"], 2)
+        self.assertEqual(m["markCellsSlowPstlAfter"], 0)
+        self.assertEqual(m["censusArrayInsnsAfter"], 495)
+
+        mod = w58["losslessGscArmAndX86CompilerModularization"]
+        self.assertEqual(mod["armOriginalLines"], 2084)
+        self.assertEqual(mod["armObjDisasmDiffBytes"], 0)
+        self.assertEqual(mod["armObjDisasmLinesVerified"], 54586)
+        self.assertEqual(mod["x86OriginalLines"], 2046)
+        self.assertEqual(mod["x86ObjDisasmDiffBytes"], 0)
+        self.assertEqual(mod["x86ObjDisasmLinesVerified"], 93303)
+        self.assertEqual(mod["combinedDisasmLinesVerified"], 147889)
+        self.assertEqual(mod["cumulativeModularizedLines"], 151357)
+
+        self.assertEqual(w58["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w58["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 216)
+        self.assertEqual(w58["unifiedMulticoreMatrixAndStress"]["stressPassed"], 320)
+        self.assertEqual(w58["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 60)
+        self.assertEqual(w58["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 648)
+        self.assertEqual(w58["runtimeAsanUbsanQualification"]["passed"], 106)
+        self.assertEqual(w58["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w58["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w58["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w58["runtimeTsanQualification"]["rawPassed"], 104)
+        self.assertEqual(w58["runtimeTsanQualification"]["wave58FixedRerunP4Passed"], 5)
+        self.assertEqual(w58["runtimeTsanQualification"]["wave58FixedRerunP8Passed"], 5)
+        self.assertEqual(w58["runtimeTsanQualification"]["t6RerunPassed"], 4)
+        self.assertEqual(w58["runtimeTsanQualification"]["t6RerunTotal"], 5)
+        self.assertEqual(w58["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w58["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w58["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertEqual(w58["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 128)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
