@@ -4716,7 +4716,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 60. Wave 56:", blueprint)
         self.assertIn("Root Cause 34 (Wave 56 — Completed)", progress)
-        self.assertIn("Root Cause 35 (Wave 57+", progress)
+        self.assertIn("Root Cause 35 (Wave 57", progress)
 
         # P1 + P2 + P3A: conc_primitives.h Section 3 upgrades & Section 13 helpers
         for sym in (
@@ -4868,7 +4868,181 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(w56["unifiedMulticoreMatrixAndStress"]["stressPassed"], 300)
         self.assertEqual(w56["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 620)
         self.assertEqual(w56["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
-        self.assertEqual(len(receipt["artifactSha256"]), 124)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 124)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave57_two_word_census_quad_copy_reg_key_and_tuniv4_modularization(self) -> None:
+        """Verify Wave 57 two-word census claim, quad-unrolled GC copy + cold rollover, register-only 1..2 keyword get_key_rest, gsc/_t-univ-4.scm modularization, and formal models."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        rest_hosts = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        tuniv4_orch = (ROOT / "vendor/gambit/gsc/_t-univ-4.scm").read_text()
+
+        self.assertIn("* 61. Wave 57:", blueprint)
+        self.assertIn("Root Cause 35 (Wave 57 — Completed)", progress)
+        self.assertIn("Root Cause 36 (Wave 58+", progress)
+
+        # Section 14 helpers in conc_primitives.h
+        for sym in (
+            "___conc_census_two_word_eligible",
+            "___conc_census_two_word_first_mask",
+            "___conc_census_two_word_first_pat",
+            "___conc_census_two_word_second_mask",
+            "___conc_census_two_word_second_pat",
+            "___conc_gc_copy_quads",
+            "___conc_gc_copy_tail",
+            "___conc_key_rest_reg2_eligible",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        # P1: inline two-word census occupancy claim + quad-immediate skip
+        for sym in (
+            "___conc_census_two_word_eligible(",
+            "___conc_census_two_word_first_mask(",
+            "___conc_census_two_word_second_mask(",
+            "___conc_scan_quad_all_imm(",
+            "no-tree-vectorize",
+        ):
+            self.assertIn(sym, copy_plan)
+
+        # P2: quad-unrolled GC copy + quad-skip + cold rollover + GCC no-tree-vectorize
+        for sym in (
+            "gc_mark_rollover_chunk_cold",
+            "___conc_gc_copy_quads(",
+            "___conc_gc_copy_tail(",
+            "___conc_scan_quad_all_imm(",
+            "no-tree-vectorize",
+        ):
+            self.assertIn(sym, copy_res)
+
+        # P3A: register-only 1..2 keyword fast path + tail-called wide host
+        for sym in (
+            "___conc_key_rest_reg2_eligible(",
+            "___rest_fast_get_key_rest_wide",
+        ):
+            self.assertIn(sym, rest_hosts)
+
+        # P4: lossless 0-byte-diff gsc/_t-univ-4.scm modularization (3,798 lines exact)
+        self.assertIn("T_UNIV_4_SOURCES =", gsc_mk)
+        self.assertIn("_t-univ-4.c: $(T_UNIV_4_SOURCES)", gsc_mk)
+        frag_lines = 0
+        for frag in (
+            "types-and-fixnums.scm",
+            "flonums.scm",
+            "pairs-boxes-and-vectors.scm",
+            "strings-tables-and-symbols.scm",
+            "ctrlpt-and-continuations.scm",
+            "bignums-and-host-inline.scm",
+        ):
+            self.assertIn(f'(##include "_t-univ-4/{frag}")', tuniv4_orch)
+            fp = ROOT / "vendor/gambit/gsc/_t-univ-4" / frag
+            self.assertTrue(fp.is_file())
+            frag_lines += len(fp.read_text().splitlines())
+        orch_non_inc = len(
+            [ln for ln in tuniv4_orch.splitlines() if '(##include "_t-univ-4/' not in ln]
+        )
+        self.assertEqual(orch_non_inc + frag_lines, 3798)
+
+        # P3B: Lean 4 unbounded-N proof + direct-include CBMC PSO verification
+        w57 = receipt["verificationResults"]["wave57TwoWordCensusQuadCopyRegKeyAndTUniv4Modularization"]
+        lean_w57 = (ROOT / w57["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_w57, re.M))
+        for thm in (
+            "census_single_two_disjoint",
+            "census_claim_trichotomy",
+            "census_two_word_slot_sum",
+            "census_two_word_first_take_bounds",
+            "census_two_word_rem_bounds",
+            "census_two_word_covers_all_ordinary_crossings",
+            "census_two_word_first_shift_safe_u64",
+            "census_two_word_second_shift_safe_u64",
+            "census_two_word_first_mask_fits_word",
+            "census_two_word_second_mask_fits_word",
+            "census_two_word_slot_partition_iff",
+            "census_two_word_concrete_pair_crossing_31",
+            "census_two_word_concrete_full_second_word",
+            "gc_copy_quad_partition_exact",
+            "gc_copy_tail_strictly_below_4",
+            "gc_copy_quads_pos_above_4",
+            "gc_copy_step_decreases_remaining",
+            "census_quad_trim_preserves_index_sum",
+            "key_rest_reg2_bounds",
+            "key_rest_reg2_rejects_above_2",
+            "key_slot_first_occurrence_wins",
+            "t_univ_4_six_fragment_count",
+            "t_univ_4_exact_line_conservation",
+            "cumulative_modularized_lines_w57",
+        ):
+            self.assertRegex(lean_w57, rf"\btheorem\s+{re.escape(thm)}\b")
+            self.assertIn(thm, blueprint)
+
+        cbmc_w57 = (ROOT / w57["cbmcWave57DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_w57)
+        for sym in (
+            "MUTANT_CENSUS_TWOWORD_DROP_SECOND",
+            "MUTANT_CENSUS_TWOWORD_WRONG_HEAD",
+            "MUTANT_GC_COPY_DROP_TAIL",
+            "MUTANT_GC_COPY_SKIP_RELEASE_FORW",
+            "MUTANT_KEY_REG2_LAST_WINS",
+            "MUTANT_KEY_REG2_ACCEPT_NB3",
+        ):
+            self.assertIn(sym, cbmc_w57)
+            self.assertIn(sym, blueprint)
+
+        self.assertTrue(w57["zeroAbiBreak"])
+        self.assertEqual(w57["publicHeaderChurn"], 0)
+        self.assertEqual(w57["gscBootChurn"], 0)
+        self.assertEqual(w57["lean4UnboundedNProof"]["status"], "PASS")
+        self.assertEqual(w57["lean4UnboundedNProof"]["sorryCount"], 0)
+        self.assertEqual(w57["lean4UnboundedNProof"]["warningCount"], 0)
+        self.assertEqual(w57["lean4UnboundedNProof"]["theoremsProved"], 24)
+        self.assertEqual(w57["lean4UnboundedNProof"]["cumulativeLean4Files"], 39)
+        self.assertEqual(w57["lean4UnboundedNProof"]["cumulativeLean4Theorems"], 882)
+        self.assertEqual(w57["cbmcWave57DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w57["cbmcWave57DirectIncludeProductionPso"]["safeSweepsTotal"], 12)
+        self.assertEqual(w57["cbmcWave57DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w57["cbmcWave57DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w57["cbmcWave57DirectIncludeProductionPso"]["cumulativeCbmcModels"], 51)
+        self.assertEqual(w57["cbmcWave57PsoMutants"]["killed"], 6)
+        m = w57["twoWordCensusQuadCopyAndRegKey"]
+        self.assertEqual(m["censusArrayInsnsAfter"], 495)
+        self.assertEqual(m["censusArraySimdAfter"], 0)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 896)
+        self.assertEqual(m["markCellsSlowSimdAfter"], 12)
+        self.assertEqual(m["markArraySlowInsnsAfter"], 979)
+        self.assertEqual(m["markArraySlowSimdAfter"], 12)
+        self.assertEqual(m["fastHandlerGetKeyRestInsnsAfter"], 268)
+        self.assertEqual(m["fastHandlerGetKeyRestBlAfter"], 0)
+        self.assertEqual(m["fastHandlerGetKeyRestSpAfter"], 3)
+        self.assertEqual(m["fastHandlerGetKeyRestFrameBytesAfter"], 16)
+        self.assertEqual(m["fastHandlerGetKeyRestSimdAfter"], 0)
+        self.assertEqual(w57["losslessGscTUniv4CompilerModularization"]["tUniv4ObjDisasmDiffBytes"], 0)
+        self.assertEqual(w57["losslessGscTUniv4CompilerModularization"]["tUniv4ObjDisasmLinesVerified"], 184396)
+        self.assertEqual(w57["losslessGscTUniv4CompilerModularization"]["cumulativeModularizedLines"], 147227)
+        self.assertEqual(w57["runtimeAsanUbsanQualification"]["passed"], 104)
+        self.assertEqual(w57["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w57["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w57["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w57["runtimeTsanQualification"]["rawPassed"], 103)
+        self.assertEqual(w57["runtimeTsanQualification"]["t6RerunPassed"], 5)
+        self.assertEqual(w57["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertTrue(w57["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w57["runtimeTsanQualification"]["totalTsanWarnings"], 0)
+        self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["officialMulticorePassed"], 100)
+        self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["adversarialPassed"], 212)
+        self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["stressPassed"], 310)
+        self.assertEqual(w57["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 634)
+        self.assertEqual(w57["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        self.assertEqual(len(receipt["artifactSha256"]), 126)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
