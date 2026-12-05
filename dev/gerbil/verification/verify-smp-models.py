@@ -2174,6 +2174,29 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Model 72 (M38): Unified Stage-0 Frontend Content-Addressed Cache
+    m72_ok_qnt = instantiate_model(
+        tmp_dir,
+        "unified_stage0_frontend_cas",
+        {"N_MODS": 3, "FAULT_MODE": 0},
+        "m72_ok",
+    )
+    ok &= run_tlc(m72_ok_qnt, "M72_unified_stage0_frontend_cas[tlc,m=3]", "init", "safetyInv")
+    for f_id in range(1, 9):
+        m72_f_qnt = instantiate_model(
+            tmp_dir,
+            "unified_stage0_frontend_cas",
+            {"N_MODS": 3, "FAULT_MODE": f_id},
+            f"m72_f{f_id}",
+        )
+        ok &= run_tlc(
+            m72_f_qnt,
+            f"M72_unified_stage0_frontend_cas[tlc,fault={f_id}]",
+            "init",
+            "safetyInv",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2354,6 +2377,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=60,
         shards=min(8, os.cpu_count() or 4),
     )
+    m72_sim_qnt = instantiate_model(
+        tmp_dir,
+        "unified_stage0_frontend_cas",
+        {"N_MODS": 6, "FAULT_MODE": 0},
+        "m72_sim",
+    )
+    ok &= run_quint_sim(
+        m72_sim_qnt,
+        f"M72_unified_stage0_frontend_cas[{sim.label},m=6,len=60,{m58_tag_k}]",
+        "init",
+        "safetyInv",
+        samples=m58_samples,
+        steps=60,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -2450,8 +2488,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 13 * max(1000000, args.samples)) // 1000
-            print(f"ALL_38_BUILD_TEST_MODELS_272_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 14 * max(1000000, args.samples)) // 1000
+            print(f"ALL_39_BUILD_TEST_MODELS_280_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

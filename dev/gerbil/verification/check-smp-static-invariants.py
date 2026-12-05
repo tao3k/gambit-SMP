@@ -1675,6 +1675,39 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3bf] missing required Model-71 lazy unified library-stage CAS construct `{req}`"
                 )
 
+    # Rule 3bg: Model 72 (unified_stage0_frontend_cas.qnt) binding:
+    #   - std/make/cas.ss: `cas-stage0-non-hermetic?` fail-closed compile-time IO guard,
+    #     two-level `cas-make-stage0-cache-hook` (`gerbil-stage0-deps-v1` / `gerbil-stage0-out-v1`),
+    #     active-dep wait check (`need-deps`) before hashing dep files, writable COW
+    #     materialization with causal mtimes, and mid-expansion input race refusal.
+    #   - std/make.ss: `make-ensure-stage0-cache!` sharing the single `exe-cas-st` store/lease,
+    #     `gx#__module-source-fingerprints` include capture & transitive non-stdlib dep closure in
+    #     `+stage0-worker-loop-expr+`, and Stage-0 CAS lookup BEFORE spawning/acquiring a
+    #     Stage-0 `gxi` worker (bypassing lookup on `settings-force`).
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "(def (cas-stage0-non-hermetic?",
+            "(def (cas-make-stage0-cache-hook",
+            "'gerbil-stage0-deps-v1",
+            "'gerbil-stage0-out-v1",
+            "'need-deps",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bg] missing required Model-72 Stage-0 frontend CAS construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (make-ensure-stage0-cache!",
+            "gx#__module-source-fingerprints",
+            "stage0-cas-hook",
+            "(not (settings-force settings))",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bg] missing required Model-72 Stage-0 CAS integration construct `{req}`"
+                )
+
     return errors
 
 
@@ -1759,6 +1792,55 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             errors.append(
                 "src/build/build-libgerbil.ss: [Rule 3ap] duplicated `hw.perflevel0.physicalcpu` sysctl probe (delegate to canonical `available-perf-cores`)"
             )
+
+    # Rule 4e (Checklist #11): Forbid internal milestone/blueprint progress namespaces
+    # (`M<N>`, `m<N>-*`, `m<N>pkg`, `B1`..`B9`) in production code, comments, docs, and
+    # semantic build test suites (only domain-semantic names may enter the codebase).
+    milestone_ns_re = re.compile(
+        r"\b(?:M[0-9]{1,2}|B[1-9])\b|\bm[0-9]{2}(?:[-_][a-zA-Z]|pkg|herm|nh|tiny|ext|app)"
+    )
+    rule4e_prod_paths: list[Path] = []
+    for sub in ("gerbil/runtime", "gerbil/expander", "gerbil/compiler", "std/make", "tools"):
+        d = src_root / sub
+        if d.is_dir():
+            rule4e_prod_paths.extend(sorted(d.rglob("*.ss")))
+    for single in ("std/make.ss", "std/build-script.ss"):
+        p = src_root / single
+        if p.is_file():
+            rule4e_prod_paths.append(p)
+    build_doc = src_root.parent / "doc" / "reference" / "dev" / "build.md"
+    if build_doc.is_file():
+        rule4e_prod_paths.append(build_doc)
+    for fpath in rule4e_prod_paths:
+        txt = fpath.read_text(encoding="utf-8", errors="replace")
+        m = milestone_ns_re.search(txt)
+        if m:
+            ln = txt.count("\n", 0, m.start()) + 1
+            rel_disp = fpath.relative_to(src_root.parent).as_posix()
+            errors.append(
+                f"{rel_disp}:L{ln}: [Rule 4e] forbidden milestone/blueprint namespace `{m.group(0)}` "
+                f"(use domain-semantic names only)"
+            )
+    build_tests_dir = src_root / "gerbil" / "test" / "build"
+    if build_tests_dir.is_dir():
+        for tpath in sorted(build_tests_dir.glob("*-test.ss")):
+            m_leg = re.match(r"^m([0-9]+)-test\.ss$", tpath.name)
+            if m_leg:
+                if int(m_leg.group(1)) >= 31:
+                    errors.append(
+                        f"src/gerbil/test/build/{tpath.name}: [Rule 4e] forbidden new milestone-numbered test file "
+                        f"(use domain-semantic filename)"
+                    )
+                continue
+            txt = tpath.read_text(encoding="utf-8", errors="replace")
+            m = milestone_ns_re.search(txt)
+            if m:
+                ln = txt.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"src/gerbil/test/build/{tpath.name}:L{ln}: [Rule 4e] forbidden milestone/blueprint namespace "
+                    f"`{m.group(0)}` in semantic test suite (use domain-semantic names only)"
+                )
+
     return scanned, errors
 
 
