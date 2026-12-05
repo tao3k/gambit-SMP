@@ -1572,6 +1572,27 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3bc] missing required Model-68 LPT priority ready-queue construct `{req}`"
                 )
 
+    # Rule 3bd: Model 69 (cross_pkg_exe_stage_and_pcore_gsc_pool.qnt) binding:
+    #   - gerbil/compiler/driver.ss:
+    #       1. `extract-abi-cc-flags` helper + cross-package `external-pkg?` check in
+    #          `resolve-exe-shared-stage` (preserving strict same-pkg & entry matching while
+    #          reusing ABI-compatible external `.bundle-obj/*.o` stages).
+    #       2. P-core-bounded `gsc-worker-pool-cap` (`(max 1 (min c p mem-cap))`), adaptive
+    #          `env-with-worker-gambopt environment #f`, and watermark `(when (> h0 gc-thresh) (##gc))`.
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (extract-abi-cc-flags",
+            "(external-pkg?",
+            "(extract-abi-cc-flags saved-cc)",
+            "(max 1 (min c p mem-cap))",
+            "(when (> h0 gc-thresh) (##gc))",
+            "environment #f (worker-heap-cap-kb cap)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bd] missing required Model-69 cross-pkg exe reuse / P-core gsc pool construct `{req}`"
+                )
+
     return errors
 
 

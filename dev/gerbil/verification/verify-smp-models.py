@@ -2105,6 +2105,29 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         for res in pool.map(_run_tlc_group, tlc_suite):
             ok &= res
 
+    # Model 69 (M35): Cross-Package External Precompiled Stage Reuse & P-Core gsc Worker Pool
+    m69_ok_qnt = instantiate_model(
+        tmp_dir,
+        "cross_pkg_exe_stage_and_pcore_gsc_pool",
+        {"N_MODS": 3, "N_CORES": 3, "N_PCORES": 2, "N_MEM_GB": 4, "FAULT_MODE": 0},
+        "m69_ok",
+    )
+    ok &= run_tlc(m69_ok_qnt, "M69_cross_pkg_exe_stage_and_pcore_gsc_pool[tlc,m=3,c=3,p=2]", "init", "safetyInv")
+    for f_id in range(1, 9):
+        m69_f_qnt = instantiate_model(
+            tmp_dir,
+            "cross_pkg_exe_stage_and_pcore_gsc_pool",
+            {"N_MODS": 3, "N_CORES": 3, "N_PCORES": 2, "N_MEM_GB": 4, "FAULT_MODE": f_id},
+            f"m69_f{f_id}",
+        )
+        ok &= run_tlc(
+            m69_f_qnt,
+            f"M69_cross_pkg_exe_stage_and_pcore_gsc_pool[tlc,fault={f_id}]",
+            "init",
+            "safetyInv",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2240,6 +2263,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sim_specs), os.cpu_count() or 4)) as pool:
         for res in pool.map(_run_sim_item, sim_specs):
             ok &= res
+    m69_sim_qnt = instantiate_model(
+        tmp_dir,
+        "cross_pkg_exe_stage_and_pcore_gsc_pool",
+        {"N_MODS": 6, "N_CORES": 12, "N_PCORES": 8, "N_MEM_GB": 32, "FAULT_MODE": 0},
+        "m69_sim",
+    )
+    ok &= run_quint_sim(
+        m69_sim_qnt,
+        f"M69_cross_pkg_exe_stage_and_pcore_gsc_pool[{sim.label},m=6,c=12,p=8,len=60,{m58_tag_k}]",
+        "init",
+        "safetyInv",
+        samples=m58_samples,
+        steps=60,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -2336,8 +2374,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 10 * max(1000000, args.samples)) // 1000
-            print(f"ALL_35_BUILD_TEST_MODELS_248_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 11 * max(1000000, args.samples)) // 1000
+            print(f"ALL_36_BUILD_TEST_MODELS_256_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
