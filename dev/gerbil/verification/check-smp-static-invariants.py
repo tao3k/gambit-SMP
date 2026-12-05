@@ -1614,7 +1614,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     if rel_path == "std/make.ss":
         for req in (
             "(active-dynamic-stage-obj-jobs pkg-bundle-dir)",
-            "(build-directory-bundle! pkg-bundle-dir #f)",
+            "(build-directory-bundle! pkg-bundle-dir #f",
             "`(link-package-bundle ,pkg-bundle-dir)",
             "(not bundle-linked-in-dag?)",
         ):
@@ -1706,6 +1706,36 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3bg] missing required Model-72 Stage-0 CAS integration construct `{req}`"
+                )
+
+    # Rule 3bh: Model 73 (unified_bundle_link_cas.qnt) binding:
+    #   - std/make/cas.ss: `cas-make-bundle-link-cache-hook` sharing single CasStore & CasLease,
+    #     binding ABI, pkg-tag, linker flags + static archives, module rows, `.o` SHA-256 and
+    #     `.c` `#ifdef ___LINKER_INFO` (`cas-extract-c-linker-info`), writable atomic COW
+    #     materialization with causal mtime, and mid-link input race refusal.
+    #   - std/make.ss: `make-ensure-bundle-link-cache!` sharing `exe-cas-st` (slot 5) under
+    #     the lazy `use-dyn-stage-cas?` gate, wired into `build-directory-bundle!` with `force?` bypass.
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "(def (cas-make-bundle-link-cache-hook",
+            "'gerbil-pkg-bundle-cas-v1",
+            "cas-extract-c-linker-info",
+            "cas-file-sha256-memo",
+            "file-last-access-and-modification-times-set!",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bh] missing required Model-73 bundle link CAS construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (make-ensure-bundle-link-cache!",
+            "bundle-cas-hook",
+            "bundle-link-cas-stats",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bh] missing required Model-73 bundle link CAS integration construct `{req}`"
                 )
 
     return errors

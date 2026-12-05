@@ -2174,7 +2174,7 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
-    # Model 72 (M38): Unified Stage-0 Frontend Content-Addressed Cache
+    # Model 72: Unified Stage-0 Frontend Content-Addressed Cache
     m72_ok_qnt = instantiate_model(
         tmp_dir,
         "unified_stage0_frontend_cas",
@@ -2194,6 +2194,29 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             f"M72_unified_stage0_frontend_cas[tlc,fault={f_id}]",
             "init",
             "safetyInv",
+            expect_fail=True,
+        )
+
+    # Model 73: Unified Package Bundle Link CAS (`libgerbil-bundle.o1`)
+    m73_ok_qnt = instantiate_model(
+        tmp_dir,
+        "unified_bundle_link_cas",
+        {"MAX_TIME": 5, "FAULT_MODE": 0},
+        "m73_ok",
+    )
+    ok &= run_tlc(m73_ok_qnt, "M73_unified_bundle_link_cas[tlc,t=5]", "init", "inv_All")
+    for f_id in range(1, 9):
+        m73_f_qnt = instantiate_model(
+            tmp_dir,
+            "unified_bundle_link_cas",
+            {"MAX_TIME": 5, "FAULT_MODE": f_id},
+            f"m73_f{f_id}",
+        )
+        ok &= run_tlc(
+            m73_f_qnt,
+            f"M73_unified_bundle_link_cas[tlc,fault={f_id}]",
+            "init",
+            "inv_All",
             expect_fail=True,
         )
 
@@ -2390,6 +2413,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "safetyInv",
         samples=m58_samples,
         steps=60,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    m73_sim_qnt = instantiate_model(
+        tmp_dir,
+        "unified_bundle_link_cas",
+        {"MAX_TIME": 30, "FAULT_MODE": 0},
+        "m73_sim",
+    )
+    ok &= run_quint_sim(
+        m73_sim_qnt,
+        f"M73_unified_bundle_link_cas[{sim.label},t=30,len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        samples=m58_samples,
+        steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
     return ok
