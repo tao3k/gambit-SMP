@@ -1813,6 +1813,50 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bj] missing required Model-75 WitnessTree integration `{req}`")
 
+    # Rule 3bk: Model 76 (whole_package_snapshot_and_exe_link_cas.qnt) binding:
+    #   - std/make/cas/snapshot.ss: `cas-make-pkg-snapshot-hook`, `gerbil-pkg-snapshot-v1`,
+    #     `snap-capture-baseline` shared-libdir isolation, `cas-has-blob?` pre-verify & atomic
+    #     rollback, and `cas-resolve-ld-native-libs` + `witness-digest` Merkle binding.
+    #   - std/make/cas/hooks.ss & gerbil/compiler/driver.ss: `gerbil-exe-link-cas-v1`
+    #     final linked executable CAS hook with executable bit & causal mtime.
+    #   - std/make.ss (aggregated build/*): `make-ensure-pkg-snapshot-cache!`,
+    #     `bs-try-pkg-snapshot-hit!`, and `bs-publish-pkg-snapshot!`.
+    if rel_path == "std/make/cas/snapshot.ss":
+        for req in (
+            "(def (cas-make-pkg-snapshot-hook",
+            "'gerbil-pkg-snapshot-v1",
+            "snap-capture-baseline",
+            "cas-has-blob?",
+            "cas-resolve-ld-native-libs",
+            "witness-tree-root-digest",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bk] missing required Model-76 snapshot construct `{req}`")
+    if rel_path == "std/make/cas/hooks.ss":
+        for req in (
+            "'gerbil-exe-link-cas-v1",
+            "cas-resolve-ld-native-libs",
+            "exe-link-lookup-fn",
+            "exe-link-commit-fn",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bk] missing required Model-76 exe-link CAS construct `{req}`")
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "exe-link-lookup",
+            "exe-link-commit",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bk] missing required Model-76 driver exe-link hook `{req}`")
+    if rel_path == "std/make.ss":
+        for req in (
+            "(def (make-ensure-pkg-snapshot-cache!",
+            "bs-try-pkg-snapshot-hit!",
+            "bs-publish-pkg-snapshot!",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bk] missing required Model-76 make snapshot hook `{req}`")
+
     return errors
 
 

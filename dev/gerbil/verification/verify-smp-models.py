@@ -2266,6 +2266,35 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Model 76: Whole-Package Coalesced Merkle Snapshot CAS & Final Linked Executable CAS
+    m76_qnt = MODELS_DIR / "whole_package_snapshot_and_exe_link_cas.qnt"
+    ok &= run_tlc(
+        m76_qnt,
+        "M76_whole_package_snapshot_and_exe_link_cas[tlc]",
+        "init",
+        "Inv",
+        main="whole_package_snapshot_and_exe_link_cas",
+    )
+    for m_name in (
+        "whole_package_snapshot_m1_shared_libdir_untracked",
+        "whole_package_snapshot_m2_ext_dep_untracked",
+        "whole_package_snapshot_m3_non_hermetic_published",
+        "whole_package_snapshot_m4_mid_build_race_commit",
+        "whole_package_snapshot_m5_cffi_header_untracked",
+        "whole_package_snapshot_m6_corrupt_partial_leak",
+        "whole_package_snapshot_m7_exe_link_ignores_nlib",
+        "whole_package_snapshot_m8_force_or_execbit_violated",
+    ):
+        ok &= run_tlc(
+            m76_qnt,
+            f"M76_{m_name}[tlc]",
+            "init",
+            "Inv",
+            main=m_name,
+            step="badStep",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2502,6 +2531,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         f"M75_zero_disk_read_cas_pipeline_and_stat_index[{sim.label},s=40,len=40,{m58_tag_k}]",
         "init",
         "inv_All",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "whole_package_snapshot_and_exe_link_cas.qnt",
+        f"M76_whole_package_snapshot_and_exe_link_cas[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "Inv",
+        main="whole_package_snapshot_and_exe_link_cas",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
