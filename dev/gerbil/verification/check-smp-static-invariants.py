@@ -1738,6 +1738,34 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3bh] missing required Model-73 bundle link CAS integration construct `{req}`"
                 )
 
+    # Rule 3bi: Model 74 (compact_scc_ordinal_merkle_graph.qnt) binding:
+    #   - std/hash/ordinal.ss: flat u32vector OrdinalIndex + persistent Base+Patch PatchedIndex
+    #   - std/algorithm/graph.ss: CompactGraph CSR + direction bitmask + reverse + dirty-cone
+    #   - std/algorithm/scc.ss: iterative Tarjan SCC condensation + critical-path LPT + cycle break
+    #   - std/algorithm/witness.ss: persistent binary WitnessTree + O(V+E) scc-merkle-digests
+    #   - std/make.ss: consumes `:std/algorithm/graph` & `:std/algorithm/scc` for exact SCC cycle
+    #     breaking and condensation critical-path weights (zero duplicate ad-hoc DFS).
+    if rel_path == "std/hash/ordinal.ss":
+        for req in ("(defstruct OrdinalIndex", "(def (make-ordinal-index", "(defstruct PatchedIndex", "(def (patched-index-fork"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 ordinal index construct `{req}`")
+    if rel_path == "std/algorithm/graph.ss":
+        for req in ("(defstruct CompactGraph", "(def (make-compact-graph", "(def (compact-graph-reverse", "(def (compact-graph-dirty-cone"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 compact CSR graph construct `{req}`")
+    if rel_path == "std/algorithm/scc.ss":
+        for req in ("(defstruct SccPartition", "(def (compact-graph-scc", "(def (scc-critical-path-weights", "(def (scc-break-cycle-edges"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 iterative Tarjan SCC construct `{req}`")
+    if rel_path == "std/algorithm/witness.ss":
+        for req in ("(defstruct WitnessTree", "(def (witness-tree-update", "(def (witness-tree-diff", "(def (scc-merkle-digests"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 witness/Merkle construct `{req}`")
+    if rel_path == "std/make.ss":
+        for req in (":std/algorithm/scc", "compact-graph-scc", "scc-critical-path-weights", "scc-break-cycle-edges"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 std/make SCC integration `{req}`")
+
     return errors
 
 

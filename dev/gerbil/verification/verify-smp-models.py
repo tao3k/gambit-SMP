@@ -2220,6 +2220,29 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Model 74: Compact Ordinal Index, Iterative Tarjan SCC, Critical-Path LPT, Merkle & Witness Tree
+    m74_ok_qnt = instantiate_model(
+        tmp_dir,
+        "compact_scc_ordinal_merkle_graph",
+        {"MAX_STEPS": 4, "FAULT_MODE": 0},
+        "m74_ok",
+    )
+    ok &= run_tlc(m74_ok_qnt, "M74_compact_scc_ordinal_merkle_graph[tlc,s=4]", "init", "inv_All")
+    for f_id in range(1, 9):
+        m74_f_qnt = instantiate_model(
+            tmp_dir,
+            "compact_scc_ordinal_merkle_graph",
+            {"MAX_STEPS": 4, "FAULT_MODE": f_id},
+            f"m74_f{f_id}",
+        )
+        ok &= run_tlc(
+            m74_f_qnt,
+            f"M74_compact_scc_ordinal_merkle_graph[tlc,fault={f_id}]",
+            "init",
+            "inv_All",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2424,6 +2447,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
     ok &= run_quint_sim(
         m73_sim_qnt,
         f"M73_unified_bundle_link_cas[{sim.label},t=30,len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    m74_sim_qnt = instantiate_model(
+        tmp_dir,
+        "compact_scc_ordinal_merkle_graph",
+        {"MAX_STEPS": 40, "FAULT_MODE": 0},
+        "m74_sim",
+    )
+    ok &= run_quint_sim(
+        m74_sim_qnt,
+        f"M74_compact_scc_ordinal_merkle_graph[{sim.label},s=40,len=40,{m58_tag_k}]",
         "init",
         "inv_All",
         samples=m58_samples,
