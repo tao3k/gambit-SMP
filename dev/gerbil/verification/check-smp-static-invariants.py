@@ -1593,6 +1593,36 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3bd] missing required Model-69 cross-pkg exe reuse / P-core gsc pool construct `{req}`"
                 )
 
+    # Rule 3be: Model 70 (parallel_bundle_exe_dag_and_o0_link_table.qnt) binding:
+    #   - gerbil/compiler/driver.ss:
+    #       `exe-link-table-cc-opts` (`-O0` for Gambit auto-generated `<bin>__exe_.c`),
+    #       `compile-obj #f output_-c #f #t`, and `active-dynamic-stage-obj-jobs`.
+    #   - std/make.ss:
+    #       Parallel `link-package-bundle` submission into `compile-executor` depending on
+    #       `(active-dynamic-stage-obj-jobs pkg-bundle-dir)` with `shutdown-gsc-pool? = #f`
+    #       and `bundle-linked-in-dag?` anti-double-link guard.
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (exe-link-table-cc-opts",
+            "(compile-obj #f output_-c #f #t)",
+            "(def (active-dynamic-stage-obj-jobs",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3be] missing required Model-70 -O0 link-table / stage-job accessor construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "(active-dynamic-stage-obj-jobs pkg-bundle-dir)",
+            "(build-directory-bundle! pkg-bundle-dir #f)",
+            "`(link-package-bundle ,pkg-bundle-dir)",
+            "(not bundle-linked-in-dag?)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3be] missing required Model-70 parallel bundle/exe DAG overlap construct `{req}`"
+                )
+
     return errors
 
 

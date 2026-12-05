@@ -2128,6 +2128,29 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Model 70 (M36): Parallel Bundle/Exe DAG Overlap & -O0 Link-Table Compilation
+    m70_ok_qnt = instantiate_model(
+        tmp_dir,
+        "parallel_bundle_exe_dag_and_o0_link_table",
+        {"N_LIBS": 3, "FAULT_MODE": 0},
+        "m70_ok",
+    )
+    ok &= run_tlc(m70_ok_qnt, "M70_parallel_bundle_exe_dag_and_o0_link_table[tlc,libs=3]", "init", "safetyInv")
+    for f_id in range(1, 9):
+        m70_f_qnt = instantiate_model(
+            tmp_dir,
+            "parallel_bundle_exe_dag_and_o0_link_table",
+            {"N_LIBS": 3, "FAULT_MODE": f_id},
+            f"m70_f{f_id}",
+        )
+        ok &= run_tlc(
+            m70_f_qnt,
+            f"M70_parallel_bundle_exe_dag_and_o0_link_table[tlc,fault={f_id}]",
+            "init",
+            "safetyInv",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2278,6 +2301,21 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=60,
         shards=min(8, os.cpu_count() or 4),
     )
+    m70_sim_qnt = instantiate_model(
+        tmp_dir,
+        "parallel_bundle_exe_dag_and_o0_link_table",
+        {"N_LIBS": 6, "FAULT_MODE": 0},
+        "m70_sim",
+    )
+    ok &= run_quint_sim(
+        m70_sim_qnt,
+        f"M70_parallel_bundle_exe_dag_and_o0_link_table[{sim.label},libs=6,len=60,{m58_tag_k}]",
+        "init",
+        "safetyInv",
+        samples=m58_samples,
+        steps=60,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -2374,8 +2412,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 11 * max(1000000, args.samples)) // 1000
-            print(f"ALL_36_BUILD_TEST_MODELS_256_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 12 * max(1000000, args.samples)) // 1000
+            print(f"ALL_37_BUILD_TEST_MODELS_264_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
