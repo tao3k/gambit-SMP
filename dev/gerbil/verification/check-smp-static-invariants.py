@@ -1623,6 +1623,58 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3be] missing required Model-70 parallel bundle/exe DAG overlap construct `{req}`"
                 )
 
+    # Rule 3bf: Model 71 (unified_library_stage_cas.qnt) binding:
+    #   - gerbil/compiler/base.ss: `current-dynamic-stage-cas-hook` parameter.
+    #   - std/make/cas.ss: writable APFS-clone/copy materialization (`writable?:`),
+    #     skipping hardlinks when `writable?`, atomic depfile synthesis (`cas-write-cc-depfile!`),
+    #     and causal timestamp refresh on writable CAS hits.
+    #   - gerbil/compiler/driver.ss: namespaced `'dyn-stage-v1` signature (`gsc-dynamic-cas-cc-sig`),
+    #     unified dynamic-stage CAS lookup/commit helpers (`gsc-try-dynamic-cas-lookup!`,
+    #     `gsc-commit-dynamic-cas!`) wired into `gsc-submit-dynamic-file-jobs!` & `gsc-compile-dynamic-file`.
+    #   - std/make.ss: lazy unified dynamic-stage CAS activation (`use-dyn-stage-cas?`,
+    #     `current-dynamic-stage-cas-hook`) gated by `dirty-eligible-count >= +stage0-pool-min-dirty+`
+    #     or existing `cache/cas` so tiny lib-only builds keep zero CAS startup cost.
+    if rel_path == "gerbil/compiler/base.ss":
+        if "(def current-dynamic-stage-cas-hook" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3bf] missing required Model-71 `current-dynamic-stage-cas-hook` parameter"
+            )
+    if rel_path == "std/make/cas.ss":
+        for req in (
+            "writable?: (writable? #f)",
+            "(not writable?)",
+            "(def (cas-write-cc-depfile!",
+            "(def (cas-scm-canonical-sha256",
+            "(file-last-access-and-modification-times-set! c-dest)",
+            "(file-last-access-and-modification-times-set! o-dest)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 writable/depfile CAS construct `{req}`"
+                )
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (gsc-dynamic-cas-cc-sig",
+            "'dyn-stage-v1",
+            "(def (gsc-try-dynamic-cas-lookup!",
+            "(def (gsc-commit-dynamic-cas!",
+            "(current-dynamic-stage-cas-hook)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 library-stage CAS driver construct `{req}`"
+                )
+    if rel_path == "std/make.ss":
+        for req in (
+            "use-dyn-stage-cas?",
+            "(fx>= dirty-eligible-count +stage0-pool-min-dirty+)",
+            "(current-dynamic-stage-cas-hook dyn-cas-hook)",
+        ):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 lazy unified library-stage CAS construct `{req}`"
+                )
+
     return errors
 
 
