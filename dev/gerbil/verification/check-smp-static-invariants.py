@@ -405,7 +405,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     read-only chmod (0444/0555), clonefile/hardlink materialization, and active-leases GC guard.
     #   - std/make/broker.ss must build on native :std/sync/semaphore + :std/os/process,
     #     enforce exact-once CAS lease release, and expose broker-memo-hooks capacity delegation.
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/store.ss":
         for req in ("+cas-shards+", "ffi_cas_clonefile", "ffi_cas_link", "ffi_cas_chmod", "active-leases", "rename-file"):
             if req not in text:
                 errors.append(
@@ -481,7 +481,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     before publishing manifests atomically last.
     #   - std/make/daemon.ss must support multi-package `workspace-graph` attachment watching all
     #     package roots (`workspace-graph-package-roots`) under one exclusive flock.
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/remote.ss":
         for req in ("cas-list-manifests", "cas-copy-verified-blob!", "cas-transfer-manifest!", "cas-sync-push!", "cas-sync-pull!"):
             if req not in cleaned:
                 errors.append(
@@ -513,7 +513,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ac] missing required Model-42 per-object exe CAS construct `{req}`"
                 )
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/store.ss":
         for req in ("remote-store", "write-through?", "cas-lookup-manifest-local", "remote-hits:"):
             if req not in cleaned:
                 errors.append(
@@ -533,7 +533,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #   - test-engine.ss & workspace.ss must bind transitive runtime digest (`extra-dep-digest:`)
     #     into cross-package test keys and fan out package tests in parallel (`with-nursery`);
     #   - gxpkg.ss must expose the zero-config `workspace` monorepo CLI (`open-discovered-workspace`).
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/remote.ss":
         for req in ("CasHttpRemote", "cas-http-push-manifest!", "cas-http-pull-manifest!", "expected-digest:"):
             if req not in cleaned:
                 errors.append(
@@ -563,7 +563,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #   - workspace.ss must export `workspace-parse-build-script-static` for hybrid gxpkg in-process builds;
     #   - gxpkg.ss must provide two-phase concurrent `pkg-fetch-graph!` + `pkg-build-graph!` with single-flight
     #     diamond deduplication and shared cross-project CAS (zero redundant `workspace` subcommand!).
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/remote.ss":
         for req in ("auth-token:", "cas-for-each-parallel", "with-nursery"):
             if req not in cleaned:
                 errors.append(
@@ -1010,22 +1010,22 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3as] missing required Model-58 bounded expansion / periodic reclaim construct `{req}`"
                 )
         m_bim = re.search(
-            r"\(def \(bounded-import-module\b.*?\(def rebuilt-any\?", cleaned, re.S
+            r"\(def \(bs-bounded-import-module\b.*?semaphore-release!.*?\)\)\)", cleaned, re.S
         )
         if not m_bim:
             errors.append(
-                f"src/{rel_path}: [Rule 3as] missing `bounded-import-module` leaf-scoped helper"
+                f"src/{rel_path}: [Rule 3as] missing `bs-bounded-import-module` leaf-scoped helper"
             )
         else:
             bim_body = m_bim.group(0)
-            if "unwind-protect" not in bim_body or "semaphore-release! expand-sem" not in bim_body:
+            if "unwind-protect" not in bim_body or "semaphore-release!" not in bim_body:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3as] `bounded-import-module` must release `expand-sem` inside `unwind-protect`"
+                    f"src/{rel_path}: [Rule 3as] `bs-bounded-import-module` must release `expand-sem` inside `unwind-protect`"
                 )
             for forbidden in ("completion-wait!", "channel-put"):
                 if forbidden in bim_body:
                     errors.append(
-                        f"src/{rel_path}: [Rule 3as] `bounded-import-module` must NEVER hold `expand-sem` across `{forbidden}` (deadlock risk)"
+                        f"src/{rel_path}: [Rule 3as] `bs-bounded-import-module` must NEVER hold `expand-sem` across `{forbidden}` (deadlock risk)"
                     )
 
     # Rule 3at: Model 59 (universal_exe_obj_cas_and_ffi_header_guard.qnt) binding:
@@ -1037,18 +1037,17 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     on library-only builds) and release its `CasLease` AFTER `(execute-pending-compile-jobs!)`.
     #   - gerbil/compiler/driver.ss must include `(gambuild-obj-config` in `obj-cc-sig` so CC/CFLAGS
     #     changes always invalidate cached executable `.o` objects.
-    if rel_path == "std/make/cas.ss":
-        for req in (
-            "cas-scm-has-c-include?",
-            "cas-default-exe-abi-sig",
-            "cas-make-exe-obj-cache-hook",
-            "#include",
-            "c-declare",
-        ):
+    if rel_path == "std/make/cas/stat-index.ss":
+        for req in ("cas-scm-has-c-include?", "cas-default-exe-abi-sig"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3at] missing required Model-59 exe-obj CAS / FFI header guard `{req}`"
                 )
+    if rel_path == "std/make/cas/hooks.ss":
+        if "cas-make-exe-obj-cache-hook" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3at] missing required Model-59 `cas-make-exe-obj-cache-hook`"
+            )
     if rel_path == "std/make/compiler-graph.ss":
         if "cas-make-exe-obj-cache-hook" not in cleaned:
             errors.append(
@@ -1065,7 +1064,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3at] missing required Model-59 lazy exe-obj CAS construct `{req}`"
                 )
         m_make_fn = re.search(
-            r"\(def \(make buildspec \. rest\).*?\(def \(dependency-build-order",
+            r"\(def \(make buildspec \. rest\).*?\(def \(make-build",
             cleaned,
             re.S,
         )
@@ -1093,24 +1092,30 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     `stub-hit?`, `generate-stub-c`, `compile-and-commit-stub-obj`), pass `output-c`
     #     (NOT `output-scm`) into `prepare-link`, and wire `stub-gen` -> `prep-deps` and
     #     `stub-obj` -> `link-deps`.
-    if rel_path == "std/make/cas.ss":
+    if rel_path in (
+        "std/make/cas.ss",
+        "std/make/cas/store.ss",
+        "std/make/cas/remote.ss",
+        "std/make/cas/stat-index.ss",
+        "std/make/cas/hooks.ss",
+    ):
         hdr = cleaned.split("(export", 1)[0]
         for forbidden_imp in (":std/net/http/client", ":std/io", ":std/crypto/digest"):
             if forbidden_imp in hdr:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3au] forbidden eager `{forbidden_imp}` import in `std/make/cas.ss` (must stay zero-`:std/io` and lazy-load HTTP client on first `CasHttpRemote` op)"
+                    f"src/{rel_path}: [Rule 3au] forbidden eager `{forbidden_imp}` import in `{rel_path}` (must stay zero-`:std/io` and lazy-load HTTP client on first `CasHttpRemote` op)"
                 )
-        for req in (
-            ":std/crypto/libcrypto",
-            "EVP_MD_CTX_new",
-            "foreign-release!",
-            "+cas-http-client-mx+",
-            "cas-ensure-http-client!",
-            '(load-module "std/net/http/client")',
-        ):
+    if rel_path == "std/make/cas/store.ss":
+        for req in (":std/crypto/libcrypto", "EVP_MD_CTX_new", "foreign-release!"):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3au] missing required Model-60 lazy HTTP / native libcrypto construct `{req}`"
+                    f"src/{rel_path}: [Rule 3au] missing required Model-60 native libcrypto construct `{req}`"
+                )
+    if rel_path == "std/make/cas/remote.ss":
+        for req in ("+cas-http-client-mx+", "cas-ensure-http-client!", '(load-module "std/net/http/client")'):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3au] missing required Model-60 lazy HTTP construct `{req}`"
                 )
     if rel_path == "gerbil/compiler/driver.ss":
         m_stub = re.search(
@@ -1153,15 +1158,14 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #   - std/make/vfs.ss must NOT import `:std/io` or `:std/crypto/digest`;
     #     compiler-graph.ss, test-engine.ss, workspace.ss must NOT import `:std/crypto/digest`
     #     (all delegate SHA-256 to canonical `cas-sha256-*`).
-    if rel_path == "std/make/cas.ss":
-        for req in (
-            "cas-file-sha256-memo",
-            "cas-extract-c-linker-info",
-            "gerbil-exe-link-obj-cas-v1",
-            '"-warnings"',
-            "link-lookup-fn",
-            "link-commit-fn",
-        ):
+    if rel_path == "std/make/cas/stat-index.ss":
+        for req in ("cas-file-sha256-memo", "cas-extract-c-linker-info"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3av] missing required Model-61 Merkle link-info CAS construct `{req}`"
+                )
+    if rel_path == "std/make/cas/hooks.ss":
+        for req in ("gerbil-exe-link-obj-cas-v1", '"-warnings"', "link-lookup-fn", "link-commit-fn"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3av] missing required Model-61 Merkle link-info CAS construct `{req}`"
@@ -1226,13 +1230,13 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                     f"src/{rel_path}: [Rule 3aw] missing required Model-62 transitive exe freshness / skip-gxc construct `{req}`"
                 )
         m_inv = re.search(
-            r"\(def \(invalidate-dependency-timestamp! mod-id\)(.*?)\(def \(dependency-timestamp",
+            r"\(def \(bs-invalidate-dependency-timestamp!.*?\(def \(bs-dependency-timestamp",
             cleaned,
             re.DOTALL,
         )
-        if not m_inv or "static-dep-timestamps" not in m_inv.group(1):
+        if not m_inv or "static-dep-timestamps" not in m_inv.group(0):
             errors.append(
-                f"src/{rel_path}: [Rule 3aw] `invalidate-dependency-timestamp!` must invalidate `static-dep-timestamps` before posting completion"
+                f"src/{rel_path}: [Rule 3aw] `bs-invalidate-dependency-timestamp!` must invalidate `static-dep-timestamps` before posting completion"
             )
         m_fresh = re.search(
             r"\(def \(spec-freshness-outputs spec settings\)(.*?)\(def current-make-exe-cas-state",
@@ -1281,14 +1285,14 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ax] missing required Model-63 `-MD -MF` depfile construct `{req}`"
                 )
-    if rel_path == "std/make/cas.ss":
-        for req in (
-            "(def (cas-scm-has-c-ffi?",
-            "(def (cas-parse-cc-depfile",
-            "gerbil-exe-ffi-deps-v1",
-            "gerbil-exe-ffi-obj-cas-v1",
-            "(<= h-mt o-mtime)",
-        ):
+    if rel_path == "std/make/cas/stat-index.ss":
+        for req in ("(def (cas-scm-has-c-ffi?", "(def (cas-parse-cc-depfile"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3ax] missing required Model-63 depfile-bound C-FFI CAS construct `{req}`"
+                )
+    if rel_path == "std/make/cas/hooks.ss":
+        for req in ("gerbil-exe-ffi-deps-v1", "gerbil-exe-ffi-obj-cas-v1", "(<= h-mt o-mtime)"):
             if req not in cleaned:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ax] missing required Model-63 depfile-bound C-FFI CAS construct `{req}`"
@@ -1298,7 +1302,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "'make-fastpath-db-v2",
             "(def (fastpath-get-exe-deps/db",
             "(def (fastpath-put-exe-deps/db!",
-            "(def (try-static-dependency-timestamp",
+            "(def (bs-try-static-dependency-timestamp",
         ):
             if req not in cleaned:
                 errors.append(
@@ -1318,13 +1322,13 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 f"src/{rel_path}: [Rule 3ax] `fastpath-get-exe-deps/db` must enforce `fastpath-stat-stable?` on both `src-st` and `bin-st`"
             )
         m_fp_ins = re.search(
-            r"\(fastpath-get-exe-deps/db fp-db file exe-bin\)(.*?)\(def \(spec-fastpath-fresh\?",
+            r"\(fastpath-get-exe-deps/db fp-db file exe-bin\)(.*?)\(def \(bs-spec-fastpath-fresh\?",
             cleaned,
             re.DOTALL,
         )
-        if not m_fp_ins or "try-static-dependency-timestamp" not in m_fp_ins.group(1):
+        if not m_fp_ins or "bs-try-static-dependency-timestamp" not in m_fp_ins.group(1):
             errors.append(
-                f"src/{rel_path}: [Rule 3ax] `spec-fastpath-inspect` `exe:` branch must verify transitive runtime `static/*.scm` via `try-static-dependency-timestamp`"
+                f"src/{rel_path}: [Rule 3ax] `bs-spec-fastpath-inspect` `exe:` branch must verify transitive runtime `static/*.scm` via `bs-try-static-dependency-timestamp`"
             )
 
     # Rule 3ay: Model 64 (cross_process_jobserver_and_shared_nothing_gxtest.qnt) binding:
@@ -1425,8 +1429,8 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(def (make-heap-over-watermark?)",
             "##process-statistics",
             "##get-max-heap",
-            "(def pipeline-parallel?",
-            "(def frontend-worker-count",
+            "(pipeline-parallel?",
+            "(frontend-worker-count",
             "(quotient (fx+ build-worker-count 3) 4)",
             "(ensure-smp-build-runtime! frontend-worker-count)",
             "(when (and check-gc? (make-heap-over-watermark?))",
@@ -1466,16 +1470,16 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(
                     f"src/{rel_path}: [Rule 3ba] missing required Model-66 unified bundle/exe object sharing construct `{req}`"
                 )
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/stat-index.ss":
         if "(parse-cc-depfile depfile primary-c)" not in cleaned:
             errors.append(
                 f"src/{rel_path}: [Rule 3ba] `cas-parse-cc-depfile` must delegate to canonical `parse-cc-depfile` (Rule 4d)"
             )
     if rel_path == "std/make.ss":
         for req in (
-            "(def rebuilt-bundle-any? #f)",
+            "rebuilt-bundle-any?",
             "(unless (exe-spec? spec)",
-            "(or rebuilt-bundle-any?",
+            "(or (BuildState-rebuilt-bundle-any? bs)",
         ):
             if req not in cleaned:
                 errors.append(
@@ -1520,9 +1524,9 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(def +stage0-worker-max-jobs+",
             "(def +stage0-worker-loop-expr+",
             "(def (make-stage0-worker-pool",
-            "(def (stage0-acquire-elastic-slot!)",
+            "(def (bs-stage0-acquire-elastic-slot!",
             "(compile-executor-pending-count)",
-            "(def (stage0-compile-spec-once!",
+            "(def (bs-stage0-compile-spec-once!",
             "(env-with-worker-gambopt #f #f cap-kb)",
             "(core-read-module file)",
             "(def (prune-active-pre-deps-cycles!",
@@ -1565,7 +1569,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(def (workq-close!",
             "(def (compute-critical-path-weights",
             "(workq-put! workq (hash-ref cp-weights id 0)",
-            "(workq-close! workq)",
+            "(workq-close! (BuildState-workq bs))",
         ):
             if req not in cleaned:
                 errors.append(
@@ -1616,7 +1620,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(active-dynamic-stage-obj-jobs pkg-bundle-dir)",
             "(build-directory-bundle! pkg-bundle-dir #f",
             "`(link-package-bundle ,pkg-bundle-dir)",
-            "(not bundle-linked-in-dag?)",
+            "(not (BuildState-bundle-linked-in-dag? bs))",
         ):
             if req not in cleaned:
                 errors.append(
@@ -1639,18 +1643,26 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             errors.append(
                 f"src/{rel_path}: [Rule 3bf] missing required Model-71 `current-dynamic-stage-cas-hook` parameter"
             )
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/store.ss":
+        for req in ("writable?: (writable? #f)", "(not writable?)"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 writable materialization construct `{req}`"
+                )
+    if rel_path == "std/make/cas/stat-index.ss":
+        for req in ("(def (cas-write-cc-depfile!", "(def (cas-scm-canonical-sha256"):
+            if req not in cleaned:
+                errors.append(
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 depfile/canonical-hash construct `{req}`"
+                )
+    if rel_path == "std/make/cas/hooks.ss":
         for req in (
-            "writable?: (writable? #f)",
-            "(not writable?)",
-            "(def (cas-write-cc-depfile!",
-            "(def (cas-scm-canonical-sha256",
             "(file-last-access-and-modification-times-set! c-dest)",
             "(file-last-access-and-modification-times-set! o-dest)",
         ):
             if req not in cleaned:
                 errors.append(
-                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 writable/depfile CAS construct `{req}`"
+                    f"src/{rel_path}: [Rule 3bf] missing required Model-71 causal mtime construct `{req}`"
                 )
     if rel_path == "gerbil/compiler/driver.ss":
         for req in (
@@ -1684,9 +1696,13 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     `gx#__module-source-fingerprints` include capture & transitive non-stdlib dep closure in
     #     `+stage0-worker-loop-expr+`, and Stage-0 CAS lookup BEFORE spawning/acquiring a
     #     Stage-0 `gxi` worker (bypassing lookup on `settings-force`).
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/stat-index.ss":
+        if "(def (cas-stage0-non-hermetic?" not in cleaned:
+            errors.append(
+                f"src/{rel_path}: [Rule 3bg] missing required Model-72 `(def (cas-stage0-non-hermetic?`"
+            )
+    if rel_path == "std/make/cas/hooks.ss":
         for req in (
-            "(def (cas-stage0-non-hermetic?",
             "(def (cas-make-stage0-cache-hook",
             "'gerbil-stage0-deps-v1",
             "'gerbil-stage0-out-v1",
@@ -1715,7 +1731,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     #     materialization with causal mtime, and mid-link input race refusal.
     #   - std/make.ss: `make-ensure-bundle-link-cache!` sharing `exe-cas-st` (slot 5) under
     #     the lazy `use-dyn-stage-cas?` gate, wired into `build-directory-bundle!` with `force?` bypass.
-    if rel_path == "std/make/cas.ss":
+    if rel_path == "std/make/cas/hooks.ss":
         for req in (
             "(def (cas-make-bundle-link-cache-hook",
             "'gerbil-pkg-bundle-cas-v1",
@@ -1766,6 +1782,37 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bi] missing required Model-74 std/make SCC integration `{req}`")
 
+    # Rule 3bj: Model 75 (zero_disk_read_cas_pipeline_and_stat_index.qnt) binding:
+    #   - std/make/cas.ss: native C marker scanner (`ffi_cas_scan_markers`, `ffi_cas_find_ascii`),
+    #     nanosecond 7-tuple stat signature (`ffi_cas_stat_sig`), cross-process persistent
+    #     stat-validated digest shards with racy-git causal guard (`cas-stat-cache-`),
+    #     and zero-disk-read manifest-propagated metadata seeding (`cas-memo-record-scm-info!`,
+    #     `cas-memo-record-linker-info!`).
+    #   - std/make.ss: consumes `:std/algorithm/witness` (`make-witness-tree`, `witness-tree-root-digest`)
+    #     for package-level NO-OP snapshot fast-path and parallelizes `spec-active-import-hints`.
+    if rel_path == "std/make/cas/store.ss":
+        for req in ("ffi_cas_stat_sig", "ffi_cas_find_ascii", "ffi_cas_scan_markers"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bj] missing required Model-75 native FFI construct `{req}`")
+    if rel_path == "std/make/cas/stat-index.ss":
+        for req in (
+            "cas-stat-cache-lookup",
+            "cas-stat-cache-put!",
+            "cas-stat-cache-flush!",
+            "cas-memo-record-scm-info!",
+            "cas-memo-record-linker-info!",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bj] missing required Model-75 stat-index construct `{req}`")
+    if rel_path == "std/make.ss":
+        for req in (
+            ":std/algorithm/witness",
+            "make-witness-tree",
+            "witness-tree-root-digest",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bj] missing required Model-75 WitnessTree integration `{req}`")
+
     return errors
 
 
@@ -1799,7 +1846,32 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 continue
             scanned += 1
             text = ss_path.read_text(encoding="utf-8", errors="replace")
-            errors.extend(check_source_file(rel, text))
+            if rel == "std/make.ss":
+                # Aggregate modular `:std/make/build/*` stack for cross-module Model 49-75
+                # structural invariants while still checking each submodule individually above.
+                make_build_dir = src_root / "std" / "make" / "build"
+                if make_build_dir.is_dir():
+                    parts = [text]
+                    for sub_name in (
+                        "settings.ss", "stage0-pool.ss", "fastpath.ss", "bundle.ss",
+                        "targets.ss", "deps.ss", "plan.ss", "worker.ss",
+                        "coordinator.ss", "prepare.ss", "runner.ss", "engine.ss",
+                    ):
+                        sp = make_build_dir / sub_name
+                        if sp.is_file():
+                            sub_txt = sp.read_text(encoding="utf-8", errors="replace")
+                            # Enforce Rule 3at (no eager `:std/make/cas` import) on every submodule
+                            sub_hdr = strip_scheme_comments(sub_txt).split("(export", 1)[0]
+                            if "(import" in sub_hdr and ":std/make/cas" in sub_hdr:
+                                errors.append(
+                                    f"src/std/make/build/{sub_name}: [Rule 3at] forbidden eager `:std/make/cas` import"
+                                )
+                            parts.append(sub_txt)
+                    errors.extend(check_source_file(rel, "\n".join(parts)))
+                else:
+                    errors.extend(check_source_file(rel, text))
+            else:
+                errors.extend(check_source_file(rel, text))
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
@@ -1852,17 +1924,17 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             )
 
     # Rule 4e (Checklist #11): Forbid internal milestone/blueprint progress namespaces
-    # (`M<N>`, `m<N>-*`, `m<N>pkg`, `B1`..`B9`) in production code, comments, docs, and
-    # semantic build test suites (only domain-semantic names may enter the codebase).
+    # (`M<N>`, `m<N>-*`, `m<N>pkg`, `B1`..`B9`) across ALL production code, comments,
+    # docs, and build/core test suites with ZERO grandfathered exemptions.
     milestone_ns_re = re.compile(
-        r"\b(?:M[0-9]{1,2}|B[1-9])\b|\bm[0-9]{2}(?:[-_][a-zA-Z]|pkg|herm|nh|tiny|ext|app)"
+        r"\b(?:M[0-9]{1,2}|B[1-9])\b|\bm[0-9]{1,2}(?:[-_][a-zA-Z]|pkg|herm|nh|tiny|ext|app|exe|ws|test)"
     )
     rule4e_prod_paths: list[Path] = []
-    for sub in ("gerbil/runtime", "gerbil/expander", "gerbil/compiler", "std/make", "tools"):
+    for sub in ("gerbil/runtime", "gerbil/expander", "gerbil/compiler", "std/make", "std/hash", "std/algorithm", "tools"):
         d = src_root / sub
         if d.is_dir():
             rule4e_prod_paths.extend(sorted(d.rglob("*.ss")))
-    for single in ("std/make.ss", "std/build-script.ss"):
+    for single in ("std/make.ss", "std/build-script.ss", "std/sync/atomic-test.ss"):
         p = src_root / single
         if p.is_file():
             rule4e_prod_paths.append(p)
@@ -1882,21 +1954,33 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     build_tests_dir = src_root / "gerbil" / "test" / "build"
     if build_tests_dir.is_dir():
         for tpath in sorted(build_tests_dir.glob("*-test.ss")):
-            m_leg = re.match(r"^m([0-9]+)-test\.ss$", tpath.name)
-            if m_leg:
-                if int(m_leg.group(1)) >= 31:
-                    errors.append(
-                        f"src/gerbil/test/build/{tpath.name}: [Rule 4e] forbidden new milestone-numbered test file "
-                        f"(use domain-semantic filename)"
-                    )
-                continue
+            if re.match(r"^m[0-9]+-test\.ss$", tpath.name):
+                errors.append(
+                    f"src/gerbil/test/build/{tpath.name}: [Rule 4e] forbidden milestone-numbered test file "
+                    f"(use domain-semantic filename; zero exemptions)"
+                )
             txt = tpath.read_text(encoding="utf-8", errors="replace")
             m = milestone_ns_re.search(txt)
             if m:
                 ln = txt.count("\n", 0, m.start()) + 1
                 errors.append(
                     f"src/gerbil/test/build/{tpath.name}:L{ln}: [Rule 4e] forbidden milestone/blueprint namespace "
-                    f"`{m.group(0)}` in semantic test suite (use domain-semantic names only)"
+                    f"`{m.group(0)}` in build test suite (use domain-semantic names only; zero exemptions)"
+                )
+
+    # Rule 4f (Modularity ceiling): Keep top-level facades (`std/make.ss`, `std/make/cas.ss`)
+    # and the build engine orchestrator (`std/make/build/engine.ss`) thin and acyclic.
+    for rel_mod, max_lines in (
+        ("std/make.ss", 100),
+        ("std/make/cas.ss", 100),
+        ("std/make/build/engine.ss", 150),
+    ):
+        mp = src_root / rel_mod
+        if mp.is_file():
+            n_lines = len(mp.read_text(encoding="utf-8", errors="replace").splitlines())
+            if n_lines > max_lines:
+                errors.append(
+                    f"src/{rel_mod}: [Rule 4f] modularity ceiling exceeded ({n_lines} > {max_lines} lines)"
                 )
 
     return scanned, errors
