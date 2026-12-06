@@ -3911,3 +3911,41 @@ Inspection of =fiber_io_reactor_acquire_or_poll= (=io/c-driver.scm=), =%io-park-
     - Notable wins: =ht_abort_cancel_sleep 1.275x (p99 6 -> 2 us)=, =ht_async_dns_resolve 1.199x (p99 -41.6%)=, =ht_effect_pingpong 1.139x (p99 -51.4%)=, =ht_async_unix_echo 1.123x (p99 -54.1%)=, =ht_sem_fast 1.083x (p99 -34.4%)=, =ht_fiber_fanout_100k 1.082x (p99 -51.7%)=, =ht_async_tcp_stream 1.068x (p50 -19.2%)=, =ht_select_4ch_fanin 1.065x (p99 -31.2%)=, =ht_async_pipe_pingpong p50 -15.0% / p99 -58.6%=.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 18–20)*:
     - *=NONIO(7) = 1.3310x=*, *=p50 G/R(18) = 0.8055x (-19.5%)=*, *7/18 throughput wins* (=ht_abort_cancel_sleep 4.549x [p99 0.11x]=, =ht_spawn_blocking_4k 3.036x [p50 0.21x, p99 0.42x]=, =ht_fiber_fanout_100k 1.249x=, =ht_async_unix_echo 1.162x [p50 0.84x]=, =ht_async_tcp_echo 1.147x [p50 0.85x]=, =ht_sem_fast 1.064x [p99 0.56x]=, =ht_async_dns_resolve 1.028x [p99 0.93x]=).
+
+* Section 191: Program P82 (Stage M130 / Phase C183) — Unified Zero-=EAGAIN= Readiness & Byte-Credit Protocol Across =read-exact=, =write-all=, =copy=, UDP Recv, and Armed-Gated Bidir Stall-Unblock Re-Check
+
+** Architecture & Root-Cause Attribution
+
+Auditing all remaining =fiber_io_st_gen_acq= call sites across =lib/gambit/fiber/io/= after Program P81 (=71c6904846=) exposed four un-upgraded hot paths still issuing redundant =EAGAIN= syscalls on every round trip or backpressure boundary:
+1. =%io-c-fd-read-exact-gen-nb= (=io/ffi-fd.scm=): called raw =fiber_io_st_gen_acq= instead of =fiber_io_st_peek_ready_acq= + =fiber_io_st_consume_read= + =fiber_io_st_clear_ready_at=, forcing a trailing =EAGAIN= =read(2)= on every RPC round across TCP, IPv6, Unix sockets, pipes, and open-loop =Q_SLO=.
+2. =%io-c-fd-write-all-gen-nb= and =%io-c-fd-copy-nb!= tail drain (=io/ffi-fd.scm=): called raw =fiber_io_st_gen_acq= without write-readiness gating or =EAGAIN= clear.
+3. =fiber_udp_recv_from_raw=, =%io-c-udp-recv-gen-nb=, and =%io-c-udp-recv-from-gen-nb= (=io/ffi-net.scm=): never gated on =r_ready= or cleared on =EAGAIN=. Live XNU =kqueue= probes confirmed that =64B + 0B= queued UDP datagram pairs report =evs[i].data = 64=, so UDP MUST keep =byte_stream = 0= (=FIBER_IO_AVAIL_UNKNOWN=) and use strictly 1-bit =r_ready= gating (=peek_ready_acq= + =clear_ready_at= on =EAGAIN=) without byte-credit subtraction.
+4. =fiber_io_bidir_step_c= (=io/ffi-fd.scm=): when one direction made progress while the opposite direction was stalled (=ab_skip= / =ba_skip=), opportunistically re-checking the stalled direction's readiness bit MUST first verify =((__atomic_load_n(&wst->armed, __ATOMIC_ACQUIRE) & (wr ? 2u : 1u)) != 0u)= because =fiber_io_st_peek_ready_acq= returns =1= for an unarmed filter (such as the first =EVFILT_WRITE= =EAGAIN=).
+
+** Empirical XNU Concurrency Attribution (P82 v1 vs v2)
+
+An initial P82 v1 experiment raised =io/reactor.scm='s P-core routing cap above =half_p = 4= for =nev >= 6=. Tight =N=5= ABBA attribution proved that waking >4 P-cores on macOS XNU loopback TCP degraded =ht_slo_tcp_rpc_20k= p99 by =8.04x= (=301 -> 2,420 us=) and =50k= p99 by =9.14x= (=1,689 -> 15,442 us=), while =io/ffi-net.scm= alone lifted =ht_async_udp_echo= by =+28.7%= (=91,062 -> 117,217 ops/s=, p99 =-23%=). P82 v2 therefore keeps =io/reactor.scm= 100% identical to P81's =half_p = 4= sweet spot and lands strictly the zero-contention readiness upgrades in =io/ffi-fd.scm= (=948= lines) and =io/ffi-net.scm= (=681= lines).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p82_readiness_exact_udp_bidir_smp.qnt][fiber_p82_readiness_exact_udp_bidir_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (909ms, 11,001 traces/s, seed =0xc2724c7afac1a623=).
+  - *Lean 4* ([[file:../models/lean/FiberP82ReadinessExactUdpBidirProof.lean][FiberP82ReadinessExactUdpBidirProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (14 theorems proving exact/partial =consumeRead=, =EV_EOF= =AVAIL_UNKNOWN= preservation, stale =consumeRead=/=clearReadyAt= non-clobber, UDP =64B + 0B= datagram-pair zero-byte preservation, and armed-gated =bidirRecheckArmed= zero-spurious-unblock soundness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p82_readiness_exact_udp_bidir_pso.c][fiber_p82_readiness_exact_udp_bidir_pso.c]], =--mm pso --unwind 8=): *0 of 9 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT=1..8=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly *2 owned files* modified vs pushed P81 (=71c6904846=): =io/ffi-fd.scm= (=948= lines) and =io/ffi-net.scm= (=681= lines) (=FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P82 = 5499C35A-FACE-3394-9C2E-342F457E7C05= vs pinned =UUID_P81_REF = 856D1D2B-FC9A-33DD-8E8B-706E0F9E256B=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3997/3997*, =p=8= *3993/3993*, =p=12= *5/5 consecutive* (*3994, 3996, 3994, 3995, 3995*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15*, =test-native-gambit= *41/41* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P82 [5499C35A]= vs Pushed =P81 [856D1D2B]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P82= vs =P81_REF=, 20 Workloads, Host Loadavg 26–31)*:
+    - *=ALL(20) = 1.0134x=*, *=IO(11) = 1.0326x (+3.3%)=*, *=p50(20) = 0.9563x (-4.4%)=*, *=p99(20) = 0.8901x (-11.0% global P99 reduction!)=*.
+    - Notable I/O wins: =ht_async_pipe_pingpong 182,394 -> 247,924 (+35.9%, p99 250 -> 148 us [-40.8%])=, =ht_async_bidir_copy 1,180 -> 1,275 MB/s (+8.0%, p50 -4.7%, p99 -2.9%)=, =ht_async_dns_resolve +5.6% (p50 -9.8%)=, =ht_async_unix_echo 270,564 -> 280,024 (+3.5%)=, =ht_async_udp_echo 107,438 -> 109,929 (+2.3%, p50 94 -> 88 us, p99 433 -> 346 us [-20.1%])=, =ht_async_tcp_select_mux +1.8% (p50 2,996 -> 1,214 us [-59.5%], p99 3,602 -> 1,776 us [-50.7%])=, =ht_async_tcp_fanout_128 +1.2%=.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P81= vs =P82= vs =Rust Tokio=, Host Loadavg 21–30)*:
+    - =ht_slo_tcp_rpc_20k=: P82 =19,886 req/s, p50=64 us (16.7x lower than Rust 1,068 us), p99=2,494 us (2.56x lower than Rust 6,391 us)=.
+    - =ht_slo_tcp_rpc_50k=: P82 =49,754 req/s, p50=90 us (11.3x lower than Rust 1,018 us), p99=2,195 us (2.02x lower than Rust 4,430 us)=.
+    - =ht_slo_tcp_rpc_100k=: P82 =99,190 req/s, p50=323 us (-14.1% vs P81 376 us, 2.85x lower than Rust 922 us), p99=10,381 us (-2.4% vs P81 10,637 us)=.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 33–35)*:
+    - *=NONIO(7) = 1.2927x=*, *=p50 G/R(18) = 0.8049x (-19.5%)=*, *5/18 throughput wins under heavy host contention* (=ht_abort_cancel_sleep 3.846x [p99 0.10x]=, =ht_spawn_blocking_4k 2.838x [p50 0.25x, p99 0.48x]=, =ht_select_4ch_fanin 1.279x [p50 0.40x]=, =ht_fiber_fanout_100k 1.139x [p50 0.47x]=, =ht_async_dns_resolve 1.137x [p99 0.79x]=).
