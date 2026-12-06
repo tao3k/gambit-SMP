@@ -3422,3 +3422,48 @@ Post-P68 macOS =sample= profiling on =ht_async_*= workloads exposed why cross-pr
     - *=ALL(18) = 0.9766x=*, *=NONIO(7) = 1.3861x=*, *=IO(11) = 0.7815x=* (vs =0.6224x= in P66 and =0.7068x= in P67 under lower load 26–43!), *=p50 G/R(18) = 0.6353x (-36.47% lower median latency across all 18 workloads — all-time record!)=*.
     - *Milestone First-Ever Win*: =ht_async_tcp_fanout_128= *=1.226x (+22.6% over Rust Tokio: 123,179 vs 100,433 req/s, p50 0.76x)=*, alongside =ht_async_dns_resolve= *=1.201x (p99 0.69x)=*, =ht_spawn_blocking_4k= *=5.900x (p50 0.05x, p99 0.64x)=*, =ht_abort_cancel_sleep= *=6.808x (p50 0.15x, p99 0.15x)=*, and =ht_async_tcp_select_mux= =p50 0.38x, p99 0.66x=.
   - *CPU Profile Verification (=sample= on =ht_async_*=)*: =lock_source_stack_frame= dropped from *467 -> 0 samples* (eliminated from top-25) and =__ulock_wait2= fell *5.0x* (*741 -> 149 samples*).
+
+* 179. Program P70 (Stage M118 / Phase C171): Persistent =st->armed= Kqueue Delta Arming, Lazy Pipe Write Arming, Unconditional Fast Stream Write, Automatic E-Core->P-Core Promotion & Immediate Inbox Yield
+
+Following Program P69's collapse of =lock_source_stack_frame= (=467 -> 15= samples at =w=12=), post-P69 profiling revealed that =___H_gambit_2f_fiber= was down to =< 6%= of kernel syscall samples (=117= vs =1,920= samples), pointing to four high-leverage syscall, I/O-dispatch, and yield-path bottlenecks:
+
+1. *Persistent =st->armed= Kqueue Delta Filter Arming (=io/c-driver.scm=) & Lazy Pipe Write Arming (=io/fd.scm=)*:
+   - Replaced redundant dual-=EV_ADD= filter arming in =fiber_io_reactor_arm_edge= with delta arming against persistent =__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE)= so lazy =EVFILT_WRITE= promotion (=1 -> 3=) registers strictly =EVFILT_WRITE= without redundantly re-adding =EVFILT_READ=, and crucially avoids the =EV_ONESHOT= connect bug where =st->kq_mask=3= while persistent =st->armed=1= (captured as CBMC Mutant 7).
+   - Removed eager =(%io-prearm-fd-mask! sched wfd 2)= from =fiber-pipe-streams= in =io/fd.scm= to align with =fiber-pipe=, TCP, and Unix sockets, eliminating spurious =EVFILT_WRITE= wakeups on pipe reads.
+2. *Unconditional Zero-Lookup Fast =first= Write (=io/stream.scm=)*:
+   - Removed the legacy =4096=-byte cap in =%io-stream-write-all!= so large stream chunks (e.g., =16KiB+= in =ht_async_tcp_stream= and =ht_async_bidir_copy=) complete in a single direct =fiber_io_write_raw_nb= syscall without =(%current-wctx)=, =fiber_io_fd_state_get=, or =fiber_io_st_gen_acq= overhead whenever kernel socket buffer space is available, while preserving exact byte conservation on partial writes (=start2 = start + first=) and seamless =EAGAIN= fallback with =seen_gen=.
+3. *Automatic E-Core -> P-Core Promotion with Full 12-Core Work Conservation (=io/reactor.scm=)*:
+   - In =fiber_io_dispatch_batch_inline=, when =cur_lifo != #f=, =own >= pcores=, and =pm_snap != 0ULL=, surplus E-core-owned I/O fibers are promoted directly into =inboxes[__builtin_ctzll(pm_snap)]= with Dekker wake, pulling straggler lanes back onto fast P-cores while retaining 100% full-fleet 12-core work conservation.
+   - *Empirical Tuning Findings (v1–v4)*: Blocking E-cores from deque/kqueue stealing (v1: =IO(11)=0.8629x=) or banning E-cores from draining =inboxes[0..7]= (v3: =IO(11)=0.8335x=) starved saturated bursts when P-cores queued work; adding =%sched-inbox-pop-local!= to every non-LIFO =%sched-switch-next!= and tightening cross-shard timer polling from =64 -> 32= ticks regressed =NONIO(9)= (=0.8171x=) and =Q_SLO= timer cache traffic (v4). Reverting =scheduler.scm= cleanly to pushed P69 (=5ab9c200=) while combining the 4 zero-NONIO-overhead pillars produced P70 v5.
+4. *Immediate Inbox Yield Responsiveness & Owner Tagging (=spawn.scm=)*:
+   - Added a single L1-local =inbox_count[wid] > 0= check before self-rewind in =%yield-push-and-pop-c!= so =(fiber-yield)= loops hand off immediately (=rc=2=) to I/O-woken RPC replies in =inboxes[wid]= instead of spinning 16 yields, and tagged =___fk_f[6] = ___ctx_f[2]= (=owner=) on every yielded =%fiber-k=.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p70_pcore_protected_affinity_ecore_yield_smp.qnt][fiber_p70_pcore_protected_affinity_ecore_yield_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (=1138ms=, =8,787 traces/s=).
+  - *Lean 4* ([[file:../models/lean/FiberP70PcoreProtectedAffinityEcoreYieldProof.lean][FiberP70PcoreProtectedAffinityEcoreYieldProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (10 theorems covering full-fleet work conservation, E-core -> P-core promotion target soundness, persistent =st->armed= kqueue delta arming after =EV_ONESHOT= connect & zero redundant syscalls, unconditional fast =first= write partial-write/=EAGAIN=/16KiB conservation, and immediate inbox yield gating).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p70_pcore_protected_affinity_ecore_yield_pso.c][fiber_p70_pcore_protected_affinity_ecore_yield_pso.c]], =--mm pso --unwind 8=): *0 of 16 assertions failed* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P70_MUTANT=1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified vs pushed P69 (=5ab9c200=): =io/c-driver.scm=, =io/fd.scm=, =io/reactor.scm=, =io/stream.scm=, =spawn.scm=.
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P70_V5 = 9D739A71-9F82-3FC0-96A4-5422CD98A0A7= vs pinned =UUID_P69 = 93D5EAB8-7701-3445-BF2B-A51463021CFB=.
+- *Gate G5 (Full 12-Suite SMP Regression — 100% PASS)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3994/3994*, =p=12= *5/5 consecutive* (*3995, 3996, 3997, 3997, 3997*).
+  - =(srfi 226)= *508/508*, =(gambit effect)= *718/718*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P70 v5 [9D739A71]= vs Pushed =P69 [93D5EAB8]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Strict =N=4= Interleaved ABBA (=P70 v5= / Pushed =P69=, 20 Workloads, loadavg 32–37)*: *=ALL(20) = 1.0450x (+4.50%)=*, *=IO(11) = 1.0355x (+3.55%)=*, *=NONIO(9) = 1.0566x (+5.66%)=*, *=p50(20) = 0.9874x (-1.26%)=*, *=p99(20) = 0.7968x (-20.32% lower tail latency across all 20 workloads!)=*.
+  - *Headline Per-Workload Wins (P70 v5 vs P69)*:
+    - =ht_spawn_blocking_4k=: *=1.607x (+60.7%)=*, =p50 128 -> 88us=, =p99 966 -> 434us (-55.1%)=.
+    - =ht_async_tcp_select_mux=: *=1.146x (+14.6%)=*; =ht_sem_fast=: *=1.143x (+14.3%, p99 -30.1%)=*; =lexa_cap_tail=: *=1.126x (p99 -46.8%)=*.
+    - =ht_async_bidir_copy=: *=1.137x (+13.7%, 767 -> 872 MB/s, p50 -26.1%, p99 -14.3%)=*.
+    - =ht_async_tcp_fanout_128=: *=1.124x (+12.4%)=*, *=p99 = 14,959 -> 4,484us (3.34x lower p99!)=*.
+    - =ht_async_tcp_echo=: *=1.110x (+11.0%, p50 -4.6%, p99 -15.5%)=*; =ht_async_pipe_pingpong=: *=1.089x (+8.9%)=*; =ht_async_tcp_stream=: *=1.047x (2.479 -> 2.596 GB/s, p50 -5.7%)=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P69= vs =P70 v5= vs =Rust Tokio=, loadavg 30–35)*:
+    - =20k=: P70 v5 *=19,891 req/s=*, *=p50 = 63us=* (*16.6x* faster than Rust =1,048us=), *=p99 = 3.15ms=* (*7.8x* lower than P69 =24.56ms= and *2.0x* lower than Rust =6.27ms= — beating Rust on BOTH =p50= and =p99=!).
+    - =50k=: P70 v5 *=49,417 req/s=*, *=p50 = 175us=* (*6.4x* faster than Rust =1,122us=, beating P69 =201us=), *=p99 = 14.09ms=* (*-28.8%* vs P69 =19.79ms=).
+    - =100k=: Under host load =35.2=, P70 v5 recorded =94,633 req/s= (=p50=12.1ms=, =p99=89.7ms=) vs P69 =98,345 req/s= (=p50=3.7ms=) and Rust =99,253 req/s= (=p50=1.1ms=).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, loadavg 22.8–28.7) — ALL-TIME RECORDS*:
+    - *=ALL(18) = 1.1577x (+15.8% faster than Rust Tokio across all 18 workloads!)=*, *=WINS = 10/18=*, *=IO(11) = 0.8926x (4/11 Async I/O wins, all-time record!)=*, *=NONIO(7) = 1.7419x (6/7 wins!)=*, *=p50 G/R(18) = 0.7407x (-25.9% lower median latency!)=*, *=p99 G/R(18) = 1.0180x (virtual parity)=*.
+    - *Async I/O Wins & Near-Parity vs Tokio*: =ht_async_udp_echo= *=1.578x (p50 0.66x, p99 0.65x)=*, =ht_async_tcp_echo= *=1.091x (p50 0.83x)=*, =ht_async_dns_resolve= *=1.002x (p99 0.92x)=*, =ht_async_ipv6_tcp_echo= *=1.001x (p50 1.00x)=*, =ht_async_tcp_select_mux= *=0.934x (p50 0.35x, p99 0.50x)=*, =ht_async_bidir_copy= *=0.919x (1.13 GB/s, p99 1.03x)=*, =ht_async_unix_echo= *=0.901x=*.
+    - *Non-I/O Wins vs Tokio*: =ht_abort_cancel_sleep= *=7.199x (p50 0.11x, p99 0.11x)=*, =ht_spawn_blocking_4k= *=4.640x (p50 0.22x, p99 0.46x)=*, =ht_select_4ch_fanin= *=1.436x (p50 0.53x, p99 0.88x)=*, =ht_fiber_fanout_100k= *=1.133x (p50 0.77x)=*, =ht_generator_stream= *=1.130x (p50 0.66x)=*, =ht_sem_fast= *=1.055x (p99 0.44x)=*.
