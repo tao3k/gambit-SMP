@@ -2382,6 +2382,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Native In-Process Gambit Linkfile Emitter + Base Link-Index Cache + Fused C Link
+    native_link_qnt = MODELS_DIR / "native_linkfile_emitter.qnt"
+    ok &= run_tlc(
+        native_link_qnt,
+        "native_linkfile_emitter[tlc]",
+        "init",
+        "inv_All",
+        main="native_linkfile_emitter",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6"):
+        ok &= run_tlc(
+            native_link_qnt,
+            f"native_linkfile_emitter_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="native_linkfile_emitter",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2672,6 +2692,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "native_linkfile_emitter.qnt",
+        f"native_linkfile_emitter[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="native_linkfile_emitter",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -2768,8 +2798,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 14 * max(1000000, args.samples)) // 1000
-            print(f"ALL_39_BUILD_TEST_MODELS_280_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 15 * max(1000000, args.samples)) // 1000
+            print(f"ALL_40_BUILD_TEST_MODELS_286_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 

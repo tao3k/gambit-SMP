@@ -1140,12 +1140,17 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             )
         else:
             stub_body = m_stub.group(0)
-            for req in ("stub-hit?", "generate-stub-c", "compile-and-commit-stub-obj", '"-preload" output-c'):
+            for req in ("stub-hit?", "generate-stub-c", "compile-and-commit-stub-obj"):
                 if req not in stub_body:
                     errors.append(
                         f"src/{rel_path}: [Rule 3au] missing required Model-60 decoupled stub construct `{req}` in `compile-executable-module/separate`"
                     )
-            if '"-preload" output-scm' in stub_body:
+            if ('"-preload" output-c' not in stub_body
+                    and "gsc-link-incremental (gerbil-gsc) libgerbil_-c plan-c [output-c]" not in stub_body):
+                errors.append(
+                    f"src/{rel_path}: [Rule 3au] missing required Model-60 decoupled stub preload `output-c` in `compile-executable-module/separate`"
+                )
+            if '"-preload" output-scm' in stub_body or "[output-scm]" in stub_body:
                 errors.append(
                     f"src/{rel_path}: [Rule 3au] `prepare-link` must pass pre-generated `output-c` (not `output-scm`) so stub compilation is decoupled from `gsc -link`"
                 )
@@ -1942,6 +1947,19 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
         ):
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bo] missing required compiled-.ssi fast loader construct `{req}`")
+
+    # Rule 3bp: Native In-Process Gambit Linkfile Emitter + Cached Base Link-Index + Fused C Link
+    # (`native_linkfile_emitter.qnt`).
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (load-base-link-index ",
+            "(def (gsc-try-link-native! ",
+            "(def (gsc-link-incremental ",
+            "+base-link-index-cache+",
+            "fused-link-cc",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bp] missing required native linkfile emitter construct `{req}`")
 
     return errors
 
