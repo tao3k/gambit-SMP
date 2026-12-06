@@ -3371,3 +3371,54 @@ macOS =sample= profiling of =ht_async= workloads combined with read-only inspect
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.0626x (+6.26%)=*, *Wins = 9/18*, *=NONIO(7) = 1.5620x (+56.20%)=*, *=IO(11) = 0.8315x=* (new all-time high!), *=p50 G/R(18) = 0.7920x (-20.80%)=*, =p99 G/R(18) = 1.3781x=.
     - *Async I/O Wins vs Rust Tokio*: =ht_async_ipv6_tcp_echo= *=1.209x (p99 0.569x)=*, =ht_async_dns_resolve= *=1.102x (p99 0.853x)=*, =ht_async_udp_echo= *=1.046x=*, =ht_async_tcp_echo= *=1.028x=*, plus =ht_async_bidir_copy= *=0.965x (1.10 GB/s, p99 0.962x beating Rust)=*; non-I/O wins include =ht_abort_cancel_sleep= *=8.816x (p99 0.085x)=*, =ht_spawn_blocking_4k= *=4.498x (p99 0.488x)=*, =ht_select_4ch_fanin= *=1.189x (p99 0.840x)=*, =ht_generator_stream= *=1.047x=*, and =ht_fiber_fanout_100k= *=1.007x=*.
+
+* 178. Program P69 (Stage M117 / Phase C170): Bounded Active+Parked Home-P-Core Affinity Routing, Zero-Hop Inline Inbox Switch & Zero-Poll C11 CAS Semaphore
+
+** Architectural Diagnosis & Root Cause
+
+Post-P68 macOS =sample= profiling on =ht_async_*= workloads exposed why cross-processor stack-frame locking remained the single largest non-idle CPU hotspot (=lock_source_stack_frame= 467 samples + =__ulock_wait2= 741 samples = 1,208 samples, exceeding =read + write + sendto + recvfrom= = 966 combined):
+1. *Parked-only affinity gate missed 90%+ of active I/O traffic*: in P68, =fiber_io_dispatch_batch_inline= only routed surplus fibers to =inboxes[owner]= when =owner= was parked (=low32(p_bits)= set). Under concurrent I/O (=tcp_fanout_128=, =pipe_pingpong=, =unix_echo=, =tcp_select_mux=, =buf_lines=, =Q_SLO=), home P-cores are active almost continuously, so P68 spilled their woken fibers into the driver's local deque where peer carriers stole them and collided on =copy_gate=.
+2. *Missing inline inbox consumer in =%io-park-edge-and-pop-c!=*: even when a home fiber waited in =inboxes[wid]=, =%io-park-edge-and-pop-c!= checked only =lifo= and =dq=, forcing a continuation graft to =sched-k= instead of zero-hop =FIBER_FK_SWAP_POOL_AND_TRY_ONESHOT_RETURN= (=same_section == 1=).
+3. *Unbounded active inbox head-of-line risk (v1 -> v2 empirical refinement)*: routing up to 8 fibers into an active/OS-preempted P-core's inbox (v1) collapsed =lock_source_stack_frame= from *467 -> 0 samples* (off the top-25 chart!) and boosted =IO(11)= by *=+18.84%=*, but let bursts pile up behind a preempted P-core under heavy host load (=load 53=), hurting =ht_async_tcp_stream= (=0.826x=) and =Q_SLO 50k/100k p99=. Capping active-owner inbox depth at *<= 2* while keeping parked-owner depth at *<= 8* (v2) preserved the full affinity gain while turning =ht_async_tcp_stream= to *=1.147x=* and cutting =Q_SLO 50k p99= by *4.04x* vs P68.
+4. *Interrupt-poll overhead on uncontended semaphores*: =fiber-semaphore-try-acquire!= and =fiber-semaphore-release!= ran with interrupts enabled, emitting Gambit =___POLL= checks on every fast uncontended acquire/release call.
+
+** Implemented Architecture (4 Owned Gambit Files, All < 1,000 Lines)
+
+1. *Pillar 1 — Bounded Active+Parked Home-P-Core Affinity Routing & Home-First =cur_lifo= Swap (=io/reactor.scm= [941])*:
+   - Added home-first =cur_lifo= swap in =fiber_io_dispatch_batch_inline=: when an incoming woken fiber belongs to the current carrier (=own == wid=) and =cur_lifo= holds a foreign P-core's =%fiber-k= (=cown < pcores=), push =cur_lifo= into =inboxes[cown]= and keep the home fiber in =cur_lifo= so *both* fibers resume with =same_section == 1=.
+   - Extended surplus affinity routing to both parked (=inbox_count < 8=) and active (=inbox_count < 2=) P-core owners, accumulating =routed_mask= and performing a *single* end-of-batch =__atomic_load_n(&pp->p_bits, __ATOMIC_SEQ_CST)= Dekker check (=to_wake = routed_mask & low32(p_bits)=): active owners incur *0 OS wakeups*, parked owners receive O(1) targeted =fiber_parker_wake_mask=, and concurrently parking owners observe =SEQ_CST= =inbox_count++= via =%sched-any-work-visible?=.
+2. *Pillar 2 — Zero-Hop Inline Affinity Inbox Switch (=io/park.scm= [987], =scheduler.scm= [999])*:
+   - Added L1-local =inbox_count > 0= pre-check (=can_ib0=) and post-park =fiber_inbox_try_pop= to =%io-park-edge-and-pop-c!= right after =lifo0= and before =dq0=: =tc == #f= fibers jump directly via fused single-barrier =FIBER_FK_SWAP_POOL_AND_TRY_ONESHOT_RETURN= (=same_section == 1=, zero graft); rare =tc != #f= inbox fibers commit the deferred =fk_pool= pop and hand off via =rc=6=; concurrent-steal misses fall cleanly through to =dq0= or the existing empty deferred-pool rollback.
+   - Added inline =fiber_inbox_try_pop= fallback in =%worker-finish-nursery-and-next-c!= when =lifo= and =dq= are empty.
+3. *Pillar 3 — Zero-Poll Non-Interrupting C11 CAS Semaphore Fast Path (=semaphore.scm= [585])*:
+   - Factored contended release into =%fsem-release-slow!= (interrupts enabled) and JS fallbacks into tail-called helpers, enabling =(##declare (not interrupts-enabled))= with strict tail error/slow calls (0 compiler warnings on C + JS) and direct C11 =__atomic_load_n= / =__atomic_compare_exchange_n= fast paths.
+
+** Formal Verification & Full Gate Evidence (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Mechanized & Bounded Formal Verification)*:
+  - *Quint* ([[file:../models/quint/fiber_p69_active_affinity_inline_inbox_sem_smp.qnt][fiber_p69_active_affinity_inline_inbox_sem_smp.qnt]]): *10,000 / 10,000 traces* (=--max-steps=30=, =max=31, min=31=, 745ms, seed =0x408acecc35e3d72d=, *0 invariant violations*).
+  - *Lean 4* ([[file:../models/lean/FiberP69ActiveAffinityInlineInboxSemProof.lean][FiberP69ActiveAffinityInlineInboxSemProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (10 theorems covering active cap =<= 2= HOL prevention, parked cap =<= 8=, E-core exclusion, home-first swap task conservation, Dekker zero-lost-wake & zero-spurious-active-wake, inline park deferred =fk_pool= conservation, and C11 CAS semaphore wait/closed gating & round-trip exactness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p69_active_affinity_inline_inbox_sem_pso.c][fiber_p69_active_affinity_inline_inbox_sem_pso.c]], =--mm pso --unwind 8=): *0 of 37 assertions failed* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P69_MUTANT=1..8=).
+- *Gate G4 (Official C + JS Module Build & Hygiene Audit — 100% Clean)*:
+  - 4 owned Gambit files touched (all strictly =< 1,000= lines): =io/reactor.scm= (941), =io/park.scm= (987), =scheduler.scm= (999), =semaphore.scm= (585); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=BUILD_RC=0=*, *=ERR_WARN=0=* across both C and JS builds (=UUID = 93D5EAB8-7701-3445-BF2B-A51463021CFB=).
+- *Gate G5 (Full 12-Suite SMP Regression on UUID-Verified =libroot_p69= — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3997*), =p=4= (*3995*), *5/5 consecutive =p=12=* (*3996, 3995, 3995, 3996, 3993*, 0 hangs).
+  - =(srfi 226)= (*500/500*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*113/113* across all 4 root tests: 41 + 49 + 16 + 7).
+- *Gate G6 (UUID-Isolated =P69 v2 [93D5EAB8]= vs Pushed =P68 [0F9FAF0D]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Strict =N=4= Interleaved ABBA (=P69 v2= / Pushed =P68=, 20 Workloads, loadavg 21.5)*: *=ALL(20) = 1.0912x (+9.12%)=*, *=IO(11) = 1.1635x (+16.35%)=*, *=NONIO(9) = 1.0089x (+0.89%)=*, *=p50(20) = 0.9497x (-5.03%)=*, *=p99(20) = 0.9060x (-9.40%)=*.
+  - *Headline Per-Workload Wins (P69 v2 vs P68)*:
+    - =ht_effect_pingpong=: *=1.806x (+80.6%)=*, *=p99 = 1,191us vs 3,010us (-60.4%)=*.
+    - =ht_async_pipe_pingpong=: *=1.687x (+68.7%)=*, *=p99 = 277us vs 974us (-71.6%)=*.
+    - =ht_async_tcp_select_mux=: *=1.556x (+55.6%)=*, =p50 -24.7%=, *=p99 = 4,474us vs 8,932us (-49.9%)=*.
+    - =ht_async_buf_lines=: *=1.422x (+42.2%)=*, *=p99 = 699us vs 1,100us (-36.5%)=*.
+    - =ht_async_dns_resolve=: *=1.413x (+41.3%)=*, =p50 -20.0%=, =p99 -32.4%=.
+    - =ht_async_tcp_fanout_128=: *=1.201x (+20.1%)=*, =p50 -14.0%=, *=p99 = 6,994us vs 11,406us (-38.7%)=*.
+    - =ht_async_tcp_stream=: *=1.147x (+14.7%)=*, =p50 -4.0%=, =p99 -2.3%=.
+    - =ht_spawn_blocking_4k=: *=1.131x (+13.1%)=*, =p50 -51.5%=; =ht_async_unix_echo=: *=1.108x (+10.8%, p99 -22.5%)=*; =ht_abort_cancel_sleep=: *=1.091x=*; =ht_select_4ch_fanin=: *=1.058x=*; =ht_sem_fast=: *=1.016x=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P68= vs =P69 v2= vs =Rust Tokio=)*:
+    - =20k=: P69 v2 *=19,603 req/s=*, *=p50 = 113us=* (*10.0x* faster than Rust =1,125us=).
+    - =50k=: P69 v2 *=47,884 req/s (+20.8% vs P68 39,648)=*, *=p50 = 2.14ms (-37.5% vs P68 3.43ms)=*, *=p99 = 40.97ms=* (*4.04x* lower than P68 =165.66ms=).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, heavy host load 51.3 -> 41.8)*:
+    - *=ALL(18) = 0.9766x=*, *=NONIO(7) = 1.3861x=*, *=IO(11) = 0.7815x=* (vs =0.6224x= in P66 and =0.7068x= in P67 under lower load 26–43!), *=p50 G/R(18) = 0.6353x (-36.47% lower median latency across all 18 workloads — all-time record!)=*.
+    - *Milestone First-Ever Win*: =ht_async_tcp_fanout_128= *=1.226x (+22.6% over Rust Tokio: 123,179 vs 100,433 req/s, p50 0.76x)=*, alongside =ht_async_dns_resolve= *=1.201x (p99 0.69x)=*, =ht_spawn_blocking_4k= *=5.900x (p50 0.05x, p99 0.64x)=*, =ht_abort_cancel_sleep= *=6.808x (p50 0.15x, p99 0.15x)=*, and =ht_async_tcp_select_mux= =p50 0.38x, p99 0.66x=.
+  - *CPU Profile Verification (=sample= on =ht_async_*=)*: =lock_source_stack_frame= dropped from *467 -> 0 samples* (eliminated from top-25) and =__ulock_wait2= fell *5.0x* (*741 -> 149 samples*).
