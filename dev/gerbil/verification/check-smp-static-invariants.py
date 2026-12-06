@@ -1961,6 +1961,20 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bp] missing required native linkfile emitter construct `{req}`")
 
+    # Rule 3bq: Zero-Copy Lock-Free Lazy `prelude-context` + Lazy `top-context` Import
+    # (`lazy_prelude_and_top_import.qnt`).
+    if rel_path == "gerbil/expander/core.ss":
+        if "(core-context-get/lazy ctx key)" not in cleaned:
+            errors.append(f"src/{rel_path}: [Rule 3bq] `core-context-bind!` must observe lazy imports via `(core-context-get/lazy ctx key)`")
+    if rel_path == "gerbil/expander/module.ss":
+        for req in (
+            "(vector 'prelude-weak ctx phi)",
+            "(vector 'top-lazy src sphi)",
+            "(def (bind-top-lazy-import-set! ",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bq] missing required lazy prelude/top-context construct `{req}`")
+
     return errors
 
 
