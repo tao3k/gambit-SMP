@@ -1874,7 +1874,33 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
                 errors.append(f"src/{rel_path}: [Rule 3bl] missing required Model-77 rolling baseline construct `{req}`")
     if rel_path == "std/make.ss":
         if "fastpath-seed-ssi/db!" not in cleaned:
-            errors.append(f"src/{rel_path}: [Rule 3bl] missing required Model-77 `fastpath-seed-ssi/db!` hook")
+            errors.append(f"src/{rel_path}: [Rule 3bl] missing required rolling baseline `fastpath-seed-ssi/db!` hook")
+
+    # Rule 3bm: Two-tier incremental overlay package bundle (`two_tier_overlay_bundle.qnt`) binding:
+    #   - gerbil/runtime/loader.ss: `__register-shared-bundle-delta!`, `__bundle-file-stat`,
+    #     `__try-load-dir-bundle-delta` verifying base stat BEFORE registering delta descriptors.
+    #   - std/make.ss (aggregated build/*): `bundle-compute-delta-plan`, `bundle-write-base-meta!`,
+    #     `bundle-delta-link-count`, `+bundle-delta-name+`.
+    if rel_path == "gerbil/runtime/loader.ss":
+        for req in (
+            "__register-shared-bundle-delta!",
+            "__bundle-file-stat",
+            "__try-load-dir-bundle-delta",
+            "libgerbil-bundle-delta.o1",
+            "((eq? kind 'base) (##vector-ref entry 5))",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bm] missing required two-tier overlay bundle loader construct `{req}`")
+    if rel_path == "std/make.ss":
+        for req in (
+            "bundle-compute-delta-plan",
+            "bundle-write-base-meta!",
+            "bundle-delta-link-count",
+            "+bundle-delta-name+",
+            "__register-shared-bundle-delta!",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bm] missing required two-tier overlay bundle builder construct `{req}`")
 
     return errors
 

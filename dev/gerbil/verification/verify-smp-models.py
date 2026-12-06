@@ -2322,6 +2322,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Two-Tier Incremental Overlay Package Bundle (`two_tier_overlay_bundle.qnt`)
+    overlay_qnt = MODELS_DIR / "two_tier_overlay_bundle.qnt"
+    ok &= run_tlc(
+        overlay_qnt,
+        "two_tier_overlay_bundle[tlc]",
+        "init",
+        "inv_All",
+        main="two_tier_overlay_bundle",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6"):
+        ok &= run_tlc(
+            overlay_qnt,
+            f"two_tier_overlay_bundle_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="two_tier_overlay_bundle",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2578,6 +2598,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "Inv",
         main="rolling_baseline_and_snapshot_stat_seed",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "two_tier_overlay_bundle.qnt",
+        f"two_tier_overlay_bundle[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="two_tier_overlay_bundle",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
