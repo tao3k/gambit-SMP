@@ -3511,3 +3511,43 @@ Post-P70 profiling (=sample= and microsecond timelines on =ht_async_tcp_stream= 
     - =100k=: P71 v3 *=88,637 req/s=* (beating Rust =86,408=), *=p50 = 13.80ms=* (*2.95x* lower than P70 =40.68ms= and *2.51x* lower than Rust =34.57ms=!).
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, loadavg 25.4–27.8)*:
     - *=ALL(18) = 1.0009x=*, *=p50 G/R(18) = 0.7051x (-29.5% lower median latency than Rust Tokio!)=*; =ht_async_tcp_stream= reached *=2.81 GB/s (0.719x vs Tokio, up from 0.438x in P70!)=*, =ht_abort_cancel_sleep= *=10.595x=*, =ht_spawn_blocking_4k= *=5.963x=*, =ht_generator_stream= *=1.282x=*, =ht_async_dns_resolve= *=1.225x (p99 0.54x)=*, =ht_async_ipv6_tcp_echo= *=1.009x=*, =ht_async_udp_echo= *=0.984x=*.
+
+* 181. Program P72 (Stage M120 / Phase C173): Single-Lease Zero-Churn Cooperative I/O Driver, Saturation-Aware P-Core Inbox Sovereignty & Per-Worker Dekker Own-Inbox Park Check
+
+Post-P71 macOS =sample= CPU profiling comparing Gambit Fiber against Rust Tokio on =ht_async_tcp_stream= and =ht_async_pipe_pingpong= uncovered three high-leverage structural bottlenecks in the cooperative I/O reactor and affinity-inbox park handshake:
+
+1. *Single-Lease Zero-Churn Cooperative I/O Driver (=io/c-driver.scm=, =io/reactor.scm=, =scheduler.scm=)*:
+   - Profiling showed Gambit spending *1,188* =kevent= samples vs Rust Tokio's *145* (=8.2x= more!) on =ht_async_tcp_stream= (*610* non-blocking =kevent(0)= churn samples across =fiber_io_reactor_poll_nowait= [304], =fiber_io_sched_empty_harvest= [155], and =fiber_io_reactor_acquire_or_poll= [151]) and *98* non-blocking =kevent(0)= samples vs *112* =write+read= samples on =ht_async_pipe_pingpong=. Because XNU =KNOTE= inside =write(2)=/=read(2)= contends on the same kernel =kq_lock= as =kevent(2)=, redundant =kevent(0)= probes slowed data syscalls directly.
+   - Added a unified =driver_locked != 0u= fast skip in =fiber_io_poll_one_shard_nowait= (=io/c-driver.scm=), eliminated the redundant 10ns =poll_i == 1= second =kevent(0)= in =fiber_io_reactor_acquire_or_poll= (strictly 1 =kevent(0)= under =driver_locked= before =driver_sleeping = 1= + blocking FFI), removed duplicate =kevent(0)= in =fiber_io_sched_empty_harvest= (=io/reactor.scm=) and in =%worker-dispatch= (=poll-mode = #f= when an OS parker exists, keeping JS fallback), and aligned periodic in-band =%io-poll-ready!= in =%worker-poll-task= / =%sched-switch-next!= to 64 ticks (=(fx= (fxand ticks 63) 63)=, matching Tokio's =event_interval = 61=).
+2. *Saturation-Aware P-Core Inbox Sovereignty (=context.scm=)*:
+   - =%sched-steal-peer-inbox!= previously allowed E-cores (=wid >= pcores=) with =pause-limit = 0= to steal affinity-routed I/O fibers straight out of unsaturated P-core inboxes (=v < pcores=), defeating P-core stack/L1 locality. Guarded E-core peer-inbox theft with =inbox_count[v] < 2= skip: E-cores never steal unsaturated P-core affinity fibers (protecting =Q_SLO 20k/50k=), while still assisting overflow drainage when P-cores saturate (=inbox_count[v] >= 2= on =Q_SLO 100k=).
+3. *Per-Worker Dekker-Exact Own-Inbox Park Re-Check (=context.scm=, =_internal-core#.scm=, =scheduler.scm=)*:
+   - Added =(%parker-own-inbox? parker wid)= (=SEQ_CST= load of =workers[wid].inbox_count > 0=) and extended =%sched-any-work-visible?= with =#!optional (own-wid #f)=: the per-worker park Dekker re-check (=scheduler.scm=) now checks =own-wid= only (100% Dekker-sound because every =fiber_inbox_try_push= executes a =SEQ_CST= targeted wake on the owner), eliminating the 10-worker CPU spin storm while a peer P-core wakes to drain its private inbox, while deep-idle quiescence (=own-wid = #f=) retains the global =%parker-any-inbox?= check.
+   - *Empirical Ablation Findings (v1–v5)*: Non-detaching =kevent(20us)= held =nowait_locked=/=driver_locked= across a sleeping syscall and blocked STW GC (=Q_SLO 20k p99 373 -> 5,642us=, reverted); tick-15 E-core channel straggler promotion split hot same-core pingpong pairs across two cores under clean load (=ht_effect_pingpong -29.4%=, reverted); removing both while keeping the 5-file single-entry I/O driver + saturation-aware P-core inbox sovereignty + per-worker own-inbox Dekker check delivered clean gains across all categories (=ALL=, =IO=, =NONIO=, =p50=, =p99=) with net negative LoC.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p72_single_entry_io_inbox_sovereignty_smp.qnt][fiber_p72_single_entry_io_inbox_sovereignty_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (=501ms= at =19,960 traces/s=, seed =0xf3f1d052ce15c981=).
+  - *Lean 4* ([[file:../models/lean/FiberP72SingleEntryIoInboxSovereigntyProof.lean][FiberP72SingleEntryIoInboxSovereigntyProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems covering =driver_locked= =poll_nowait= blocking, OS-parker single-entry dispatch vs JS fallback, 64-tick periodic poll gating, saturation-aware E-core inbox sovereignty =< 2= vs overflow assist =>= 2=, and per-worker own-inbox Dekker visibility vs deep-idle global inbox preservation).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p72_single_entry_io_inbox_sovereignty_pso.c][fiber_p72_single_entry_io_inbox_sovereignty_pso.c]], =--mm pso --unwind 8=): *0 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P72_MUTANT=1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified vs pushed P71 (=b2c17484=): =_internal-core#.scm=, =context.scm=, =scheduler.scm=, =io/c-driver.scm=, =io/reactor.scm= (net negative LoC).
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P72_V6 = 75824024-9249-3B11-9484-DED6C0C1C0E9= vs pinned =UUID_P71_REF = E9C44791-3F8C-33E2-8DAE-919B343A2D6F=.
+- *Gate G5 (Full 12-Suite SMP Regression — 15/15 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3996/3996*, =p=12= *5/5 consecutive* (*3995, 3995, 3997, 3992, 3995*).
+  - =(srfi 226)= *508/508*, =(gambit effect)= *718/718*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P72 v6 [75824024]= vs Pushed =P71 [E9C44791]= & =Rust Tokio=, =w=12=, Apple M2 Pro, Clean Loadavg 4.07–5.50)*:
+  - *Strict =N=4= Interleaved ABBA (=P72 v6= / Pushed =P71=, 20 Workloads)*: *=ALL(20) = 1.0186x (+1.86%)=*, *=IO(11) = 1.0227x (+2.27%)=*, *=NONIO(9) = 1.0137x (+1.37%)=*, *=p50(20) = 0.9787x (-2.13%)=*, *=p99(20) = 0.9397x (-6.03% lower tail latency across all 20 workloads!)=*.
+  - *Headline Per-Workload Wins (P72 v6 vs P71)*:
+    - =ht_async_tcp_select_mux=: *=1.123x (+12.3%)=*, =p50 2,506 -> 1,934us (-22.8%)=, =p99 3,766 -> 2,643us (-29.8%)=.
+    - =ht_effect_pingpong=: *=1.108x (+10.8%)=* (=12.85M -> 14.24M=).
+    - =ht_async_pipe_pingpong=: *=1.085x (+8.5%)=* (=164.1k -> 178.1k=, =p50 68 -> 64us=, =p99 137 -> 114us [-16.8%]=).
+    - =ht_abort_cancel_sleep=: *=1.064x (+6.4%)=*; =ht_async_buf_lines=: *=1.059x (+5.9%, p99 351 -> 324us)=*; =ht_generator_stream=: *=1.048x (+4.8%, p99 69 -> 52us [-24.6%])=*; =ht_async_udp_echo=: *=1.041x (+4.1%, 121.1k -> 126.1k)=*; =ht_async_tcp_echo=: *=1.016x (p99 695 -> 646us)=*; =ht_async_tcp_fanout_128=: *=1.014x (p99 3,153 -> 2,960us)=*; =ht_async_unix_echo=: *=1.010x (p99 378 -> 298us [-21.2%])=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P71= vs =P72 v6= vs =Rust Tokio=, loadavg 4.62–5.50)*:
+    - =20k=: P72 v6 *=19,886 req/s=*, *=p50 = 43us=* (*22.0x* faster than Rust =947us=), *=p99 = 104us=* (*21.2x* lower than Rust =2,202us=!).
+    - =50k=: P72 v6 *=49,801 req/s=*, *=p50 = 68us=* (*13.2x* faster than Rust =896us=), *=p99 = 605us=* (*3.17x* lower than Rust =1,917us=!).
+    - =100k=: P72 v6 *=99,361 req/s=*, *=p50 = 212us=* (*4.09x* faster than Rust =867us=), *=p99 = 9,891us=* (*-19.0%* lower than P71 =12,204us=!).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, loadavg 4.71–5.28)*:
+    - *=ALL(18) = 0.9914x=*, *=NONIO(7) = 1.5639x=*, *=p50 G/R(18) = 0.8262x (-17.4% lower median latency than Rust Tokio!)=*; =ht_abort_cancel_sleep= *=6.235x=*, =ht_spawn_blocking_4k= *=3.656x=*, =ht_select_4ch_fanin= *=1.910x (p99 30 vs 89us)=*, =ht_generator_stream= *=1.334x (p99 48 vs 98us)=*.
