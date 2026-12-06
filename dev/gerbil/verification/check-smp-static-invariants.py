@@ -1857,6 +1857,25 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bk] missing required Model-76 make snapshot hook `{req}`")
 
+    # Rule 3bl: Model 77 (rolling_baseline_and_snapshot_stat_seed.qnt) binding:
+    #   - std/make/cas/snapshot.ss: `cas-memo-record-file-sha256!` stat-index seeding
+    #     during snapshot materialization, verified rolling `.pkg-baseline.sexp`
+    #     (`snap-try-load-baseline-stamp` + `snap-write-baseline-stamp!` + `cas-stat-sig-trustable?`).
+    #   - std/make.ss (aggregated build/*): `fastpath-seed-ssi/db!` post-snapshot SSI seeding.
+    if rel_path == "std/make/cas/snapshot.ss":
+        for req in (
+            "cas-memo-record-file-sha256!",
+            "snap-try-load-baseline-stamp",
+            "snap-write-baseline-stamp!",
+            "cas-stat-sig-trustable?",
+            "'gerbil-pkg-baseline-v1",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bl] missing required Model-77 rolling baseline construct `{req}`")
+    if rel_path == "std/make.ss":
+        if "fastpath-seed-ssi/db!" not in cleaned:
+            errors.append(f"src/{rel_path}: [Rule 3bl] missing required Model-77 `fastpath-seed-ssi/db!` hook")
+
     return errors
 
 
@@ -1967,18 +1986,27 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/build/build-libgerbil.ss: [Rule 3ap] duplicated `hw.perflevel0.physicalcpu` sysctl probe (delegate to canonical `available-perf-cores`)"
             )
 
-    # Rule 4e (Checklist #11): Forbid internal milestone/blueprint progress namespaces
-    # (`M<N>`, `m<N>-*`, `m<N>pkg`, `B1`..`B9`) across ALL production code, comments,
-    # docs, and build/core test suites with ZERO grandfathered exemptions.
+    # Rule 4e (Checklist #11): Forbid internal milestone/model/blueprint progress namespaces
+    # (`Model <N>`, `P<N>-<X>`, `M<N>`, `m<N>-*`, `m<N>pkg`, `B1`..`B9`) across ALL
+    # production code, comments, docs, and build/core test suites with ZERO exemptions.
     milestone_ns_re = re.compile(
-        r"\b(?:M[0-9]{1,2}|B[1-9])\b|\bm[0-9]{1,2}(?:[-_][a-zA-Z]|pkg|herm|nh|tiny|ext|app|exe|ws|test)"
+        r"\b(?:Model\s*[0-9]+|P[0-9]+-[A-Z]|M[0-9]{1,2}|B[1-9])\b|\bm[0-9]{1,2}(?:[-_][a-zA-Z]|pkg|herm|nh|tiny|ext|app|exe|ws|test)"
     )
     rule4e_prod_paths: list[Path] = []
     for sub in ("gerbil/runtime", "gerbil/expander", "gerbil/compiler", "std/make", "std/hash", "std/algorithm", "tools"):
         d = src_root / sub
         if d.is_dir():
             rule4e_prod_paths.extend(sorted(d.rglob("*.ss")))
-    for single in ("std/make.ss", "std/build-script.ss", "std/sync/atomic-test.ss"):
+    for single in (
+        "std/make.ss",
+        "std/make-test.ss",
+        "std/build.ss",
+        "std/build-script.ss",
+        "std/sync/atomic-test.ss",
+        "build/build-libgerbil.ss",
+        "build/build-bundle.ss",
+        "build.sh",
+    ):
         p = src_root / single
         if p.is_file():
             rule4e_prod_paths.append(p)

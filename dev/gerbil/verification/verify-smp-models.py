@@ -2295,6 +2295,33 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Model 77: Rolling Shared-Libdir Baseline Stamp, Snapshot Stat-Index Seed & Fastpath SSI Seed
+    m77_qnt = MODELS_DIR / "rolling_baseline_and_snapshot_stat_seed.qnt"
+    ok &= run_tlc(
+        m77_qnt,
+        "M77_rolling_baseline_and_snapshot_stat_seed[tlc]",
+        "init",
+        "Inv",
+        main="rolling_baseline_and_snapshot_stat_seed",
+    )
+    for m_name in (
+        "rolling_baseline_m1_seed_ignores_inode",
+        "rolling_baseline_m2_stamp_ignores_dir_create",
+        "rolling_baseline_m3_stamp_ignores_file_edit",
+        "rolling_baseline_m4_ignores_coarse_racy_guard",
+        "rolling_baseline_m5_seeded_noop_ignores_src_edit",
+        "rolling_baseline_m6_corrupt_stamp_fails_open",
+    ):
+        ok &= run_tlc(
+            m77_qnt,
+            f"M77_{m_name}[tlc]",
+            "init",
+            "Inv",
+            main=m_name,
+            step="badStep",
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2541,6 +2568,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "Inv",
         main="whole_package_snapshot_and_exe_link_cas",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "rolling_baseline_and_snapshot_stat_seed.qnt",
+        f"M77_rolling_baseline_and_snapshot_stat_seed[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "Inv",
+        main="rolling_baseline_and_snapshot_stat_seed",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
