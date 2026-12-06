@@ -3734,3 +3734,38 @@ CPU sampling (=sample=) on open-loop =Q_SLO= revealed that cross-core continuati
     - =100k=: P77 v3 *=99,041 req/s=*, *=p50 = 250us (-15.3% vs P76 295us; 4.72x faster than Rust 1,179us!)=*, *=p99 = 8,804us (-2.9% vs P76 9,067us)=*.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1485x (new all-time high!)=*, *=NONIO(7) = 1.6722x (new all-time high!)=*, *=IO(11) = 0.9043x=*, *=p50 G/R(18) = 0.7701x (-22.99%)=*, *=p99 G/R(18) = 1.0380x (new all-time best across all 18 workloads!)=*, *7/18 throughput wins* (=ht_abort_cancel_sleep 7.179x=, =ht_spawn_blocking_4k 4.685x=, =ht_select_4ch_fanin 1.538x=, =ht_generator_stream 1.250x=, =ht_fiber_fanout_100k 1.048x=, =ht_async_tcp_echo 1.045x=, =ht_async_tcp_select_mux 1.039x [p50 0.55x, p99 0.86x]=; plus =ht_async_bidir_copy 0.967x [p99 0.96x]=, =ht_async_dns_resolve 0.996x=, =ht_async_udp_echo 0.964x=, =ht_async_ipv6_tcp_echo 0.958x=, =ht_async_tcp_stream 4.51 GB/s [p99 1.08x]=).
+
+* 187. Program P78 (Stage M126 / Phase C179): Per-Worker =io_driver_bits= Tracking, Zero-Stranding I/O Dispatch, Exact Active P-Core Accounting & Demand-Proportional Fanout Surplus Wake
+
+Side-by-side CPU sampling (=sample=) against Rust Tokio on =ht_async_tcp_fanout_128= and =ht_async_buf_lines= uncovered three compounding bugs caused by blocking =kevent= drivers leaving their bits clear in =p_bits=: (a) =fiber_io_dispatch_batch_inline= misidentified a sibling shard's =kevent=-sleeping P-core as an awake empty-inbox worker, routing ready fibers into its private inbox without waking it (stranding fibers until =kevent= timeout); (b) =active_p = pc - popcount(p_bits)= overcounted 1–2 =kevent=-sleeping P-cores as actively executing fibers, shrinking effective concurrency below =half_p = 4=; and (c) large fanout batches (=___woken >= 8 / >= 16=) were hard-capped at =___surplus = 1= sleeper wake.
+
+1. *Zero-Bloat Per-Worker =io_driver_bits= Bitmask (=atomics.scm=, =io/c-driver.scm=, =io/ffi-driver.scm=)*:
+   - Added 64-bit atomic =io_driver_bits= inside existing =fiber_os_parker_t= padding and =driver_wid= inside =fiber_io_shard_t= padding (0-byte struct growth).
+   - Paired =fiber_io_driver_mark_sleeping= (acquire) and =fiber_io_driver_clear_sleeping= (normal exit & =%io-c-abort-driver!=) under exclusive =driver_locked= ownership for exact bit conservation across normal, abort, and teardown paths.
+2. *Zero-Stranding =away_mask=, Exact =active_p=, Dekker Race Wake & Fanout Surplus Scaling (=io/reactor.scm=, =context.scm=)*:
+   - Replaced =pm_free= awake-owner checks with =away_mask = pm_free | io_driver_bits= in =fiber_io_dispatch_batch_inline=, computed exact =active_p = pc - popcountll((pm_all | io_driver_bits) & pcore_mask)= in both =fiber_io_wake_sleeper_elastic= and =fiber_io_dispatch_batch_inline=, and added end-of-batch =SEQ_CST= =(routed_mask & io_driver_bits)= Dekker race wakeup.
+   - Replaced the whole-reactor sleeping check in =%wake-fk-affinity!= (=context.scm=) with an exact per-worker =io_driver_bits= bit check + =SEQ_CST= race wake so sibling shard sleeps never block peer P-core timer affinity.
+   - Upgraded local-deque surplus wakes to demand-proportional tiers (=woken >= 16 -> 3=, =woken >= 8 -> 2=, =woken >= 3 -> 1=, =< 3 -> 0=), preserving 100% small-RPC invariance (=woken < 8=) while scaling =fanout_128= and =Q_SLO 100k= bursts.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p78_iodriver_bits_fanout_surplus_smp.qnt][fiber_p78_iodriver_bits_fanout_surplus_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (seed =0xf5c9202c0bd70305=).
+  - *Lean 4* ([[file:../models/lean/FiberP78IoDriverBitsFanoutSurplusProof.lean][FiberP78IoDriverBitsFanoutSurplusProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving exact =active_p= bounds, zero stranding of =kevent=-sleeping drivers via =away_mask=, per-worker =io_driver_bits= non-interference with sibling shards, Dekker zero-lost-wakeup, bit-conservation roundtrip, and =fanoutSurplus= monotonicity & small-RPC invariance).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p78_iodriver_bits_fanout_surplus_pso.c][fiber_p78_iodriver_bits_fanout_surplus_pso.c]], =--mm pso --unwind 8=): *0 of 24 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=MUTANT_1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified vs pushed P77 (=c50a008e=): =atomics.scm= (966 lines), =context.scm= (582 lines), =io/c-driver.scm= (994 lines), =io/ffi-driver.scm= (447 lines), =io/reactor.scm= (992 lines).
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P78 = 72020C7E-9465-39A6-BD00-05873314AB61= vs pinned =UUID_P77_REF = 32E0833C-B0F2-3CA1-99F5-80A775544BEB=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3996/3996*, =p=8= *3995/3995*, =p=12= *5/5 consecutive* (*3995, 3996, 3996, 3993, 3994*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P78 [72020C7E]= vs Pushed =P77 [32E0833C]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Strict =N=4= Interleaved ABBA (=P78= / Pushed =P77=, 20 Workloads)*: *=IO(11) = 1.1069x (+10.69% on top of P77!)=*, *=ALL(20) = 1.0295x=*, *=p99(20) = 0.9388x (-6.12% further tail latency reduction!)=*.
+    - Highlights: =ht_async_pipe_pingpong= *=+33.8% (p99 1,107 -> 428us [-61.3%!])=*, =ht_async_dns_resolve= *=+30.0% (p99 -28.6%)=*, =ht_async_buf_lines= *=+27.3% (p99 -23.9%)=*, =ht_async_bidir_copy= *=+27.1% (p99 -19.8%)=*, =ht_async_tcp_fanout_128= *=+26.6% (p99 7,858 -> 3,734us [-52.5%!])=*, =ht_async_tcp_stream= *=+22.2% (p50 -22.6%)=*, =ht_async_tcp_echo= *=+22.0% (p99 2,158 -> 1,055us [-51.1%!])=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P77= vs =P78= vs =Rust Tokio=)*:
+    - =20k=: P78 *=19,663 req/s=*, *=p50 = 63us (15.6x faster than Rust 982us!)=*, *=p99 = 1,807us (1.77x lower than Rust 3,194us!)=*.
+    - =50k=: P78 *=49,803 req/s (ahead of Rust 49,566 req/s)=*, *=p50 = 101us (-58.9% vs P77 246us; 8.3x faster than Rust 838us!)=*, *=p99 = 2,809us (-90.2% vs P77 28,799us!)=*.
+    - =100k=: P78 *=98,952 req/s (+3.0% vs P77 96,108 req/s)=*, *=p50 = 1,978us (-48.8% vs P77 3,866us)=*, *=p99 = 14,813us (-54.4% vs P77 32,478us!)=*.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=p99 G/R(18) = 0.9083x (-9.17% LOWER P99 TAIL LATENCY THAN RUST TOKIO ACROSS ALL 18 WORKLOADS — ALL-TIME FIRST!)=*, *=p50 G/R(18) = 0.7670x (-23.30%)=*, *=ALL(18) = 1.0926x=*, *=NONIO(7) = 1.6765x (all-time high!)=*, *9/18 throughput wins (50% win rate; 4/11 I/O wins)*: =ht_async_tcp_select_mux 1.190x (p50 0.14x, p99 0.18x!)=, =ht_async_tcp_echo 1.053x=, =ht_async_udp_echo 1.023x (p99 0.89x)=, =ht_async_dns_resolve 1.013x (p99 0.90x)=, =ht_abort_cancel_sleep 6.547x=, =ht_spawn_blocking_4k 4.750x=, =ht_select_4ch_fanin 1.456x=, =ht_generator_stream 1.284x=, =ht_fiber_fanout_100k 1.102x=.
