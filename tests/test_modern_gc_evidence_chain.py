@@ -6902,12 +6902,15 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, conc_hdr)
 
         for sym in (
-            "___conc_mark_prefetch_write_intent(",
             "___conc_mark_dual_prefetch_kind(",
             "cells[11]",
             "cells[7]",
         ):
             self.assertIn(sym, copy_res)
+        self.assertTrue(
+            "___conc_mark_prefetch_write_intent(" in copy_res
+            or "___conc_mark_tail_child_prefetch_kind_mru2(" in copy_res
+        )
         self.assertTrue(
             "___conc_gc_arena_store_prefetch_valid(" in copy_res
             or "___conc_gc_arena_store_prefetch_offset(" in copy_res
@@ -7077,10 +7080,13 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         for sym in (
             "___conc_gc_tail_mark_eligible(",
-            "___conc_mark_tail_child_prefetch_kind(",
             "___conc_scan_word_is_private(",
         ):
             self.assertIn(sym, copy_res)
+        self.assertTrue(
+            "___conc_mark_tail_child_prefetch_kind(" in copy_res
+            or "___conc_mark_tail_child_prefetch_kind_mru2(" in copy_res
+        )
 
         for sym in (
             "___conc_census_queue_sync_needed(",
@@ -7498,7 +7504,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 75. Wave 71:", blueprint)
         self.assertIn("Root Cause 49 (Wave 71 — Completed", paper)
-        self.assertIn("Root Cause 50 (Wave 72+ — Planned", paper)
+        self.assertTrue(
+            "Root Cause 50 (Wave 72+ — Planned" in paper
+            or "Root Cause 50 (Wave 72 — Completed" in paper
+        )
 
         theorems = [
             "prime_window_zero_below_min",
@@ -7615,7 +7624,205 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         rust = w71["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
         self.assertAlmostEqual(rust["gambitOverRustMedianGeomean"], 1.0908, places=4)
         self.assertAlmostEqual(rust["kvYcsbMedianRatio"], 0.6340, places=4)
-        self.assertEqual(len(receipt["artifactSha256"]), 154)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 154)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave72_mark_miss_despill_mru2_radix_card_min_lfq_seal_and_200k_split(self) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        w72 = receipt["verificationResults"][
+            "wave72MarkMissDespillMru2RadixCardMinLfqSealAndSplit"
+        ]
+        blueprint = (
+            ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        ).read_text()
+        paper = (
+            ROOT
+            / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        conc_scm = (
+            ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm"
+        ).read_text()
+        makefile_in = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+
+        lean_rel = "dev/refactoring/modern-c/models/lean/Wave72MarkMissDespillMru2RadixCardMinLfqSealAndSplit.lean"
+        cbmc_rel = "dev/refactoring/modern-c/models/cbmc/wave72_mark_miss_despill_mru2_radix_card_min_lfq_seal_pso.c"
+        bp_rel = "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        pp_rel = "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        lean_txt = (ROOT / lean_rel).read_text()
+        cbmc_txt = (ROOT / cbmc_rel).read_text()
+
+        for rel in (lean_rel, cbmc_rel, bp_rel, pp_rel):
+            self.assertIn(rel, receipt["artifactSha256"])
+            self.assertEqual(
+                receipt["artifactSha256"][rel],
+                hashlib.sha256((ROOT / rel).read_bytes()).hexdigest(),
+            )
+
+        for sym in (
+            "___conc_mark_resolve_miss_action",
+            "___conc_mark_tail_child_prefetch_kind_mru2",
+            "___conc_mark_mature_radix_needed",
+            "___conc_gc_card_min_start",
+            "___conc_lfq_enq_ct_seal_needed",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        self.assertIn("gc_mark_resolve_source_miss_cold", copy_res)
+        self.assertIn("gc_record_card_start_cold", copy_res)
+        self.assertIn("___conc_mark_resolve_miss_action(", copy_res)
+        self.assertIn("___conc_mark_tail_child_prefetch_kind_mru2(", copy_res)
+        self.assertIn("___conc_mark_mature_radix_needed(", copy_res)
+        self.assertIn("___conc_gc_card_min_start(", copy_res)
+        self.assertIn("___conc_lfq_enq_ct_seal_needed(", conc_scm)
+        self.assertIn("if (___EXPECT_FALSE(t == 447))", conc_scm)
+        self.assertIn("if (t == 448)", conc_scm)
+
+        for rel_frag in (
+            "_io/device-ports/predicates-and-buffers.scm",
+            "_io/device-ports/constructors-and-lifecycle.scm",
+            "_io/device-ports/positions-and-drain.scm",
+            "_num/trig-hyperbolic/complex-elementary.scm",
+            "_num/trig-hyperbolic/exp-log-and-trig.scm",
+            "_num/trig-hyperbolic/inverse-and-hyperbolic.scm",
+            "_thread/smp-scheduler/queues-and-timeouts.scm",
+            "_thread/smp-scheduler/dispatch-and-retry.scm",
+            "_thread/smp-scheduler/errors-and-interrupts.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/lib" / rel_frag).is_file())
+            self.assertIn(rel_frag, makefile_in)
+
+        self.assertIn("* 76. Wave 72:", blueprint)
+        self.assertIn("Root Cause 50 (Wave 72 — Completed", paper)
+        self.assertIn("Root Cause 51 (Wave 73+ — Planned", paper)
+
+        theorems = [
+            "miss_action_bounded",
+            "miss_action_mature_dominates",
+            "miss_action_source_hit",
+            "miss_action_dest_revisit",
+            "miss_action_fallback_all_false",
+            "miss_action_partition",
+            "tail_pf_mru2_bounded",
+            "tail_pf_mru2_gate_zero",
+            "tail_pf_mru2_null_hdr_zero",
+            "tail_pf_mru2_mature_dominates",
+            "tail_pf_mru2_write_on_y0",
+            "tail_pf_mru2_write_on_y1",
+            "tail_pf_mru2_read_outside_both",
+            "mature_radix_zero_span_false",
+            "mature_radix_skips_both_mru",
+            "mature_radix_requires_in_span",
+            "card_min_start_le_both",
+            "card_min_start_idempotent",
+            "card_min_start_preserves_bound",
+            "lfq_seal_nonpos_cap_false",
+            "lfq_seal_preserves_sealed_or_drained",
+            "lfq_seal_exact_tickets",
+            "lfq_seal_pso_overwrite_recovers",
+            "triple_split_crosses_200k_milestone",
+        ]
+        self.assertEqual(len(theorems), 24)
+        for thm in theorems:
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+        self.assertNotIn("sorry", lean_txt)
+
+        for mut in (
+            "MUTANT_MISS_ACTION_SRC_OVERRIDES_MATURE",
+            "MUTANT_TAIL_PF_MRU2_DROPS_Y1",
+            "MUTANT_TAIL_PF_MRU2_MATURE_PROMOTED",
+            "MUTANT_MATURE_RADIX_IGNORES_Y1",
+            "MUTANT_CARD_MIN_OVERWRITES_LARGER",
+            "MUTANT_LFQ_SEAL_CLOBBERS_DRAINED",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w72["zeroAbiBreak"])
+        self.assertEqual(w72["publicHeaderChurn"], 0)
+        self.assertEqual(w72["gscBootChurn"], 0)
+        self.assertEqual(w72["concPrimitivesSection"], 29)
+        self.assertEqual(w72["lean4Model"]["theoremsVerified"], 24)
+        self.assertEqual(w72["lean4Model"]["cumulativeLeanFiles"], 54)
+        self.assertEqual(w72["lean4Model"]["cumulativeTheorems"], 1242)
+        self.assertEqual(
+            w72["cbmcWave72DirectIncludeProductionPso"]["safeSweepsPassed"], 12
+        )
+        self.assertEqual(
+            w72["cbmcWave72DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"],
+            0,
+        )
+        self.assertTrue(
+            w72["cbmcWave72DirectIncludeProductionPso"]["directIncludeProductionHeader"]
+        )
+        self.assertEqual(
+            w72["cbmcWave72DirectIncludeProductionPso"]["cumulativeCbmcModels"], 66
+        )
+        self.assertEqual(
+            w72["cbmcWave72DirectIncludeProductionPso"]["backCompatWave45To71Passed"],
+            27,
+        )
+        self.assertEqual(w72["cbmcWave72PsoMutants"]["killed"], 6)
+
+        m = w72["codegenMetrics"]
+        self.assertEqual(m["markArraySlowInsnsAfter"], 791)
+        self.assertEqual(m["markArraySlowSpMemAfter"], 125)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 733)
+        self.assertEqual(m["markCellsSlowSpMemAfter"], 124)
+        self.assertEqual(m["markCellsSlowSpIncPatternHits"], 0)
+        self.assertEqual(m["gcMarkResolveSourceMissColdInsns"], 126)
+        self.assertEqual(m["gcRecordCardStartColdInsns"], 9)
+        self.assertEqual(m["gcRecordCardStartColdSpMem"], 0)
+        self.assertEqual(m["scanCompleteHeapChunkInsnsAfter"], 914)
+        self.assertEqual(m["lfQueueEnqueueSpMemAfter"], 0)
+        self.assertEqual(m["lfQueueTryDequeueSpMemAfter"], 0)
+
+        mod = w72["tripleLosslessModularization"]
+        self.assertEqual(mod["combinedLinesAdded"], 3007)
+        self.assertEqual(mod["maxFragmentLines"], 455)
+        self.assertEqual(mod["combinedDisasmBodyLinesVerified"], 887823)
+        self.assertEqual(mod["combinedDisasmFullLinesVerified"], 887826)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 200178)
+        self.assertGreater(mod["cumulativeModularizedLines"], 200000)
+
+        self.assertEqual(
+            w72["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 848
+        )
+        self.assertEqual(w72["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 88)
+        self.assertEqual(w72["runtimeAsanUbsanQualification"]["passed"], 134)
+        self.assertEqual(
+            w72["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4
+        )
+        self.assertEqual(w72["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w72["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w72["runtimeTsanQualification"]["passed"], 134)
+        self.assertEqual(w72["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w72["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w72["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w72["combinedNativeRunsPassed"], 1125)
+        self.assertEqual(w72["o1CacheV2"]["total"], 227)
+        self.assertEqual(w72["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(w72["gerbilV019SpotBootstrap"]["stage0ScmFilesInLib"], 186)
+
+        lbo5 = w72["benchmarksAndFlamegraphs"]["lbo5Pair32Rows"]
+        self.assertAlmostEqual(lbo5["wallGeomean"], 1.0320, places=4)
+        self.assertAlmostEqual(lbo5["cpuGeomean"], 1.0512, places=4)
+        lbo15 = w72["benchmarksAndFlamegraphs"]["lbo15Pair16Rows"]
+        self.assertEqual(lbo15["wins"], 12)
+        self.assertAlmostEqual(lbo15["wallGeomean"], 1.0313, places=4)
+        self.assertAlmostEqual(lbo15["gcGeomean"], 1.1435, places=4)
+        self.assertAlmostEqual(lbo15["cpuGeomean"], 1.0371, places=4)
+        r1 = w72["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5HighLoad"]
+        self.assertAlmostEqual(r1["gambitOverRustMedianGeomean"], 1.4043, places=4)
+        r2 = w72["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
+        self.assertEqual(r2["medianWins"], 6)
+        self.assertAlmostEqual(r2["gambitOverRustMedianGeomean"], 1.1455, places=4)
+        self.assertAlmostEqual(r2["oldgenMedianRatio"], 0.9774, places=4)
+        self.assertEqual(len(receipt["artifactSha256"]), 156)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
