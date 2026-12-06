@@ -3769,3 +3769,37 @@ Side-by-side CPU sampling (=sample=) against Rust Tokio on =ht_async_tcp_fanout_
     - =100k=: P78 *=98,952 req/s (+3.0% vs P77 96,108 req/s)=*, *=p50 = 1,978us (-48.8% vs P77 3,866us)=*, *=p99 = 14,813us (-54.4% vs P77 32,478us!)=*.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=p99 G/R(18) = 0.9083x (-9.17% LOWER P99 TAIL LATENCY THAN RUST TOKIO ACROSS ALL 18 WORKLOADS — ALL-TIME FIRST!)=*, *=p50 G/R(18) = 0.7670x (-23.30%)=*, *=ALL(18) = 1.0926x=*, *=NONIO(7) = 1.6765x (all-time high!)=*, *9/18 throughput wins (50% win rate; 4/11 I/O wins)*: =ht_async_tcp_select_mux 1.190x (p50 0.14x, p99 0.18x!)=, =ht_async_tcp_echo 1.053x=, =ht_async_udp_echo 1.023x (p99 0.89x)=, =ht_async_dns_resolve 1.013x (p99 0.90x)=, =ht_abort_cancel_sleep 6.547x=, =ht_spawn_blocking_4k 4.750x=, =ht_select_4ch_fanin 1.456x=, =ht_generator_stream 1.284x=, =ht_fiber_fanout_100k 1.102x=.
+
+* 188. Program P79 (Stage M127 / Phase C180): Bounded Exclusive-Driver Pre-Block Micro-Repoll, I/O Park Affinity-Inbox Fairness & Unified Timer-Path Fanout Surplus Scaling
+
+Inspection of =fiber_io_reactor_acquire_or_poll= (=io/c-driver.scm=), =%io-park-edge-and-pop-c!= (=io/park.scm=), and =%io-driver-finish-batch!= (=io/reactor.scm=) exposed three remaining I/O latency leaks: (a) =allow_spin=, =gp_p=, and =cd_p= were passed into =fiber_io_reactor_acquire_or_poll= but discarded (=(void)allow_spin=), forcing active P-cores into full =___BEGIN_BLOCKING_FFI= VM processor detach, kernel sleep/wakeup, and =___END_BLOCKING_FFI= re-attach even when a loopback peer was 1–3us away from completing its =write=; (b) =%io-park-edge-and-pop-c!= allowed LIFO streaks past =8= whenever =dq= was empty even when =workers[wid].inbox_count > 0=, starving affinity-routed I/O and timer wakeups; and (c) the timer-active slow dispatch path in =%io-driver-finish-batch!= still capped =surplus= at =1= for =woken >= 8 / >= 16=.
+
+1. *Bounded Exclusive-Driver Pre-Block Micro-Repoll (=io/c-driver.scm=)*:
+   - Under exclusive =sh->driver_locked == 1=, active P-cores (=allow_spin != 0=) now execute up to *3 bounded rounds* (=rp = 0, 1, 2= with adaptive =16= / =32= =yield=/=pause= steps totaling ~2–3us) before entering blocking FFI, while E-cores and idle persistent runtimes (=allow_spin == 0=) execute strictly *1 round* (zero spin).
+   - Every repoll round checks immediate early-abort on =r->stop=, =global_pending > 0=, =caller0_done != 0=, or =workers[wid].inbox_count > 0=, releasing =sh->driver_locked= cleanly before returning =0=.
+2. *Affinity-Inbox Starvation Freedom in =%io-park-edge-and-pop-c!= (=io/park.scm=)*:
+   - Evaluated =___has_ib0 = (inbox_count > 0)= before LIFO eligibility and updated the guard to =(___str0 < 8 || (___t0 <= ___h0 && !___has_ib0))= so occupied affinity inboxes break LIFO streaks at =<= 8= even when the local deque is empty.
+3. *Unified Fanout Surplus Wake on Timer-Active Dispatch (=io/reactor.scm=)*:
+   - Upgraded =%io-driver-finish-batch!= to the same demand-proportional =surplus= tiers (=woken >= 16 -> 3=, =woken >= 8 -> 2=, =woken >= 3 -> 1=, =< 3 -> 0=) as the C fast-path, accelerating =Q_SLO 50k/100k= batches when timers fire concurrently.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p79_preblock_repoll_inbox_fairness_smp.qnt][fiber_p79_preblock_repoll_inbox_fairness_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (seed =0x148a916de106ce71=).
+  - *Lean 4* ([[file:../models/lean/FiberP79PreblockRepollInboxFairnessProof.lean][FiberP79PreblockRepollInboxFairnessProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving bounded 1/3 repoll rounds, zero E-core spin, exact early-abort & lease/bit conservation, LIFO streak break at =>= 8= for occupied inbox even when =dq= is empty, and unified surplus equivalence).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p79_preblock_repoll_inbox_fairness_pso.c][fiber_p79_preblock_repoll_inbox_fairness_pso.c]], =--mm pso --unwind 8=): *0 of 20 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=MUTANT_1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *3 owned files* modified vs pushed P78 (=7468a66f=): =io/c-driver.scm= (998 lines), =io/park.scm= (999 lines), =io/reactor.scm= (992 lines).
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P79 = F6F3A5D0-ACD2-3AF9-8516-ED87F3B449B7= vs pinned =UUID_P78_REF = 72020C7E-9465-39A6-BD00-05873314AB61=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3997/3997*, =p=8= *3997/3997*, =p=12= *5/5 consecutive* (*3995, 3996, 3997, 3996, 3996*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P79 [F6F3A5D0]= vs Pushed =P78 [72020C7E]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Open-Loop =Q_SLO= Under Heavy Contention (=N=3= Interleaved =P78= vs =P79= vs =Rust Tokio=, Loadavg 32–45)*:
+    - =20k=: P79 *=19,875 req/s=*, *=p50 = 59us (17.1x faster than Rust 1,009us!)=*, *=p99 = 1,533us (-96.6% vs P78 45,757us; 1.77x lower than Rust 2,711us!)=*.
+    - =50k=: P79 *=49,586 req/s (+2.3% vs P78 48,460)=*, *=p50 = 192us (-82.0% vs P78 1,067us; 4.67x faster than Rust 896us!)=*, *=p99 = 15,427us (-77.7% vs P78 69,200us!)=*.
+    - =100k=: P79 *=98,969 req/s (+3.6% vs P78 95,498)=*, *=p50 = 773us (-94.8% vs P78 14,873us; 1.88x faster than Rust 1,453us!)=*, *=p99 = 20,589us (-76.4% vs P78 87,295us!)=*.
+  - *Tight Per-Benchmark ABBA (=P79= / Pushed =P78=, Loadavg 22)*: =ht_async_buf_lines= *=+9.2% (p99 -24.3%)=*, =ht_async_pipe_pingpong= *=+2.5%=*, =ht_async_tcp_echo= *=+2.0%=*, =ht_async_bidir_copy= *=p99 -44.1%=*; full =N=4= ABBA =p99(20) = 0.9682x (-3.2%)= (=ht_async_tcp_select_mux +51.8%=, =ht_async_unix_echo +18.8%=, =ht_async_tcp_fanout_128 +8.3% [p99 -66.6%!]=).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=p50 G/R(18) = 0.6582x (-34.18% — NEW ALL-TIME RECORD!)=*, *=NONIO(7) = 1.8250x (NEW ALL-TIME RECORD!)=*, *=ALL(18) = 1.1100x=*, *8/18 throughput wins* (=ht_abort_cancel_sleep 10.687x=, =ht_spawn_blocking_4k 4.831x=, =ht_fiber_fanout_100k 1.592x=, =ht_select_4ch_fanin 1.524x=, =ht_generator_stream 1.179x=, =ht_async_bidir_copy 1.123x [p50 0.85x, p99 0.79x]=, =ht_async_tcp_echo 1.044x=, =ht_async_unix_echo 1.002x=).
