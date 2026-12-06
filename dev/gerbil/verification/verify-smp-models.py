@@ -2482,6 +2482,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Parallel Native Incremental Base Linkfile Emitter + Cross-Exe Single-Flight Static Object DAG
+    link_dedup_qnt = MODELS_DIR / "parallel_linkfile_and_exe_static_dedup.qnt"
+    ok &= run_tlc(
+        link_dedup_qnt,
+        "parallel_linkfile_and_exe_static_dedup[tlc]",
+        "init",
+        "inv_All",
+        main="parallel_linkfile_and_exe_static_dedup",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8"):
+        ok &= run_tlc(
+            link_dedup_qnt,
+            f"parallel_linkfile_and_exe_static_dedup_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="parallel_linkfile_and_exe_static_dedup",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2818,6 +2838,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "Inv",
         main="expander_compiler_fast_dispatch",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "parallel_linkfile_and_exe_static_dedup.qnt",
+        f"parallel_linkfile_and_exe_static_dedup[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="parallel_linkfile_and_exe_static_dedup",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),

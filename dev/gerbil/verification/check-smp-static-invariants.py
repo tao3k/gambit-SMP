@@ -2070,6 +2070,30 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bt] missing required compiler pass dispatch construct `{req}`")
 
+    # Rule 3bu: Parallel Native Incremental Base Linkfile Emitter + Cross-Exe Single-Flight Static Object DAG
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "parse-gambit-link-infos-parallel",
+            "##vector-cas!",
+            "gambit-write-linker-info-header!",
+            "emit-linker-info?",
+            "+active-exe-static-jobs+",
+            "+active-exe-static-batch-dir+",
+            "clear-active-exe-static-jobs!",
+            "claim-exe-static-batch-entry!",
+            "gsc-exe-static-dedup-stats",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bu] missing required parallel-linkfile/static-dedup construct `{req}`")
+    if rel_path == "tools/build-aot.ss":
+        for req in (
+            "aot-tool-shared-libgerbil?",
+            "aot-tool-v2",
+            "(if shared-libgerbil?",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bu] missing required shared-stage AOT reuse construct `{req}`")
+
     return errors
 
 
@@ -2129,6 +2153,15 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     errors.extend(check_source_file(rel, text))
             else:
                 errors.extend(check_source_file(rel, text))
+
+    # Rule 3bu: verify src/build/build-libgerbil.ss uses native gsc-link-incremental for libgerbil_.c
+    build_libgerbil = src_root / "build" / "build-libgerbil.ss"
+    if build_libgerbil.is_file():
+        blg_cleaned = strip_scheme_comments(build_libgerbil.read_text(encoding="utf-8", errors="replace"))
+        if "(gsc-link-incremental" not in blg_cleaned:
+            errors.append(
+                "src/build/build-libgerbil.ss: [Rule 3bu] missing native `gsc-link-incremental` emission for `libgerbil_.c`"
+            )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
