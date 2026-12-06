@@ -3624,3 +3624,43 @@ Comparative macOS =sample= profiling and worker-count sweeps (=FIBER_WORKERS=1..
     - =100k=: P74 v3 *=90,500 -> 96,335 req/s (+6.4%)=*, *=p50 23,381 -> 8,029us (-65.7%)=*, *=p99 146,181 -> 56,741us (-61.2%)=*.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1492x (+14.92% overall lead over Rust Tokio!)=*, *=NONIO(7) = 2.0230x=*, *=p50 G/R(18) = 0.8037x (-19.6% lower median latency than Rust Tokio!)=*, *8/18 throughput wins*: =ht_abort_cancel_sleep= *=8.617x=*, =ht_spawn_blocking_4k= *=4.223x=*, =ht_select_4ch_fanin= *=1.926x=*, =ht_fiber_fanout_100k= *=1.738x=*, =ht_sem_fast= *=1.566x=*, =ht_async_dns_resolve= *=1.253x (p99 0.69x)=*, =ht_async_bidir_copy= *=1.212x=*, =ht_async_tcp_echo= *=1.063x (p50 0.87x)=*; plus =ht_async_unix_echo= *=0.891x (p99 0.80x)=*, =ht_async_buf_lines= *=0.917x (p50 0.80x)=*, and =ht_async_tcp_stream= jumped *=0.345x -> 0.581x=*.
+
+* 184. Program P75 (Stage M123 / Phase C176): Tokio-Style Single-Word =ScheduledIo= Readiness-Bit Cache for Zero-Syscall Multi-FD Multiplexing & Bidirectional Proxying
+
+Comparative source-level analysis against both Erlang/OTP BEAM (=vendor/erlang-otp/erts/emulator/sys/common/erl_{check_io,poll}.c=, =erl_process.c= =erts_sched_compact_load=, =inet_drv.c=) and Rust Tokio (=ScheduledIo=) established a hybrid blueprint: keep P74's lock-free BEAM-style active-P-core compaction (=half_p=) + Tokio persistent =EV_CLEAR= edge-triggering (avoiding BEAM's per-wakeup =EV_DISPATCH= re-arm syscalls and active-mode mailbox copies), and embed Tokio's single-word =ScheduledIo= readiness-bit cache directly into =fiber_io_fd_state_t= to eliminate wasted =EAGAIN= syscalls on multi-FD pollers:
+
+1. *Single-Word 64-Bit Packed Readiness State (=io/c-driver.scm=)*:
+   - Upgraded =fiber_io_fd_state_t.{r_state, w_state}= from =(gen << 1) | has_waiter= to *=(gen << 2) | (ready << 1) | has_waiter=* with zero extra memory, zero extra cache lines, and zero extra atomics on the dispatch path.
+   - =fiber_io_st_bump_and_clear= atomically advances =gen += 1=, clears =has_waiter = 0=, and sets =ready = 1= in one =SEQ_CST= CAS (=next = ((cur + 4ULL) & ~1ULL) | 2ULL=).
+   - Added generation-guarded =fiber_io_st_clear_ready_at(st, write, seen_gen)= CAS clearing bit 1 strictly when =((cur >> 2) & 0x3fffffff) == seen_gen && (cur & 2) != 0=, so concurrent kqueue edges can never be clobbered and =has_waiter= bit 0 is strictly preserved.
+   - Added armed-gated =fiber_io_st_peek_ready_acq(st, write, *seen_out)= returning =1= unconditionally whenever =(st->armed & bit) == 0=, and initializing =ready = 1= on =arm_edge= / =arm_connect_einprogress= / =disarm= so newly armed and OS-recycled FDs start optimistically ready.
+2. *Zero-Syscall Multi-FD Polling (=io/tcp.scm=, =io/ffi-fd.scm=)*:
+   - *4-Socket =%io-select-tcp4-poll-c!= (=io/tcp.scm=)*: checks =fiber_io_st_peek_ready_acq= per armed arm, skipping guaranteed-=EAGAIN= =read()= syscalls in ~1ns while still populating =g[idx] = seen_gen= for Dekker registration; calls =fiber_io_st_clear_ready_at= on =EAGAIN=.
+   - *Single-Fiber Dual-Direction =fiber_io_bidir_step_c= (=io/ffi-fd.scm=)*: skips guaranteed-=EAGAIN= =read()=/=write()= syscalls on quiet proxy directions when waking for the active direction, clearing =ready= via =fiber_io_st_clear_ready_at= on =EAGAIN=.
+3. *Empirical Ablation Findings (v1 -> v4)*:
+   - *v1/v2*: Throttling =spawn.scm= / =scheduler.scm= with stricter =backlog >= 4= and E-core blocking starved open-loop =Q_SLO 50k/100k= (=p99= spiked =866us -> 33.6ms=), and adding =clear_ready_at= CAS to single-FD blocking loops (=stream.scm=, =ffi-net.scm=, =fbr=/=fbw=) added cache-line CAS contention against kqueue =bump_and_clear= with zero syscall savings.
+   - *v3*: Raising =target_p= in =io/reactor.scm= on =nev >= 4= regressed =ht_async_pipe_pingpong= (=0.750x / 0.818x=) by breaking P74's =half_p= XNU =pipe_lock= protection.
+   - *v4 (Final — 3 Owned Files)*: Confining =ScheduledIo= readiness-bit skip strictly to multi-FD consumers (=io/tcp.scm=, =io/ffi-fd.scm=) over the upgraded =io/c-driver.scm= state word while preserving P74's =io/reactor.scm= soft-cap delivered consistent zero-regression wins across all runs.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p75_scheduled_io_readiness_cache_smp.qnt][fiber_p75_scheduled_io_readiness_cache_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (=855ms= at =11,696 traces/s=, seed =0xd2d36618ac25a20e=).
+  - *Lean 4* ([[file:../models/lean/FiberP75ScheduledIoReadinessCacheProof.lean][FiberP75ScheduledIoReadinessCacheProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving packed bitfield round-trip, atomic =bumpAndClear=, =publishWaiter=, generation-guarded =clearReadyAt= no-op on stale =gen=, waiter preservation, unarmed always-try, Dekker skip-syscall zero-lost-wakeup, concurrent =EAGAIN= clear-vs-bump safety, and =arm=/=disarm= recycle readiness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p75_scheduled_io_readiness_cache_pso.c][fiber_p75_scheduled_io_readiness_cache_pso.c]], =--mm pso --unwind 8=): *0 of 132 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P75_MUTANT=1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *3 owned files* modified vs pushed P74 (=319c6d70=): =io/c-driver.scm= (988 lines), =io/ffi-fd.scm= (878 lines), =io/tcp.scm= (431 lines).
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P75_V4 = E9846853-A634-32ED-8EBC-DB68AEBA1AFF= vs pinned =UUID_P74_REF = 78EAB996-3816-3B12-BE78-04058B7328F3=.
+- *Gate G5 (Full 12-Suite SMP Regression — 15/15 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3996/3996*, =p=12= *5/5 consecutive* (*3994, 3994, 3995, 3993, 3995*).
+  - =(srfi 226)= *508/508*, =(gambit effect)= *718/718*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P75 v4 [E9846853]= vs Pushed =P74 [78EAB996]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Strict =N=4= Interleaved ABBA (=P75 v4= / Pushed =P74=, 20 Workloads, loadavg 26.9–29.4)*: *=ALL(20) = 1.0951x (+9.51%)=*, *=IO(11) = 1.0624x (+6.24%)=*, *=NONIO(9) = 1.1365x=*, *=p50(20) = 0.9267x (-7.33%)=*.
+    - Multi-FD highlights: =ht_async_bidir_copy= *=2.863x (393 -> 1,125 MB/s, p50 -23.5%, p99 -51.9%)=*, =ht_async_tcp_select_mux= *=1.132x (+13.2%, p50 3,308 -> 1,278us [-61.4%], p99 4,488 -> 3,074us [-31.5%])=*, =ht_async_tcp_fanout_128= *=1.146x=*, =ht_async_tcp_stream= *=1.138x=*, =ht_async_dns_resolve= *=1.079x=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P74= vs =P75 v4= vs =Rust Tokio=, loadavg 21.3–25.5)*:
+    - =20k=: P75 v4 *=19,863 req/s=*, *=p50 70 -> 66us (14.3x faster than Rust 945us)=*, *=p99 1,161us (1.95x lower than Rust 2,266us)=*.
+    - =50k=: P75 v4 *=49,638 req/s=*, *=p50 187 -> 163us (-12.8%; 5.26x faster than Rust 857us)=*, =p99 9,914 -> 9,844us=.
+    - =100k=: P75 v4 *=98,380 req/s (ahead of Rust 95,617 req/s)=*, *=p50 1,364 -> 800us (-41.3% vs P74; 5.05x faster than Rust 4,036us)=*.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, loadavg 19.0–19.8)*:
+    - *=ALL(18) = 0.9886x=*, *=NONIO(7) = 1.4066x=*, *=p50 G/R(18) = 0.8055x (-19.45% lower median latency than Rust Tokio)=*, *7/18 throughput wins* (*3/11 I/O wins*: =ht_async_tcp_echo 1.131x [p50 0.77x]=, =ht_async_udp_echo 1.098x [p50 0.87x]=, =ht_async_unix_echo 1.097x [210.3k vs 191.7k, p99 0.75x]=; plus =ht_async_buf_lines p99 0.82x=, =ht_async_tcp_select_mux p50 0.69x / p99 0.83x=).
