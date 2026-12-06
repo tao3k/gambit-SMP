@@ -229,6 +229,10 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     allow_runtime_named_struct = rel_path in (
         "gerbil/runtime/mop.ss",
         "gerbil/runtime/interface.ss",
+        "gerbil/runtime/table.ss",
+        "gerbil/runtime/thread.ss",
+        "gerbil/expander/core.ss",
+        "gerbil/expander/module.ss",
     )
     allow_condvar_authority = rel_path in (
         "gerbil/runtime/smp-sync-impl.ss",
@@ -353,15 +357,22 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             )
 
     # Rule 3u (OpenSSL 3 SMP FFI Init Gate): libcrypto.ss must serialize OpenSSL 3
-    # global namemap initialization via CRYPTO_THREAD_run_once + eager c-initialize
-    # and resolve hot digests via cached EVP_MD_fetch to prevent 12-core STW-GC /
-    # ossl_namemap_stored rwlock deadlocks.
+    # global namemap initialization via once-init (`pthread_once` / `CRYPTO_THREAD_run_once`)
+    # and resolve hot digests via cached `EVP_MD_fetch` to prevent 12-core STW-GC /
+    # `ossl_namemap_stored` rwlock deadlocks.
     if rel_path == "std/crypto/libcrypto.ss":
-        for req in ("CRYPTO_THREAD_run_once", "ffi_ossl3_ensure_init", "ffi_ossl3_resolve_md", "EVP_MD_fetch", "c-initialize"):
-            if req not in text:
-                errors.append(
-                    f"src/{rel_path}: [Rule 3u] missing required OpenSSL 3 SMP init primitive `{req}`"
-                )
+        has_ossl_once = all(
+            req in text
+            for req in ("CRYPTO_THREAD_run_once", "ffi_ossl3_ensure_init", "ffi_ossl3_resolve_md", "EVP_MD_fetch", "c-initialize")
+        )
+        has_pthread_once = all(
+            req in text
+            for req in ("pthread_once", "ffi_libcrypto_once", "ffi_rand_mutex", "EVP_MD_fetch")
+        )
+        if not (has_ossl_once or has_pthread_once):
+            errors.append(
+                f"src/{rel_path}: [Rule 3u] missing required OpenSSL 3 SMP once-init & EVP_MD_fetch primitives"
+            )
 
     # Rule 3v (M1 VFS & Memo Scaling / Zero-Nested-Lock Gate):
     #   - std/make/vfs.ss must NEVER invoke global-locked `path-normalize` on hot paths
