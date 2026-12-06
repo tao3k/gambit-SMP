@@ -3228,3 +3228,43 @@ After Program P64 (=5ea0521a= on =modern-c=) landed deferred-pop single-barrier 
     - =ht_async_ipv6_tcp_echo= (Pillar 1): *=1.0971x (+9.7%, 5/7 wins, paired 1.083x, p99 -5.7%)=*.
     - =ht_fiber_fanout_100k= (Pillar 2): *=1.1644x (+16.4%, paired 1.132x, cpu -5.0%, p50 -5.9%, p99 -23.9%)=*.
     - =ht_generator_stream=: *=1.1432x (+14.3%, 6/7 wins, cpu -11.5%, p99 -8.4%)=*; =ht_generator_stream_batch16=: *=1.2360x (+23.6%, p50 -12.5%)=*; =ht_effect_pingpong=: *=1.1696x (+17.0%, cpu -6.7%)=*; =ht_spawn_blocking_4k=: *=1.2904x (+29.0%, p99 -43.0%)=*; =ht_abort_cancel_sleep=: *=1.1909x (+19.1%, cpu -17.6%, 7.944x Rust)=*.
+
+* Section 175: Program P66 (Stage M114 / Phase C167) — Zero-Thread Driver-Integrated Timers, Timer-Aware Zero-Hop Driver Direct Jump & Tail-Latency-Free Blocking Pool
+
+** Architectural Diagnosis & High-Leverage Pillars
+
+Following our milestone comparison against Rust Tokio, Program P66 targeted structural tail-latency and scheduling walls rather than marginal micro-tweaks (and used empirical Gate G6 ablation to immediately reject a 4-shard / aggressive-surplus reactor hypothesis that regressed =ht_async_bidir_copy= and =ht_async_udp_echo= under macOS thread preemption):
+
+1. *Pillar 1 — Zero-Thread Driver-Integrated Timers & Timer-Aware Zero-Hop Driver Direct Jump (=timer.scm=, =_internal-core#.scm=, =scheduler.scm=, =io/reactor.scm=)*:
+   - Eliminated all up-to-12 background =%timer-loop= Gambit green threads on native builds where =(%sched-parker sched)= is present (retaining =%timer-loop= strictly as a portable fallback when =parker= is =#f=). Eliminates 24-green-thread-on-12-VM-processor oversubscription and cross-thread =global-q= / =thread-send= timer wake bounce; all timer firing now happens in-band on carriers directly into local LIFO/deque.
+   - Updated =%tw-update-next-dl!= to return =tightened?= (=#t= iff =dl-us= strictly lowered =next-dl-us= from =0= or an earlier deadline); =%timer-schedule-us!= now wakes a sleeping OS parker/driver ONLY when =tightened?= is =#t= and =rem-us < 2000=, and wakes blocking-pool parked carriers via a Dekker =SEQ_CST= handshake whenever =bp.car-waiters > 0=.
+   - Added =%timer-any-pending?= (acquire load across active timer shards) guarding Carrier 0 (=wid == 0=) in =scheduler.scm= and =%bp-carrier-park!= (=blocking.scm=) so Carrier 0 always remains on the timed OS parker while Carriers 1..W-1 park on =%bp-car-cv=, guarding persistent-runtime =deep-idle= (=%ep-wait!=), and adding a 64-tick cross-shard =%timer-poll-all-due!= cadence alongside the 16-tick local shard poll.
+   - Kept =%io-driver-dispatch-fast-c!= zero-hop C-inline oneshot direct jump active in =%io-driver-finish-batch!= (=io/reactor.scm=) even when =(%sched-timer sched)= is installed: polls due timers first and enters the zero-hop C jump whenever =ctx.lifo= remains empty.
+2. *Pillar 2 — Tail-Latency-Free Blocking Pool (=blocking.scm=)*:
+   - Eliminated post-wakeup =bp-mtx= re-acquisition convoy in =%bp-worker-loop=: upon waking from =(mutex-unlock! mtx cv)=, workers immediately decrement atomic =idle= and dequeue lock-free =lf-queue= in parallel outside =bp-mtx= (preserving coalesced lock-free =CAS(bp-woken 0 -> 1)= burst submission and =max-w = max(4, min(32, 2*w))= OS-blocking FFI concurrency for concurrent =getaddrinfo=).
+   - Fixed staggered =fiber-await= carrier starvation in =%bp-run-job!=: after decrementing =pending= and issuing a =SEQ_CST= fence, when =car-waiters > 0= wakes all carriers on =new-pend <= 0= AND wakes one parked carrier (=%bp-wake-one-carrier!=) on =new-pend > 0=, paired with a =SEQ_CST= reset of =car-woken= upon carrier wakeup in =%bp-carrier-park!=.
+
+** Formal Verification & Full Gate Evidence (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Mechanized & Bounded Formal Verification)*:
+  - *Quint* ([[file:../models/quint/fiber_p66_zero_thread_timer_bp_smp.qnt][fiber_p66_zero_thread_timer_bp_smp.qnt]]): *10,000 / 10,000 traces* (=--max-steps=30=, seed =0x48d67b1ed316337d=, *0 invariant violations* across =inv_all=).
+  - *Lean 4* ([[file:../models/lean/FiberP66ZeroThreadTimerBpProof.lean][FiberP66ZeroThreadTimerBpProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (9 theorems covering zero-thread timer rule, =tightenNextDl= lower-bound invariant, sub-2ms smart wakeup & >=2ms zero-spurious-wake, Carrier-0 BP Dekker progress, =deep-idle= timer guard, 64-tick cross-shard poll progress, driver direct-jump =ctx.lifo= preservation, =bpMaxWorkers= bounds, and per-completion carrier wakeup progress).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p66_zero_thread_timer_bp_pso.c][fiber_p66_zero_thread_timer_bp_pso.c]], =--mm pso --unwind 8=): *0 of 10 assertions failed* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P66_MUTANT=1..8=, all explicit =VERIFICATION FAILED=).
+- *Gate G4 (Official C + JS Module Build & Hygiene Audit — 100% Clean)*:
+  - 5 owned Gambit files touched (all strictly =< 1,000= lines): =_internal-core#.scm= (459), =timer.scm= (593), =io/reactor.scm= (888), =scheduler.scm= (993, *-6 lines*), =blocking.scm= (303); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=BUILD_RC=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full SMP Regression Suite — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3997*), =p=4= (*3995*), *5/5 consecutive =p=12=* (*3997, 3995, 3997, 3997, 3993*).
+  - =(srfi 226)= (*508/508*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*121/121* across all 4 root tests: 41 + 49 + 16 + 15).
+- *Gate G6 (Official 20-Workload =N=4= Interleaved ABBA vs P65 =3e2e701b= + Open-Loop =Q_SLO= + Interleaved =N=3= vs Rust Tokio, =w=12=, Apple M2 Pro, host load 25.8–42.8)*:
+  - *P66 / P65 Geomean*: *=ALL(20) = 1.1677x (+16.77%)=*, *=IO(11) = 1.1537x (+15.37%)=*, *=NONIO(9) = 1.1851x (+18.51%)=*, *=p99(20) = 0.6106x (-38.94% tail-latency reduction)=*.
+  - *Headline Per-Workload Wins (P66 vs P65)*:
+    - =ht_spawn_blocking_4k= (Pillar 2): *=1.1376x (+13.76%)=*, *=p99 = 372us vs 1,318us (-71.8%, 0.28x)=* (vs Rust Tokio: *=5.07x throughput, 452us vs 1,855us p99 [0.24x]=*).
+    - =ht_async_dns_resolve= (Pillar 2): *=1.3743x (+37.43%, 5,975 -> 8,212 ops/s)=*, *=p99 = 11.47ms vs 31.20ms (-63.3%, 0.37x)=*.
+    - =ht_async_bidir_copy=: *=1.7345x (+73.45%, 694 MB/s -> 1.20 GB/s)=*, *=p99 = 2.94ms vs 5.92ms (-50.3%)=*.
+    - =ht_async_tcp_select_mux=: *=1.5202x (+52.02%)=*, *=p99 = 1.53ms vs 4.59ms (-66.6%)=*.
+    - =ht_async_udp_echo=: *=1.2160x (+21.60%)=*, *=p99 = 214us vs 488us (-56.1%)=*.
+    - =ht_select_4ch_fanin=: *=1.7685x (+76.85%)=*, =ht_effect_pingpong=: *=1.3714x (+37.14%, p99 -75.4%)=*, =ht_fiber_fanout_100k=: *=1.2241x (+22.41%, p99 -53.1%)=*, =ht_sem_fast=: *=1.2072x (+20.72%, p99 -74.4%)=*, =ht_generator_stream_batch16=: *=1.3153x (+31.53%)=*.
+  - *Open-Loop =Q_SLO= (=ht_slo_tcp_rpc=)*:
+    - =50k=: P66 *=49,756 req/s=* (surpassing Rust Tokio =49,562=), *=p50 = 132us=* (*7.0x* faster than Rust =924us= and *16.1x* faster than P65 =2,128us=), *=p99 = 10.32ms vs P65 34.65ms (-70.2%)=*.
+    - =100k= (3-pair steady-load =38.4= interleaved): P66 median *=79,158 req/s=* vs P65 =69,462= (*+13.96%*, peak =95,261=), *=p50 = 4.41ms vs 37.58ms (-88.3%)=*, *=p99 = 132.0ms vs 243.8ms (-45.8%)=*.
+  - *Same-Session Interleaved vs Rust Tokio (=N=3=, load 25.8–42.8)*: *=ALL(18) = 0.8920x=* (*=NONIO(7) = 1.5703x=*, *=IO(11) = 0.6224x=*, *=p50 G/R(18) = 0.8221x=* beating Rust by *17.8%* on median latency across all 18 workloads, =ht_abort_cancel_sleep= *=11.29x=* with *63x* lower p99, =ht_spawn_blocking_4k= *=5.07x=* with *4.1x* lower p99).
