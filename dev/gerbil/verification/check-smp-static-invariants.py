@@ -2202,6 +2202,42 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/expander/core.ss: [Rule 3bv] missing fused binding-resolution / path-normalize construct `{req}`"
                 )
 
+    # Rule 3bw: enforce Darwin integrated-assembler -O0 C backend fail-closed invariants
+    # and runtime-wide wait-free `path-normalize` acceleration with zero recursion.
+    if rt_loader.is_file():
+        ldr_txt = strip_scheme_comments(rt_loader.read_text(encoding="utf-8", errors="replace"))
+        for req in ("__gerbil-path-normalize", "__raw-path-normalize-cell"):
+            if req not in ldr_txt:
+                errors.append(
+                    f"src/gerbil/runtime/loader.ss: [Rule 3bw] missing runtime-wide path-normalize construct `{req}`"
+                )
+    if rt_init.is_file():
+        init_txt = strip_scheme_comments(rt_init.read_text(encoding="utf-8", errors="replace"))
+        if "(##global-var-set! (##make-global-var 'path-normalize) __gerbil-path-normalize)" not in init_txt:
+            errors.append(
+                "src/gerbil/runtime/init.ss: [Rule 3bw] must install `__gerbil-path-normalize` in `gerbil-runtime-init!`"
+            )
+    drv_ss = src_root / "gerbil" / "compiler" / "driver.ss"
+    if drv_ss.is_file():
+        drv_txt = strip_scheme_comments(drv_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "gsc-resolve-fast-o0-cc-plan",
+            "gsc-fast-o0-cc-sig",
+            "gsc-probe-fast-o0-cc!",
+            "gsc-rewrite-fast-o0-base-flags",
+            "gsc-fast-o0-user-flags-safe?",
+        ):
+            if req not in drv_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3bw] missing fail-closed fast-O0 C backend construct `{req}`"
+                )
+    bnd_ss = src_root / "std" / "make" / "build" / "bundle.ss"
+    if bnd_ss.is_file():
+        if "gsc-resolve-fast-o0-cc-plan" not in strip_scheme_comments(bnd_ss.read_text(encoding="utf-8", errors="replace")):
+            errors.append(
+                "src/std/make/build/bundle.ss: [Rule 3bw] `bundle-fused-link!` must wire `gsc-resolve-fast-o0-cc-plan`"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

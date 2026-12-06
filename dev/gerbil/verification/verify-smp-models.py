@@ -2522,6 +2522,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Darwin Fast Integrated-Assembler -O0 C Backend & Runtime-Wide Wait-Free path-normalize
+    fast_o0_pn_qnt = MODELS_DIR / "darwin_fast_o0_cc_and_global_path_normalize.qnt"
+    ok &= run_tlc(
+        fast_o0_pn_qnt,
+        "darwin_fast_o0_cc_and_global_path_normalize[tlc]",
+        "init",
+        "inv_All",
+        main="darwin_fast_o0_cc_and_global_path_normalize",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8"):
+        ok &= run_tlc(
+            fast_o0_pn_qnt,
+            f"darwin_fast_o0_cc_and_global_path_normalize_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="darwin_fast_o0_cc_and_global_path_normalize",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2878,6 +2898,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv_All",
         main="expander_prelude_path_and_resolution",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "darwin_fast_o0_cc_and_global_path_normalize.qnt",
+        f"darwin_fast_o0_cc_and_global_path_normalize[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="darwin_fast_o0_cc_and_global_path_normalize",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
