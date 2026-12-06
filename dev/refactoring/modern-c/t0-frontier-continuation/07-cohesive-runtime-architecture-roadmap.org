@@ -3700,3 +3700,37 @@ Root-cause tail-latency investigation of the open-loop =Q_SLO= =p50= vs =p99= di
     - =100k=: P76 v1 *=99,212 req/s (ahead of Rust 99,199 req/s)=*, *=p50 2,938 -> 281us (-90.4% vs P75; 3.44x faster than Rust 967us!)=*, *=p99 51,190 -> 7,951us (-84.5% vs P75!)=*.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1224x (+12.24% overall lead!)=*, *=IO(11) = 0.9628x (all-time high!)=*, *=NONIO(7) = 1.4284x=*, *=p50 G/R(18) = 0.7204x (-27.96% lower median latency!)=*, *=p99 G/R(18) = 1.0633x (near-parity across all 18 workloads!)=*, *8/18 throughput wins* (*4/11 I/O wins*: =ht_async_tcp_echo 1.316x=, =ht_async_udp_echo 1.245x [p99 0.75x]=, =ht_async_bidir_copy 1.120x [p99 0.87x]=, =ht_async_ipv6_tcp_echo 1.071x [p99 0.84x]=; plus =ht_async_buf_lines 0.976x=, =ht_async_tcp_select_mux 0.967x [p99 0.98x]=, =ht_async_tcp_fanout_128 0.942x=, =ht_async_dns_resolve p99 0.90x=).
+
+* 186. Program P77 (Stage M125 / Phase C178): Owner-Affinity Timer Wakeup & C-Inline Sharded Timer Scans
+
+CPU sampling (=sample=) on open-loop =Q_SLO= revealed that cross-core continuation stack-span migration (=raw_stack_reclaim_span_locked= + =lock_source_stack_frame= + =___owned_stack_span= + =___publish_raw_stack_span= = *802 samples*) exceeded =read= + =write= combined (*591 samples*) because =%timer-fire-node!= woke expired ='sleep= fibers onto the polling worker's LIFO regardless of =fk.owner=, while 16-tick cross-shard =%timer-poll-all-due!= and per-park =%timer-earliest-wait-us= / =%timer-any-pending?= executed repeated Scheme shard-scan loops. Controlled ablation also confirmed that expanding =io/reactor.scm= past P74's =half_p = 4= soft-cap on =EVFILT_WRITE= increased XNU loopback =tcp_lock=/=kq_lock= contention (=ht_async_tcp_stream 0.861x=), so =half_p = 4= was retained untouched.
+
+1. *Owner-Affinity Timer Wakeup =%wake-fk-affinity!= (=_internal-core#.scm=, =context.scm=, =timer.scm=)*:
+   - Routes expired ='sleep= continuations directly to their owning peer P-core's affinity inbox (=0 <= own < pc && own < nw && own != wid=) strictly when =inbox_count == 0= (zero head-of-line queueing delay) and either =own= is parked in =p_bits= or no I/O shard is currently sleeping in =kevent= (eliminating spurious =EVFILT_USER= wake storms while preserving Dekker =SEQ_CST= zero-lost-wakeup guarantees via =fiber_parker_wake_worker= + race-only =fiber_parker_wake_io_driver_once=).
+   - Eliminates cross-core =raw_stack_reclaim_span_locked= on peer P-core timer wakeups while falling back immediately to caller LIFO whenever =own == wid=, =own >= pc= (E-core), =inbox_count > 0=, or an I/O shard is sleeping.
+2. *Zero-Allocation C-Inline Sharded Timer Scans (=timer.scm=)*:
+   - Added =%timer-first-due-c= prefix-skip C scan (reading =fiber_monotonic_us()= at most once, skipping shards =0..start-1= when due and returning =-1= in ~15ns when idle) guarding =%timer-poll-all-due!=.
+   - Inlined =%timer-any-pending?= and =%timer-earliest-wait-us= (exact =[25, max-us]= / =0= clamping) into zero-allocation C scans across all active timer shards on every carrier park and =kevent= timeout calculation.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p77_affinity_timer_inline_scan_smp.qnt][fiber_p77_affinity_timer_inline_scan_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (seed =0x95a07ca519d2d03a=).
+  - *Lean 4* ([[file:../models/lean/FiberP77AffinityTimerInlineScanProof.lean][FiberP77AffinityTimerInlineScanProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving P-core / non-self / empty-inbox affinity bounds, zero spurious =EVFILT_USER= wakeups, Dekker zero-lost-wakeup, =%timer-any-pending?= equivalence, =%timer-earliest-wait-us= =[25, max-us]= / =0= clamping, and =%timer-first-due-c= soundness & completeness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p77_affinity_timer_inline_scan_pso.c][fiber_p77_affinity_timer_inline_scan_pso.c]], =--mm pso --unwind 8=): *0 of 37 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=MUTANT_1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *3 owned files* modified vs pushed P76 (=3447e96f=): =_internal-core#.scm= (468 lines), =context.scm= (589 lines), =timer.scm= (665 lines); =io/reactor.scm= unchanged (987 lines).
+  - =FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=, distinct =UUID_P77_V3 = 32E0833C-B0F2-3CA1-99F5-80A775544BEB= vs pinned =UUID_P76_REF = F15DD8D1-DF15-3C1B-913C-C3D963221529=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3997/3997*, =p=8= *3995/3995*, =p=12= *5/5 consecutive* (*3996, 3997, 3997, 3997, 3997*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P77 v3 [32E0833C]= vs Pushed =P76 [F15DD8D1]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Strict =N=4= Interleaved ABBA (=P77 v3= / Pushed =P76=, 20 Workloads)*: *=ALL(20) = 1.1338x (+13.38%)=*, *=IO(11) = 1.1102x (+11.02%)=*, *=NONIO(9) = 1.1634x (+16.34%)=*, *=p50(20) = 0.9986x=*, *=p99(20) = 0.6816x (-31.84% lower tail latency across all 20 workloads!)=*.
+    - Highlights: =ht_abort_cancel_sleep= *=+12.5% (429k)=*, =ht_async_tcp_stream= *=+42.0% (3.11 GB/s, p99 -35.2%)=*, =ht_async_tcp_echo= *=+22.7% (p99 -45.3%)=*, =ht_async_udp_echo= *=+19.3% (p99 -34.5%)=*, =ht_async_pipe_pingpong= *=+16.2% (p99 -64.9%)=*, =ht_async_dns_resolve= *=+25.1% (p99 -41.7%)=*, =ht_async_tcp_select_mux= *=p50 -41.9%, p99 -32.2%=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P76= vs =P77 v3= vs =Rust Tokio=)*:
+    - =20k=: P77 v3 *=19,877 req/s=*, *=p50 = 42us (-22.2% vs P76 54us; 22.3x faster than Rust 938us!)=*, *=p99 = 129us (-75.3% vs P76 522us; 16.4x lower than Rust 2,117us!)=*.
+    - =50k=: P77 v3 *=49,804 req/s (ahead of Rust 49,584 req/s)=*, *=p50 = 71us (-76.1% vs P76 297us; 12.1x faster than Rust 861us!)=*, *=p99 = 1,577us (-94.5% vs P76 28,835us; 1.50x lower than Rust 2,369us!)=*.
+    - =100k=: P77 v3 *=99,041 req/s=*, *=p50 = 250us (-15.3% vs P76 295us; 4.72x faster than Rust 1,179us!)=*, *=p99 = 8,804us (-2.9% vs P76 9,067us)=*.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1485x (new all-time high!)=*, *=NONIO(7) = 1.6722x (new all-time high!)=*, *=IO(11) = 0.9043x=*, *=p50 G/R(18) = 0.7701x (-22.99%)=*, *=p99 G/R(18) = 1.0380x (new all-time best across all 18 workloads!)=*, *7/18 throughput wins* (=ht_abort_cancel_sleep 7.179x=, =ht_spawn_blocking_4k 4.685x=, =ht_select_4ch_fanin 1.538x=, =ht_generator_stream 1.250x=, =ht_fiber_fanout_100k 1.048x=, =ht_async_tcp_echo 1.045x=, =ht_async_tcp_select_mux 1.039x [p50 0.55x, p99 0.86x]=; plus =ht_async_bidir_copy 0.967x [p99 0.96x]=, =ht_async_dns_resolve 0.996x=, =ht_async_udp_echo 0.964x=, =ht_async_ipv6_tcp_echo 0.958x=, =ht_async_tcp_stream 4.51 GB/s [p99 1.08x]=).
