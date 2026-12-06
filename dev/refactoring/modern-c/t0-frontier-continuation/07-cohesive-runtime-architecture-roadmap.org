@@ -3803,3 +3803,52 @@ Inspection of =fiber_io_reactor_acquire_or_poll= (=io/c-driver.scm=), =%io-park-
   - *Tight Per-Benchmark ABBA (=P79= / Pushed =P78=, Loadavg 22)*: =ht_async_buf_lines= *=+9.2% (p99 -24.3%)=*, =ht_async_pipe_pingpong= *=+2.5%=*, =ht_async_tcp_echo= *=+2.0%=*, =ht_async_bidir_copy= *=p99 -44.1%=*; full =N=4= ABBA =p99(20) = 0.9682x (-3.2%)= (=ht_async_tcp_select_mux +51.8%=, =ht_async_unix_echo +18.8%=, =ht_async_tcp_fanout_128 +8.3% [p99 -66.6%!]=).
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=p50 G/R(18) = 0.6582x (-34.18% — NEW ALL-TIME RECORD!)=*, *=NONIO(7) = 1.8250x (NEW ALL-TIME RECORD!)=*, *=ALL(18) = 1.1100x=*, *8/18 throughput wins* (=ht_abort_cancel_sleep 10.687x=, =ht_spawn_blocking_4k 4.831x=, =ht_fiber_fanout_100k 1.592x=, =ht_select_4ch_fanin 1.524x=, =ht_generator_stream 1.179x=, =ht_async_bidir_copy 1.123x [p50 0.85x, p99 0.79x]=, =ht_async_tcp_echo 1.044x=, =ht_async_unix_echo 1.002x=).
+
+* 189. Program P80 (Stage M128 / Phase C181): Packed 64-Bit =r_state= =kqueue= =kev.data= Byte-Credit Readiness & Epoch-Guarded Zero-=EAGAIN= Skip
+
+- *GitHub Pushed Baseline (Program P79 / Stage M127 / Phase C180)*:
+  - =tao3k/gambit= (=modern-c=): =24e65cedf3= (linear =PARENTS=1=, =REMOTE_MATCH=1=, 3 owned files).
+  - =tao3k/gambit-SMP= (=codex/framework-dependency-dedup-pr=): =cbe6db7371eecf3633a30f2871f2fdef838e9935= (linear =PARENTS=1=, =REMOTE_MATCH=1=).
+  - Pinned binary baseline: =UUID_P79_REF = F6F3A5D0-ACD2-3AF9-8516-ED87F3B449B7=.
+
+** Root-Cause Diagnosis
+
+- Profiling and syscall-ratio telemetry showed Gambit's byte-stream read/write paths still executed roughly 1.75--2.0x as many =read(2)= syscalls as =write(2)= syscalls on request/response RPC, line-oriented buffered I/O, and pipe ping-pong workloads: after consuming a full message from a ready socket or pipe, the next read unconditionally entered the kernel and hit =EAGAIN= before parking, adding ~33% wasted kernel lock acquisitions on XNU.
+- Meanwhile, the upper 32 bits (=r_state[63:32]=) of the existing 64-bit atomic =r_state= word in each 128-byte cache-line-isolated =fiber_io_fd_state_t= were completely unused, and BSD/macOS =kqueue= =EVFILT_READ= already supplies exact unread byte counts in =evs[i].data= with =EV_CLEAR= re-triggering on both non-empty buffer arrivals and =EV_EOF= transitions (empirically verified on live XNU across pipes including 64 KiB direct pipes, Unix domain streams, and TCP loopback sockets with =close= and =SHUT_WR=).
+
+** Implemented Architecture Changes (7 Owned Files in =lib/gambit/fiber/io/= — All < 1,000 Lines)
+
+1. *Packed 64-Bit =r_state= Byte-Credit State Machine (=io/c-driver.scm=, 937 lines)*:
+   - Packed =r_state = [63:32] avail_bytes (0xFFFFFFFF = UNKNOWN) | [31:2] r_gen | [1] r_ready | [0] r_has_waiter= and added 1-byte =fd_flags= (=FIBER_IO_FD_BYTE_STREAM=1=, =FIBER_IO_FD_EOF_SEEN=2=) within the existing 128-byte =fiber_io_fd_state_t= cache line (zero size growth).
+   - Added 32-bit wrap-safe =fiber_io_st_bump_and_clear_read(st, new_avail)= (preventing low-32 carry into bits 32..63), CAS-guarded =fiber_io_st_consume_read(st, seen_gen, n)= (linearly decrementing =avail= and clearing =ready=0, avail=0= when =n >= avail= at matching =seen_gen=), and updated =fiber_io_st_clear_ready_at= to clear both =ready= and high-32 =avail=.
+   - In =fiber_io_harvest_once= (=FIBER_IO_KQUEUE=): latches sticky =FIBER_IO_FD_EOF_SEEN= on =EV_EOF | EV_ERROR= (forcing =avail = UNKNOWN= so EOF is never suppressed), extracts exact =evs[i].data= credit only for =FIBER_IO_FD_BYTE_STREAM= FDs with =0 < kd < 0xFFFFFFFE=, and falls back to =UNKNOWN= on =epoll=/listeners/UDP/generic FDs.
+   - Updated =arm=, =arm_edge= (bit 2 = =FIBER_IO_FD_BYTE_STREAM=), =arm_connect_einprogress=, and =disarm= (resetting =fd_flags = 0=, =avail = UNKNOWN=, =ready = 1= for safe FD recycling).
+   - Relocated =fiber_fbr_read_line_fast= and =fiber_fbw_flush_fast= to =io/ffi-driver.scm= to keep =io/c-driver.scm= well below the 1,000-line ceiling.
+2. *Readiness-Gated Zero-=EAGAIN= Fast Paths Across All Byte-Stream Modules*:
+   - =io/reactor.scm= (993 lines) & =io/fd.scm= (456 lines): opted connected TCP/Unix streams (=%io-prearm-tcp-fd!=) and pipes (=fiber-pipe=, =fiber-pipe-streams=) into byte-stream credit mask =5= (=1 | 4=); left listeners, UDP, proc watchers, and arbitrary =make-fiber-fd-stream= FDs at =byte_stream = 0=.
+   - =io/stream.scm= (697 lines), =io/fd.scm= (456 lines), =io/ffi-driver.scm= (582 lines), =io/ffi-fd.scm= (912 lines), =io/tcp.scm= (432 lines): gated reads and writes with =fiber_io_st_peek_ready_acq=, consumed read credits via =fiber_io_st_consume_read=, and cleared readiness via =fiber_io_st_clear_ready_at= on =EAGAIN= across =%io-stream-read!=, =%io-stream-write!=, =%io-stream-read-exact!=, =%io-stream-write-all!=, =fiber-fd-read!=, =fiber-fd-read-exact!=, =fiber-fd-write-all!=, =fiber_fbr_read_line_fast=, =fiber_fbw_flush_fast=, =%io-c-fd-read-gen-nb=, =%io-c-fd-write-gen-nb=, =%io-c-fd-copy-nb!=, =fiber_io_bidir_step_c=, and =%io-select-tcp4-poll-c!=.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p80_byte_credit_readiness_smp.qnt][fiber_p80_byte_credit_readiness_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (893ms, seed =0x2db77dd00cc53178=).
+  - *Lean 4* ([[file:../models/lean/FiberP80ByteCreditReadinessProof.lean][FiberP80ByteCreditReadinessProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving 32-bit low-word non-interference into =avail=, epoch-guarded =consumeRead= and =clearReadyAt=, sticky =EV_EOF= dominance, non-stream preservation, linear concurrent read composition, clean =disarm= FD-recycle reset, and kernel byte-credit upper-bound skip soundness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p80_byte_credit_readiness_pso.c][fiber_p80_byte_credit_readiness_pso.c]], =--mm pso --unwind 8=): *0 of 19 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=MUTANT_1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *7 owned files* modified vs pushed P79 (=24e65cedf3=), max file =993= lines (=FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=).
+  - Distinct =UUID_P80 = 8744C30C-A6CA-3CE8-A01B-77422E86ED50= vs pinned =UUID_P79_REF = F6F3A5D0-ACD2-3AF9-8516-ED87F3B449B7=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3995/3995*, =p=8= *3995/3995*, =p=12= *5/5 consecutive* (*3995, 3997, 3996, 3993, 3995*; plus 10/10 additional instrumented full runs and 10/10 I/O runs).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15*, =test-native-gambit= *41/41* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P80 [8744C30C]= vs Pushed =P79 [F6F3A5D0]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P80= vs =P79_REF=, 20 Workloads, Loadavg 23–30)*:
+    - *=ALL(20) = 1.0809x (+8.1%)=*, *=IO(11) = 1.2437x (+24.4% — 10/11 I/O workloads improved!)=*, *=p50(20) = 0.9517x (-4.8%)=*, *=p99(20) = 0.9768x (-2.3%)=*.
+    - Top ABBA I/O wins: =ht_async_bidir_copy 3.026x (p50 -50.1%, p99 -64.6%)=, =ht_async_pipe_pingpong 1.513x (p50 -24.4%, p99 -30.1%)=, =ht_async_tcp_select_mux 1.287x (p99 -19.2%)=, =ht_async_unix_echo 1.217x (p50 -31.0%)=, =ht_async_tcp_stream 1.163x (p50 -18.6%)=, =ht_async_dns_resolve 1.131x=, =ht_async_tcp_fanout_128 1.101x (p99 -10.3%)=, =ht_async_buf_lines 1.064x (p50 -10.8%, p99 -20.0%)=, =ht_async_ipv6_tcp_echo 1.050x=, =ht_async_tcp_echo 1.015x (p50 -14.6%)=.
+  - *Tight =N=5= Interleaved ABBA Confirmation (7 Core Byte-Stream I/O Workloads, Loadavg 22–25)*:
+    - =ht_async_pipe_pingpong= *=200,918 -> 239,287 (+19.1%, p50 45 -> 36us [-20.0%])=*; =ht_async_unix_echo= *=212,568 -> 244,159 (+14.9%, p50 115 -> 90us [-21.7%], p99 582 -> 503us [-13.6%])=*; =ht_async_bidir_copy= *=+4.8%=*; =ht_async_tcp_fanout_128= *=+2.1% (p50 -8.2%)=*; =ht_async_tcp_echo= *=p50 -5.1%, p99 -7.4%=*; =ht_async_buf_lines= *=p50 -6.2%=*.
+  - *Open-Loop =Q_SLO= Under Heavy Contention (=N=3= Interleaved =P79= vs =P80= vs =Rust Tokio=, Loadavg 33–36)*:
+    - =50k=: P80 *=49,621 req/s (+3.9% vs P79 47,743; > Rust 49,565)=*, *=p50 = 249us (-50.5% vs P79 503us; 4.44x faster than Rust 1,105us!)=*, *=p99 = 21,378us (-27.9% vs P79 29,641us)=*.
+    - =100k=: P80 *=95,790 req/s (+10.6% vs P79 86,621)=*, *=p99 = 90,801us (-8.8% vs P79 99,525us)=*.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 27–31)*:
+    - *=ALL(18) = 1.0091x=*, *=NONIO(7) = 1.6059x=*, *=p50 G/R(18) = 0.7803x (-22.0%)=*, *8/18 throughput wins* (=ht_abort_cancel_sleep 7.654x=, =ht_spawn_blocking_4k 3.970x=, =ht_async_tcp_echo 1.309x [p50 0.73x]=, =ht_fiber_fanout_100k 1.216x=, =ht_select_4ch_fanin 1.148x [p99 0.59x]=, =ht_sem_fast 1.144x=, =ht_async_ipv6_tcp_echo 1.059x [p50 0.87x]=, =ht_async_unix_echo 1.018x [p50 0.79x]=).
