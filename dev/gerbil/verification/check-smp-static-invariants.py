@@ -2032,6 +2032,44 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bs] missing required demand-ssxi/compact-scm construct `{req}`")
 
+    # Rule 3bt: Zero-Allocation Expander & Compiler Hot-Path Dispatch + Compile-Context Stack
+    # (`expander_compiler_fast_dispatch.qnt`).
+    if rel_path == "gerbil/expander/core.ss":
+        for req in (
+            "(def (fast-phi-context? ",
+            "(def (core-context-resolve-lazy/cached ",
+            "(vector-set! cache 2 #f)",
+            "(vector-set! cache 4 #f)",
+            "(##eq? t user-expander::t)",
+            "(method-ref K method)",
+            "(##eq? (##structure-type stx) syntax-quote::t)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bt] missing required fast-dispatch expander construct `{req}`")
+    if rel_path == "gerbil/compiler/base.ss":
+        for req in (
+            "(def current-compile-context-stack",
+            "(def (make-compile-context-stack)",
+            "(def (compile-context-stack-push! ",
+            "(def (compile-context-stack-pop! ",
+            "(def (compile-context-stack-restore! ",
+            "(def (current-compile-context-list ",
+            "(current-compile-context-list)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bt] missing required compile-context stack construct `{req}`")
+    if rel_path == "gerbil/compiler/method.ss":
+        for req in (
+            "(def current-compile-pass-frame",
+            "(def (compile-e-dispatch ",
+            "(def (compile-e-apply ",
+            "(compile-context-stack-restore! stk saved-top)",
+            "(specialize-class klass::t)",
+            "(__mop-method-epoch)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bt] missing required compiler pass dispatch construct `{req}`")
+
     return errors
 
 
