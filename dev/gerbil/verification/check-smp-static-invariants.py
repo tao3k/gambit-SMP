@@ -1998,6 +1998,40 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3br] missing required expander resolution fastpath construct `{req}`")
 
+    # Rule 3bs: Demand-Driven On-Demand `.ssxi.ss` Loading + Compact Non-Debug `.scm` Emission
+    # (`demand_ssxi_and_compact_scm.qnt`).
+    if rel_path == "gerbil/compiler/optimize-base.ss":
+        for req in (
+            "(def __optimizer-demand-load-sym!",
+            "(def (__set-optimizer-demand-load-sym!",
+            "(__optimizer-demand-load-sym! sym)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bs] missing required demand-ssxi hook `{req}`")
+    if rel_path == "gerbil/compiler/optimize.ss":
+        for req in (
+            "(def +ssxi-own-only-marker+",
+            "(def +deferred-ssxi-by-ns-cell+",
+            "(def +loading-ssxi-ns+",
+            "(def (ssxi-classify-file ",
+            "(def (optimizer-prepare-session-ssxi! ",
+            "(def (optimizer-demand-load-ns! ",
+            "(def (optimizer-purge-committed-deferred-ns! ",
+            "(eq? (mutex-state +optimizer-info-mutex+) (current-thread))",
+            "(set! (optimizer-overlay-snapshot cur-ov)",
+            "(__set-optimizer-demand-load-sym! optimizer-demand-load-sym!)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bs] missing required demand-ssxi construct `{req}`")
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in (
+            "(def (ssxi-code-own-only? ",
+            "(def (emit-scm-code ",
+            ";;; @ssxi-own-only",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bs] missing required demand-ssxi/compact-scm construct `{req}`")
+
     return errors
 
 
