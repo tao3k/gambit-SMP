@@ -2163,6 +2163,45 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/build/build-libgerbil.ss: [Rule 3bu] missing native `gsc-link-incremental` emission for `libgerbil_.c`"
             )
 
+    # Rule 3bv: enforce prelude ownership fidelity, sharded stat-validated canonical path
+    # normalization, and fused empty/prelude-only expander binding resolution.
+    rt_init = src_root / "gerbil" / "runtime" / "init.ss"
+    if rt_init.is_file():
+        if "(gx#core-module->prelude-context core)" not in strip_scheme_comments(rt_init.read_text(encoding="utf-8", errors="replace")):
+            errors.append(
+                "src/gerbil/runtime/init.ss: [Rule 3bv] `:gerbil/core` prelude must register via `gx#core-module->prelude-context`"
+            )
+    main_ss = src_root / "gerbil" / "main.ss"
+    if main_ss.is_file():
+        if "(core-module->prelude-context lang-prelude)" not in strip_scheme_comments(main_ss.read_text(encoding="utf-8", errors="replace")):
+            errors.append(
+                "src/gerbil/main.ss: [Rule 3bv] `--lang` prelude must register via `core-module->prelude-context`"
+            )
+    rt_loader = src_root / "gerbil" / "runtime" / "loader.ss"
+    if rt_loader.is_file():
+        ldr_txt = strip_scheme_comments(rt_loader.read_text(encoding="utf-8", errors="replace"))
+        for req in ("__norm-path-shards", "__norm-path-lstat", "__path-normalize-fast", "__clear-norm-path-cache!"):
+            if req not in ldr_txt:
+                errors.append(
+                    f"src/gerbil/runtime/loader.ss: [Rule 3bv] missing stat-validated sharded path-normalize construct `{req}`"
+                )
+    exp_mod = src_root / "gerbil" / "expander" / "module.ss"
+    if exp_mod.is_file():
+        em_txt = strip_scheme_comments(exp_mod.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(map core-module-export->import", "__path-normalize-fast"):
+            if req not in em_txt:
+                errors.append(
+                    f"src/gerbil/expander/module.ss: [Rule 3bv] missing prelude/path-normalize construct `{req}`"
+                )
+    exp_core = src_root / "gerbil" / "expander" / "core.ss"
+    if exp_core.is_file():
+        ec_txt = strip_scheme_comments(exp_core.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(##unchecked-structure-ref obj 2 symbol-hash-table::t #f)", "__path-normalize-fast"):
+            if req not in ec_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3bv] missing fused binding-resolution / path-normalize construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

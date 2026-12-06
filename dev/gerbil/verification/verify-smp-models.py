@@ -2502,6 +2502,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Expander Prelude Ownership Fidelity, Wait-Free Stat-Validated Canonical Path Normalization, & Fused Resolution
+    prelude_path_qnt = MODELS_DIR / "expander_prelude_path_and_resolution.qnt"
+    ok &= run_tlc(
+        prelude_path_qnt,
+        "expander_prelude_path_and_resolution[tlc]",
+        "init",
+        "inv_All",
+        main="expander_prelude_path_and_resolution",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8"):
+        ok &= run_tlc(
+            prelude_path_qnt,
+            f"expander_prelude_path_and_resolution_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="expander_prelude_path_and_resolution",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2848,6 +2868,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv_All",
         main="parallel_linkfile_and_exe_static_dedup",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "expander_prelude_path_and_resolution.qnt",
+        f"expander_prelude_path_and_resolution[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="expander_prelude_path_and_resolution",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
