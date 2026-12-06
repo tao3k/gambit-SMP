@@ -6870,7 +6870,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 72. Wave 68:", blueprint)
         self.assertIn("Root Cause 46 (Wave 68 — Completed)", progress)
-        self.assertIn("Root Cause 47 (Wave 69+", progress)
+        self.assertIn("Root Cause 47 (Wave 69", progress)
 
         for sym in (
             "___conc_mark_prefetch_write_intent",
@@ -7014,7 +7014,175 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         rust = w68["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
         self.assertAlmostEqual(rust["gambitOverRustMedianGeomean"], 1.1015, places=4)
         self.assertAlmostEqual(rust["eightWorkloadExclMpmcWsDagMedianGeomean"], 0.8857, places=4)
-        self.assertEqual(len(receipt["artifactSha256"]), 148)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 148)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave69_tail_child_prefetch_census_despill_scan_privacy_and_double_split(
+        self,
+    ) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        w69 = receipt["verificationResults"][
+            "wave69TailChildPrefetchCensusDespillScanPrivacyAndDoubleSplit"
+        ]
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        writer_coord = (ROOT / "vendor/gambit/lib/_io/writer.scm").read_text()
+        cprc_coord = (ROOT / "vendor/gambit/lib/_eval/cprc-procs.scm").read_text()
+
+        self.assertIn("* 73. Wave 69:", blueprint)
+        self.assertIn("Root Cause 47 (Wave 69 — Completed)", progress)
+        self.assertIn("Root Cause 48 (Wave 70+", progress)
+
+        for sym in (
+            "___conc_gc_tail_mark_eligible",
+            "___conc_mark_tail_child_prefetch_kind",
+            "___conc_census_queue_has_room",
+            "___conc_census_queue_sync_needed",
+            "___conc_scan_word_is_private",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        for sym in (
+            "___conc_gc_tail_mark_eligible(",
+            "___conc_mark_tail_child_prefetch_kind(",
+            "___conc_scan_word_is_private(",
+        ):
+            self.assertIn(sym, copy_res)
+
+        for sym in (
+            "___conc_census_queue_sync_needed(",
+            "___conc_census_queue_has_room(",
+        ):
+            self.assertIn(sym, copy_plan)
+        self.assertNotIn("&q_buf, &q_cnt, &q_cap", copy_plan)
+
+        for fn in (
+            "writeenv-and-symbol-escape.scm",
+            "pairs-vectors-and-strings.scm",
+            "escaped-strings-and-serialize.scm",
+            "homovectors-and-ports-write.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/lib/_io/writer" / fn).is_file())
+            self.assertIn(f'(##include "writer/{fn}")', writer_coord)
+            self.assertIn(f"_io/writer/{fn}", lib_mk)
+
+        for fn in (
+            "cprc-lambda-and-opt.scm",
+            "cprc-rest-and-app0-3.scm",
+            "cprc-app4-and-eval-core.scm",
+            "eval-environments-and-load.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/lib/_eval/cprc-procs" / fn).is_file())
+            self.assertIn(f'(##include "cprc-procs/{fn}")', cprc_coord)
+            self.assertIn(f"_eval/cprc-procs/{fn}", lib_mk)
+
+        lean_txt = (ROOT / w69["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertEqual(w69["lean4UnboundedNProof"]["publicTheorems"], 24)
+        self.assertEqual(w69["lean4UnboundedNProof"]["cumulativeLeanFiles"], 51)
+        self.assertEqual(w69["lean4UnboundedNProof"]["cumulativeLeanTheorems"], 1170)
+        self.assertEqual(w69["lean4UnboundedNProof"]["sorryCount"], 0)
+        for thm in (
+            "tail_mark_zero_words_false",
+            "tail_mark_above_boxmax_false",
+            "tail_mark_valid_true",
+            "tail_mark_monotone_boxmax",
+            "tail_child_not_tail_skip",
+            "tail_child_imm_skip",
+            "tail_child_null_hdr_skip",
+            "tail_child_mature_dominates",
+            "tail_child_evac_write_intent",
+            "tail_child_outside_readonly",
+            "tail_child_range",
+            "queue_room_full_false",
+            "queue_room_inc_le_cap",
+            "queue_room_zero_cap_false",
+            "queue_sync_skip_false",
+            "queue_sync_leaf_false",
+            "queue_sync_enqueue_iff",
+            "scan_word_single_always_private",
+            "scan_word_multi_below_shared",
+            "scan_word_multi_ge_private",
+            "scan_word_private_monotone",
+            "writer_four_part_lossless_sum",
+            "cprc_procs_four_part_lossless_sum",
+            "cumulative_modularized_breaks_190k",
+        ):
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+
+        cbmc_txt = (ROOT / w69["cbmcWave69DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        for mut in (
+            "MUTANT_TAIL_ALLOW_ZERO_WORDS",
+            "MUTANT_TAIL_PF_IGNORE_IMM",
+            "MUTANT_TAIL_PF_WRITE_MATURE",
+            "MUTANT_Q_ROOM_ALLOW_EQ",
+            "MUTANT_Q_SYNC_SKIP_ENQUEUE",
+            "MUTANT_SCAN_WORD_PLAIN_SHARED",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w69["zeroAbiBreak"])
+        self.assertEqual(w69["publicHeaderChurn"], 0)
+        self.assertEqual(w69["gscBootChurn"], 0)
+        self.assertEqual(w69["cbmcWave69DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(
+            w69["cbmcWave69DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0
+        )
+        self.assertTrue(
+            w69["cbmcWave69DirectIncludeProductionPso"]["directIncludeProductionHeader"]
+        )
+        self.assertEqual(w69["cbmcWave69DirectIncludeProductionPso"]["cumulativeCbmcModels"], 63)
+        self.assertEqual(
+            w69["cbmcWave69DirectIncludeProductionPso"]["backCompatWave45To68Passed"], 24
+        )
+        self.assertEqual(w69["cbmcWave69PsoMutants"]["killed"], 6)
+
+        m = w69["codegenMetrics"]
+        self.assertEqual(m["censusRecordStillColdInsnsAfter"], 41)
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 917)
+        self.assertEqual(m["markCellsSlowPstlAfter"], 3)
+        self.assertEqual(m["markArraySlowSpMemAfter"], 201)
+        self.assertEqual(m["markArraySlowPstlAfter"], 3)
+        self.assertEqual(m["planCopyRoundInsnsAfter"], 4502)
+
+        mod = w69["doubleLosslessModularization"]
+        self.assertEqual(mod["combinedLinesAdded"], 3230)
+        self.assertEqual(mod["combinedDisasmBodyLinesVerified"], 543258)
+        self.assertEqual(mod["combinedDisasmFullLinesVerified"], 543260)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 190022)
+
+        self.assertEqual(w69["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 806)
+        self.assertEqual(w69["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 82)
+        self.assertEqual(w69["runtimeAsanUbsanQualification"]["passed"], 128)
+        self.assertEqual(w69["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w69["runtimeAsanUbsanQualification"]["wallSec"], 202)
+        self.assertEqual(w69["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w69["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w69["runtimeTsanQualification"]["passed"], 128)
+        self.assertEqual(w69["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w69["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w69["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w69["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+
+        lbo5 = w69["benchmarksAndFlamegraphs"]["lbo5Pair32Rows"]
+        self.assertAlmostEqual(lbo5["wallGeomean"], 1.0235, places=4)
+        lbo15 = w69["benchmarksAndFlamegraphs"]["lbo15Pair16Rows"]
+        self.assertAlmostEqual(lbo15["wallGeomean"], 1.0342, places=4)
+        self.assertAlmostEqual(lbo15["gcGeomean"], 1.0339, places=4)
+        rust = w69["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
+        self.assertAlmostEqual(rust["gambitOverRustMedianGeomean"], 1.0923, places=4)
+        self.assertAlmostEqual(rust["wsDagMedianRatio"], 1.5400, places=4)
+        self.assertEqual(len(receipt["artifactSha256"]), 150)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
