@@ -5116,9 +5116,9 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         # P3A: 2-stage read-only GC prefetch in mark_cells_slow & lookahead in census_array
         self.assertIn("___conc_gc_prefetch_stage_valid(", copy_res)
         self.assertIn("cells[7]", copy_res)
-        self.assertIn("cells[4]", copy_res)
+        self.assertTrue("cells[4]" in copy_res or "cells[11]" in copy_res)
         self.assertIn("___conc_gc_prefetch_stage_valid(", copy_plan)
-        self.assertIn("start[5]", copy_plan)
+        self.assertTrue("start[5]" in copy_plan or "start[9]" in copy_plan)
 
         # P4: lossless 0-byte-diff gsc/_arm.scm (2,084L) & gsc/_x86.scm (2,046L) modularization
         self.assertIn("ARM_SOURCES =", gsc_mk)
@@ -6702,7 +6702,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 71. Wave 67:", blueprint)
         self.assertIn("Root Cause 45 (Wave 67 — Completed)", progress)
-        self.assertIn("Root Cause 46 (Wave 68+", progress)
+        self.assertIn("Root Cause 46 (Wave 68", progress)
 
         for sym in (
             "___conc_census_fast_peak_init",
@@ -6847,7 +6847,174 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertAlmostEqual(rust["gambitOverRustMedianGeomean"], 1.2075, places=4)
         self.assertAlmostEqual(rust["eightWorkloadExclMpmcWsDagMedianGeomean"], 0.8505, places=4)
         self.assertAlmostEqual(rust["restAllocMedianRatio"], 0.9236, places=4)
-        self.assertEqual(len(receipt["artifactSha256"]), 146)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 146)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave68_mark_write_intent_arena_line_cross_census_hot_first_and_reader_split(
+        self,
+    ) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        w68 = receipt["verificationResults"][
+            "wave68MarkWriteIntentArenaLineCrossCensusHotFirstAndReaderSplit"
+        ]
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        reader_coord = (ROOT / "vendor/gambit/lib/_io/reader.scm").read_text()
+
+        self.assertIn("* 72. Wave 68:", blueprint)
+        self.assertIn("Root Cause 46 (Wave 68 — Completed)", progress)
+        self.assertIn("Root Cause 47 (Wave 69+", progress)
+
+        for sym in (
+            "___conc_mark_prefetch_write_intent",
+            "___conc_mark_dual_prefetch_kind",
+            "___conc_gc_arena_store_prefetch_valid",
+            "___conc_census_header_type_action",
+            "___conc_census_bitmap_prefetch_rw",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        for sym in (
+            "___conc_mark_prefetch_write_intent(",
+            "___conc_mark_dual_prefetch_kind(",
+            "___conc_gc_arena_store_prefetch_valid(",
+            "cells[11]",
+            "cells[7]",
+        ):
+            self.assertIn(sym, copy_res)
+
+        for sym in (
+            "___conc_census_header_type_action(",
+            "___conc_census_bitmap_prefetch_rw(",
+            "start[9]",
+            "batch[128]",
+        ):
+            self.assertIn(sym, copy_plan)
+
+        for fn in (
+            "readenv-and-datum-core.scm",
+            "lists-vectors-and-escapes.scm",
+            "strings-symbols-and-sharp-basic.scm",
+            "sharp-numeric-labels-and-six-entry.scm",
+            "six-tokens-and-expr-parser.scm",
+            "six-stmt-and-compound-parser.scm",
+            "six-lexer-and-entry.scm",
+            "readtable-setup.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/lib/_io/reader" / fn).is_file())
+            self.assertIn(f'(##include "reader/{fn}")', reader_coord)
+            self.assertIn(f"_io/reader/{fn}", lib_mk)
+
+        lean_txt = (ROOT / w68["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertEqual(w68["lean4UnboundedNProof"]["publicTheorems"], 24)
+        self.assertEqual(w68["lean4UnboundedNProof"]["cumulativeLeanFiles"], 50)
+        self.assertEqual(w68["lean4UnboundedNProof"]["cumulativeLeanTheorems"], 1146)
+        self.assertEqual(w68["lean4UnboundedNProof"]["sorryCount"], 0)
+        for thm in (
+            "write_intent_zero_census_false",
+            "write_intent_zero_half_false",
+            "write_intent_in_range_true",
+            "write_intent_at_boundary_false",
+            "dual_prefetch_zero_hdr_skip",
+            "dual_prefetch_mature_dominates_write",
+            "dual_prefetch_evac_write_intent",
+            "dual_prefetch_outside_census_readonly",
+            "dual_prefetch_range",
+            "arena_pf_bad_shift_low_false",
+            "arena_pf_bad_shift_high_false",
+            "arena_pf_non_advancing_false",
+            "arena_pf_same_line_false",
+            "arena_pf_in_bounds",
+            "arena_pf_cross_128_fires",
+            "arena_pf_within_128_silent",
+            "arena_pf_exact_limit_ok",
+            "arena_pf_past_limit_false",
+            "census_hdr_movable_first",
+            "census_hdr_perm_skip",
+            "census_hdr_still_cold",
+            "census_hdr_unknown_fail",
+            "bitmap_pf_rw_exclusive_iff",
+            "reader_eight_part_lossless_sum",
+        ):
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+
+        cbmc_txt = (ROOT / w68["cbmcWave68DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        for mut in (
+            "MUTANT_WRITE_INTENT_IGNORE_ZERO_CENSUS",
+            "MUTANT_PREFETCH_WRITE_BEFORE_MSKIP",
+            "MUTANT_ARENA_PF_SAME_LINE_SPAM",
+            "MUTANT_ARENA_PF_OFF_BY_ONE_LIMIT",
+            "MUTANT_CENSUS_HDR_SWAP_PERM_MOVABLE",
+            "MUTANT_BITMAP_PF_SHARED_WRITE",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w68["zeroAbiBreak"])
+        self.assertEqual(w68["publicHeaderChurn"], 0)
+        self.assertEqual(w68["gscBootChurn"], 0)
+        self.assertEqual(w68["cbmcWave68DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(
+            w68["cbmcWave68DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0
+        )
+        self.assertTrue(
+            w68["cbmcWave68DirectIncludeProductionPso"]["directIncludeProductionHeader"]
+        )
+        self.assertEqual(w68["cbmcWave68DirectIncludeProductionPso"]["cumulativeCbmcModels"], 62)
+        self.assertEqual(
+            w68["cbmcWave68DirectIncludeProductionPso"]["backCompatWave45To67Passed"], 23
+        )
+        self.assertEqual(w68["cbmcWave68PsoMutants"]["killed"], 6)
+
+        m = w68["codegenMetrics"]
+        self.assertEqual(m["markCellsSlowInsnsAfter"], 893)
+        self.assertEqual(m["markCellsSlowPstlAfter"], 2)
+        self.assertEqual(m["markArraySlowInsnsAfter"], 1010)
+        self.assertEqual(m["markArraySlowPstlAfter"], 2)
+        self.assertEqual(m["censusArrayInsnsAfter"], 519)
+        self.assertEqual(m["censusArrayPstlAfter"], 2)
+        self.assertEqual(m["planCopyRoundInsnsAfter"], 4502)
+
+        mod = w68["losslessIoReaderModularization"]
+        self.assertEqual(mod["origLines"], 3689)
+        self.assertEqual(mod["origBytes"], 152852)
+        self.assertEqual(mod["coordinatorLines"], 19)
+        self.assertEqual(mod["fragmentCount"], 8)
+        self.assertEqual(mod["disasmBodyLinesVerified"], 392106)
+        self.assertEqual(mod["disasmFullLinesVerified"], 392107)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 186792)
+
+        self.assertEqual(w68["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 792)
+        self.assertEqual(w68["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 80)
+        self.assertEqual(w68["runtimeAsanUbsanQualification"]["passed"], 126)
+        self.assertEqual(w68["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w68["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w68["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w68["runtimeTsanQualification"]["passed"], 126)
+        self.assertEqual(w68["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w68["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w68["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w68["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+
+        lbo15 = w68["benchmarksAndFlamegraphs"]["lbo15Pair16Rows"]
+        self.assertEqual(lbo15["wins"], 11)
+        self.assertAlmostEqual(lbo15["wallGeomean"], 1.0440, places=4)
+        self.assertAlmostEqual(lbo15["gcGeomean"], 1.0737, places=4)
+        self.assertAlmostEqual(lbo15["cpuGeomean"], 0.9808, places=4)
+        rust = w68["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
+        self.assertAlmostEqual(rust["gambitOverRustMedianGeomean"], 1.1015, places=4)
+        self.assertAlmostEqual(rust["eightWorkloadExclMpmcWsDagMedianGeomean"], 0.8857, places=4)
+        self.assertEqual(len(receipt["artifactSha256"]), 148)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
