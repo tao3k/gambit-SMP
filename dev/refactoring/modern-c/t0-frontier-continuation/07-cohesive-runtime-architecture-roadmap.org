@@ -3852,3 +3852,62 @@ Inspection of =fiber_io_reactor_acquire_or_poll= (=io/c-driver.scm=), =%io-park-
     - =100k=: P80 *=95,790 req/s (+10.6% vs P79 86,621)=*, *=p99 = 90,801us (-8.8% vs P79 99,525us)=*.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 27–31)*:
     - *=ALL(18) = 1.0091x=*, *=NONIO(7) = 1.6059x=*, *=p50 G/R(18) = 0.7803x (-22.0%)=*, *8/18 throughput wins* (=ht_abort_cancel_sleep 7.654x=, =ht_spawn_blocking_4k 3.970x=, =ht_async_tcp_echo 1.309x [p50 0.73x]=, =ht_fiber_fanout_100k 1.216x=, =ht_select_4ch_fanin 1.148x [p99 0.59x]=, =ht_sem_fast 1.144x=, =ht_async_ipv6_tcp_echo 1.059x [p50 0.87x]=, =ht_async_unix_echo 1.018x [p50 0.79x]=).
+
+* 190. Program P81 (Stage M129 / Phase C182): Packed 64-Bit Global Timer =timer_state=, Pure-C Tick-Gate Predicate & Zero-Graft Direct-Switch =fiber-sleep!=
+
+** Baseline (Linearly Pushed Program P80)
+
+- Pushed linear history before P81:
+  - =tao3k/gambit= (=modern-c=): =b9ae0f350e= (linear =PARENTS=1=, =REMOTE_MATCH=1=, 7 owned files).
+  - =tao3k/gambit-SMP= (=codex/framework-dependency-dedup-pr=): =e7a2dba6ada030bbd04bab00dfadbfdb48c03fb6= (linear =PARENTS=1=, =REMOTE_MATCH=1=).
+  - Pinned binary baseline: =UUID_P80_REF = 8744C30C-A6CA-3CE8-A01B-77422E86ED50=.
+
+** Root-Cause Diagnosis
+
+- Compiled micro-profiling (=diag_alloc.o1=) and open-loop =Q_SLO= profiling exposed three compounding overhead sources in timer/sleep and cooperative yield paths:
+  1. =spawn.scm= (=%yield-push-and-pop-c!=) unconditionally aborted the inline zero-hop path on every 16th tick (=ticks & 15 == 15=), forcing =##continuation-graft-no-winding sched-k= and continuation stack promotion (~1.56 MB per 100k yields) even when no timer was due, no nursery batch was pending, =caller0_done == 0=, and the home I/O shard was not free/armed.
+  2. =timer.scm= (=fiber-sleep!=) unconditionally grafted onto =sched-k= on every call and issued =fiber_parker_wake_one_uncond_ptr= (which falls through to =EVFILT_USER= =kevent= triggers on active I/O drivers) whenever *any* of the 12 per-worker timer shards tightened its own local =next_dl_us < 2000us=, even when another shard already had an earlier pending deadline.
+  3. =%timer-poll-all-due!= and =%timer-earliest-wait-us= performed O(W) shard scans on every carrier park/poll cycle.
+- During Gate G3 formal verification, CBMC PSO immediately caught a genuine two-word TOCTOU race between an epoch check and a separate =timer_min_dl_us= CAS, driving convergence to a single-word packed 64-bit atomic =timer_state = ([63:48] publish_epoch | [47:0] min_dl_us)=; Quint simultaneously verified the non-zero republish precondition (=old_min > 0 && old_min <= now_us=).
+
+** Implemented Architecture Changes (5 Owned Files in =lib/gambit/fiber/= — All < 1,000 Lines)
+
+1. *Packed 64-Bit =timer_state= & Home I/O Shard Pointers (=atomics.scm= 968 lines, =io/c-driver.scm= 941 lines)*:
+   - Added =uint64_t timer_state= (packed =[63:48]=publish_epoch | [47:0]=min_dl_us=, supporting 8.9 years of continuous microsecond uptime) plus =io_armed_arr[]= and =io_nowait_arr[]= to =fiber_os_parker_t=, populated/cleared cleanly in =fiber_io_reactor_create= and =fiber_io_reactor_destroy=.
+2. *Single-Word Atomic Global Min-Deadline & Pure-C Tick-Gate (=context.scm= 665 lines)*:
+   - Implemented =fiber_timer_tighten_global_min(p, dl_us)= (single =SEQ_CST= CAS loop that atomically increments top 16-bit =publish_epoch= on every schedule and tightens low 48-bit =min_dl_us= iff =cur_dl == 0 || dl_us < cur_dl=), =fiber_timer_republish_global_min(p, old_state, new_min)= (guards =old_dl != 0=, validates packed =old_state= via single =SEQ_CST= CAS so concurrent schedules can never be overwritten, and wakes a parked =ulock= sleeper via =fiber_parker_wake_sleeper_only= when advancing to a =<2ms= remaining deadline), and =fiber_tick_needs_sched(ctx_f, sch_f, ticks, check_batch)=.
+3. *Zero-Graft Direct-Switch =fiber-sleep!= & O(1) Global Timer Fast Paths (=timer.scm= 997 lines)*:
+   - Added O(1) =%timer-global-due-c?=, epoch-guarded =%timer-republish-global-min-c!=, O(1) =%timer-earliest-wait-us= via =timer_state=, shared =%timer-enqueue-cell!= with global-tightened cross-shard wake coalescing, and single-C-block =%sleep-park-and-pop-c!= (claims eligible oneshot =next_fk= *before* publishing =raw-k=, routes sub-2ms global-min tightening through the clean 5-arg inline =##continuation-graft-no-winding= slow path so zero OS wake syscalls run on =raw-k='s stack, and switches in-place via =FIBER_FK_SWAP_POOL_AND_TRY_ONESHOT_RETURN=).
+4. *Zero-Graft Tick-Gate Yield (=spawn.scm= 768 lines)*:
+   - Replaced the unconditional 16-tick bail and dead post-publish =___need_sched= block in =%yield-push-and-pop-c!= with =fiber_tick_needs_sched(___ctx_f, ___sch0, ___ticks, 1)=, plus 16-tick-throttled sleeper-only wakeup when the local deque holds surplus stealable work.
+   - Kept =scheduler.scm=, =io/park.scm=, and =channel-recv.scm= untouched from P80 after tight ABBA attribution proved short-nursery 16-tick batch flushing and 16-tick I/O stack resets remain essential for =ht_select_4ch_fanin= and =ht_async_pipe_pingpong=.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p81_timer_min_tick_gate_smp.qnt][fiber_p81_timer_min_tick_gate_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=AllInvariants= -> *[ok] No violation found* (682ms, 14,663 traces/s, seed =0x482ec853ed484949=).
+  - *Lean 4* ([[file:../models/lean/FiberP81TimerMinTickGateProof.lean][FiberP81TimerMinTickGateProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (14 theorems proving packed =TimerState= epoch advancement, lower-bound establishment/preservation, strict-tighten wake biconditional, abort of stale republish after any concurrent tighten, =minNonZero= lower-bound soundness, =tickNeedsSched= due-timer/uncovered-IO/zero-graft-quiescent properties, =earliestWaitUs= bounds, and zero-graft =sleepInlineEligible= pre-check soundness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p81_timer_min_tick_gate_pso.c][fiber_p81_timer_min_tick_gate_pso.c]], =--mm pso --unwind 8=): *0 of 9 assertion failures* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=MUTANT_1..8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (*C + JS*): *=BUILD_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified vs pushed P80 (=b9ae0f350e=), max file =997= lines (=FILES_OVER_1000=0=, =TRUE_GREP_HYGIENE_HITS=0=).
+  - Distinct =UUID_P81 = 856D1D2B-FC9A-33DD-8E8B-706E0F9E256B= vs pinned =UUID_P80_REF = 8744C30C-A6CA-3CE8-A01B-77422E86ED50=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3991/3991*, =p=8= *3997/3997*, =p=12= *5/5 consecutive* (*3997, 3997, 3996, 3993, 3997*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15*, =test-native-gambit= *41/41* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P81 [856D1D2B]= vs Pushed =P80 [8744C30C]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Compiled Yield & Sleep Micro-Benchmarks (=diag_alloc.o1=)*:
+    - =100k_yield_no_timer=: *=77,734 -> 7,084 us (10.97x faster!)=*, heap allocation *=1,563,328 -> 2,400 B (651x lower!)=*.
+    - =100k_yield_with_timer=: *=86,665 -> 7,176 us (12.08x faster!)=*, heap allocation *=2,400 B=*.
+    - =100k_yield_32f_timer=: *=10,461 -> 7,827 us (1.34x faster)=*.
+    - =10k_sleep_32f=: *=171,518 -> 89,808 us (1.91x faster!)=*.
+  - *Tight =N=5= Interleaved ABBA Confirmation (Open-Loop =Q_SLO= + Core Workloads)*:
+    - =ht_slo_tcp_rpc_20k=: *=19,318 -> 19,520 req/s (+1.0%), p99 76,467 -> 46,459 us (-39.2%)=*.
+    - =ht_slo_tcp_rpc_50k=: *=46,165 -> 46,298 req/s (+0.3%), p99 102,300 -> 90,381 us (-11.7%)=* (and in =G6-B= lower-load run: =p50 240 -> 143 us [-40.4%], 7.34x faster than Rust 1,050 us=).
+    - =ht_slo_tcp_rpc_100k=: *=91,703 -> 97,126 req/s (+5.9%), p50 8,294 -> 2,323 us (-72.0%), p99 86,836 -> 37,122 us (-57.2%)=* (and in =G6-B=: =p50 15,320 -> 2,734 us [-82.2%], faster than Rust 3,620 us=).
+    - =ht_select_4ch_fanin=: *=p50 8 -> 8 us (1.00x), p99 441 -> 251 us (-43.1%)=*.
+  - *Full =N=4= Interleaved ABBA (=P81= vs =P80_REF=, 20 Workloads, Loadavg 16–18)*:
+    - *=NONIO(9) = 1.0135x=*, *=p99(20) = 0.8078x (-19.2% global P99 reduction!)=*.
+    - Notable wins: =ht_abort_cancel_sleep 1.275x (p99 6 -> 2 us)=, =ht_async_dns_resolve 1.199x (p99 -41.6%)=, =ht_effect_pingpong 1.139x (p99 -51.4%)=, =ht_async_unix_echo 1.123x (p99 -54.1%)=, =ht_sem_fast 1.083x (p99 -34.4%)=, =ht_fiber_fanout_100k 1.082x (p99 -51.7%)=, =ht_async_tcp_stream 1.068x (p50 -19.2%)=, =ht_select_4ch_fanin 1.065x (p99 -31.2%)=, =ht_async_pipe_pingpong p50 -15.0% / p99 -58.6%=.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 18–20)*:
+    - *=NONIO(7) = 1.3310x=*, *=p50 G/R(18) = 0.8055x (-19.5%)=*, *7/18 throughput wins* (=ht_abort_cancel_sleep 4.549x [p99 0.11x]=, =ht_spawn_blocking_4k 3.036x [p50 0.21x, p99 0.42x]=, =ht_fiber_fanout_100k 1.249x=, =ht_async_unix_echo 1.162x [p50 0.84x]=, =ht_async_tcp_echo 1.147x [p50 0.85x]=, =ht_sem_fast 1.064x [p99 0.56x]=, =ht_async_dns_resolve 1.028x [p99 0.93x]=).
