@@ -1916,6 +1916,22 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
         if "snap-write-baseline-stamp-incremental!" not in cleaned:
             errors.append(f"src/{rel_path}: [Rule 3bn] missing required O(|Delta|) incremental baseline stamp construct")
 
+    # Rule 3bo: Direct Compiled-.ssi Fast Loader & Lock-Free Lazy Import Binding
+    # (`compiled_ssi_lazy_import_loader.qnt`).
+    if rel_path == "gerbil/expander/core.ss":
+        for req in ("__core-context-resolve-lazy", "+lazy-imports-key+", "+export-index-key+"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bo] missing required lock-free lazy import hook `{req}`")
+    if rel_path == "gerbil/expander/module.ss":
+        for req in (
+            "(def (core-build-module-export-index ",
+            "(def (core-context-resolve-lazy ",
+            "(def (core-try-load-compiled-ssi ",
+            "(__set-core-context-resolve-lazy! core-context-resolve-lazy)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bo] missing required compiled-.ssi fast loader construct `{req}`")
+
     return errors
 
 
