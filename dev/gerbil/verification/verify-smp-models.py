@@ -2542,6 +2542,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Expander Thread-Private Lazy Cache, Single-Lookup Fused Head/Expr Expansion, & Unopt Auto -O0 Routing
+    exp_hot_qnt = MODELS_DIR / "expander_hot_path_and_unopt_fast_cc.qnt"
+    ok &= run_tlc(
+        exp_hot_qnt,
+        "expander_hot_path_and_unopt_fast_cc[tlc]",
+        "init",
+        "inv_All",
+        main="expander_hot_path_and_unopt_fast_cc",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8"):
+        ok &= run_tlc(
+            exp_hot_qnt,
+            f"expander_hot_path_and_unopt_fast_cc_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="expander_hot_path_and_unopt_fast_cc",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2908,6 +2928,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv_All",
         main="darwin_fast_o0_cc_and_global_path_normalize",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "expander_hot_path_and_unopt_fast_cc.qnt",
+        f"expander_hot_path_and_unopt_fast_cc[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="expander_hot_path_and_unopt_fast_cc",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),

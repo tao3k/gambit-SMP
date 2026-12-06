@@ -2238,6 +2238,37 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/std/make/build/bundle.ss: [Rule 3bw] `bundle-fused-link!` must wire `gsc-resolve-fast-o0-cc-plan`"
             )
 
+    # Rule 3bx: enforce thread-private wait-free L1 + sharded `current-expander-lazy-cache`,
+    # fused single-lookup `core-expand-head/bind` + `stx-pair-car`, and `gsc-apply-unopt-cc-options`.
+    exp_stx_ss = src_root / "gerbil" / "expander" / "stx.ss"
+    if exp_stx_ss.is_file():
+        stx_txt = strip_scheme_comments(exp_stx_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("+stx-not-pair+", "stx-pair-car"):
+            if req not in stx_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3bx] missing allocation-free head-car construct `{req}`"
+                )
+    exp_core_ss = src_root / "gerbil" / "expander" / "core.ss"
+    if exp_core_ss.is_file():
+        ec_txt = strip_scheme_comments(exp_core_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "__primordial-expander-lazy-cache-cell",
+            "__expander-lazy-cache-l1",
+            "__expander-lazy-cache-tables",
+            "core-expand-head/bind",
+            "core-expand-expression/head",
+        ):
+            if req not in ec_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3bx] missing expander hot-path construct `{req}`"
+                )
+    if drv_ss.is_file():
+        drv_txt = strip_scheme_comments(drv_ss.read_text(encoding="utf-8", errors="replace"))
+        if "gsc-apply-unopt-cc-options" not in drv_txt:
+            errors.append(
+                "src/gerbil/compiler/driver.ss: [Rule 3bx] missing `gsc-apply-unopt-cc-options` for `optimize: #f` auto `-O0` routing"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
