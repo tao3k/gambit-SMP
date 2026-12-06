@@ -1968,12 +1968,35 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             errors.append(f"src/{rel_path}: [Rule 3bq] `core-context-bind!` must observe lazy imports via `(core-context-get/lazy ctx key)`")
     if rel_path == "gerbil/expander/module.ss":
         for req in (
-            "(vector 'prelude-weak ctx phi)",
-            "(vector 'top-lazy src sphi)",
+            "(vector 'prelude-weak src-ht)",
+            "(vector 'top-lazy src-ht)",
             "(def (bind-top-lazy-import-set! ",
         ):
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bq] missing required lazy prelude/top-context construct `{req}`")
+
+    # Rule 3br: Direct Symbolic Expander Tables + Pre-Resolved Lazy Descriptors +
+    # Epoch-Guarded Thread-Local Resolution Cache (`expander_resolution_fastpath.qnt`).
+    if rel_path == "gerbil/expander/core.ss":
+        for req in (
+            "(def (expander-table-ref ",
+            "(def current-expander-lazy-cache",
+            "(def (core-expander-invalidation-epoch)",
+            "(def (core-expander-bump-invalidation-epoch!)",
+            "(eq? (vector-ref lazy 0) 'frozen)",
+            "(gc-table-clear! cmap)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3br] missing required expander resolution fastpath construct `{req}`")
+    if rel_path == "gerbil/expander/module.ss":
+        for req in (
+            "(sync-lazy! 'mutable)",
+            "(sync-lazy! 'frozen)",
+            "(core-expander-bump-invalidation-epoch!)",
+            "(make-expander-lazy-cache)",
+        ):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3br] missing required expander resolution fastpath construct `{req}`")
 
     return errors
 

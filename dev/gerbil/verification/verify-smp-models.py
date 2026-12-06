@@ -2422,6 +2422,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Direct Symbolic Expander Tables + Pre-Resolved Lazy Descriptors + Epoch-Guarded Thread-Local Cache
+    exp_fast_qnt = MODELS_DIR / "expander_resolution_fastpath.qnt"
+    ok &= run_tlc(
+        exp_fast_qnt,
+        "expander_resolution_fastpath[tlc]",
+        "init",
+        "inv_All",
+        main="expander_resolution_fastpath",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6"):
+        ok &= run_tlc(
+            exp_fast_qnt,
+            f"expander_resolution_fastpath_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="expander_resolution_fastpath",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2732,6 +2752,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "expander_resolution_fastpath.qnt",
+        f"expander_resolution_fastpath[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="expander_resolution_fastpath",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -2828,8 +2858,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 16 * max(1000000, args.samples)) // 1000
-            print(f"ALL_41_BUILD_TEST_MODELS_292_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 17 * max(1000000, args.samples)) // 1000
+            print(f"ALL_42_BUILD_TEST_MODELS_298_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
