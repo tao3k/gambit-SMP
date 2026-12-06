@@ -7696,7 +7696,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 76. Wave 72:", blueprint)
         self.assertIn("Root Cause 50 (Wave 72 — Completed", paper)
-        self.assertIn("Root Cause 51 (Wave 73+ — Planned", paper)
+        self.assertTrue(
+            "Root Cause 51 (Wave 73+ — Planned" in paper
+            or "Root Cause 51 (Wave 73 — Completed" in paper
+        )
 
         theorems = [
             "miss_action_bounded",
@@ -7822,7 +7825,253 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(r2["medianWins"], 6)
         self.assertAlmostEqual(r2["gambitOverRustMedianGeomean"], 1.1455, places=4)
         self.assertAlmostEqual(r2["oldgenMedianRatio"], 0.9774, places=4)
-        self.assertEqual(len(receipt["artifactSha256"]), 156)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 156)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave73_scan_census_despill_lfq_elect_monotone_and_quad_split(self):
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (
+            ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        ).read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_h = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        obj_scan = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        lean_path = (
+            ROOT
+            / "dev/refactoring/modern-c/models/lean/Wave73ScanCensusDespillLfqElectMonotoneAndSplit.lean"
+        )
+        cbmc_path = (
+            ROOT
+            / "dev/refactoring/modern-c/models/cbmc/wave73_scan_census_despill_lfq_elect_monotone_pso.c"
+        )
+        lean_txt = lean_path.read_text()
+        cbmc_txt = cbmc_path.read_text()
+
+        w73 = receipt["verificationResults"][
+            "wave73ScanCensusDespillLfqElectMonotoneAndSplit"
+        ]
+        self.assertIn("* 77. Wave 73:", blueprint)
+        self.assertIn("Root Cause 51 (Wave 73 — Completed", progress)
+        self.assertIn("Root Cause 52 (Wave 74+ — Planned", progress)
+
+        for sym in (
+            "___conc_scan_mature_miss_action",
+            "___conc_census_mature_radix_needed",
+            "___conc_census_slow_add_safe",
+            "___conc_lfq_link_wait_spins",
+            "___conc_lfq_ct_monotone_advance_needed",
+        ):
+            self.assertIn(sym, conc_h)
+            self.assertIn(sym, cbmc_txt)
+            self.assertIn(sym, blueprint)
+
+        self.assertIn("scan_resolve_mature_miss_cold", obj_scan)
+        self.assertIn("scan_large_object_cold", obj_scan)
+        self.assertIn("scan_special_object_cold", obj_scan)
+        self.assertIn("___conc_scan_mature_miss_action(", obj_scan)
+        self.assertIn("census_resolve_mature_miss_cold", copy_plan)
+        self.assertIn("___conc_census_mature_radix_needed(", copy_plan)
+        self.assertIn("___conc_census_slow_add_safe(", copy_plan)
+        self.assertIn("___conc_lfq_link_wait_spins(", conc_scm)
+        self.assertIn("___conc_lfq_ct_monotone_advance_needed(", conc_scm)
+        self.assertIn("&svec[34]", conc_scm)
+
+        split_specs = [
+            (
+                "_thread/smp-thread-lifecycle.scm",
+                "_thread/smp-thread-lifecycle",
+                "smp-thread-lifecycle",
+                [
+                    ("locks-and-root-thread.scm", 311),
+                    ("init-and-interrupts.scm", 337),
+                    ("signals-and-abandon.scm", 325),
+                ],
+                973,
+            ),
+            (
+                "_num/bignum-core.scm",
+                "_num/bignum-core",
+                "bignum-core",
+                [
+                    ("adigit-primitives.scm", 271),
+                    ("bitwise-and-allocation.scm", 311),
+                    ("copy-and-normalization.scm", 235),
+                ],
+                817,
+            ),
+            (
+                "_num/exceptions-predicates.scm",
+                "_num/exceptions-predicates",
+                "exceptions-predicates",
+                [
+                    ("exceptions-and-equality.scm", 298),
+                    ("comparisons-and-signs.scm", 241),
+                    ("parity-and-extrema.scm", 258),
+                ],
+                797,
+            ),
+            (
+                "_kernel/closures-and-cont.scm",
+                "_kernel/closures-and-cont",
+                "closures-and-cont",
+                [
+                    ("code-and-cont-access.scm", 267),
+                    ("frame-accessors.scm", 277),
+                    ("frame-construct-and-call.scm", 265),
+                ],
+                809,
+            ),
+        ]
+        for rel_coord, rel_dir, inc_prefix, frags, total_lines in split_specs:
+            coord_txt = (ROOT / "vendor/gambit/lib" / rel_coord).read_text()
+            self.assertEqual(len(coord_txt.splitlines()), 11)
+            acc = 0
+            for fname, exp_l in frags:
+                self.assertIn(f'(##include "{inc_prefix}/{fname}")', coord_txt)
+                self.assertIn(f"{rel_dir}/{fname}", lib_mk)
+                fp = ROOT / "vendor/gambit/lib" / rel_dir / fname
+                self.assertTrue(fp.is_file())
+                got_l = len(fp.read_bytes().splitlines())
+                self.assertEqual(got_l, exp_l)
+                acc += got_l
+            self.assertEqual(acc, total_lines)
+
+        theorems = [
+            "scan_miss_action_bounded",
+            "scan_miss_minor_masks_major",
+            "scan_miss_minor_hit_iff",
+            "scan_miss_major_hit_iff",
+            "census_radix_zero_span_false",
+            "census_radix_young_window_suppresses",
+            "census_radix_no_bits_exact",
+            "census_radix_true_implies_in_mature_span",
+            "census_slow_add_sound",
+            "census_slow_add_complete",
+            "census_slow_add_large_skips_small_bound",
+            "census_slow_add_rejects_negative_span",
+            "lfq_link_wait_elected_zero",
+            "lfq_link_wait_unelected_bounds",
+            "lfq_link_wait_monotone_in_yield_thr",
+            "lfq_election_claimed_yields_zero",
+            "lfq_election_exact_one_winner",
+            "lfq_ct_advance_preserves_sealed_and_drained",
+            "lfq_ct_advance_strictly_monotone",
+            "lfq_ct_advance_rejects_regression",
+            "lfq_ct_advance_rejects_nonpositive_cap",
+            "lfq_ct_pso_delayed_overwrite_recovers",
+            "lfq_next_seg_cas_immutable",
+            "quad_lossless_split_line_conservation",
+        ]
+        self.assertEqual(len(theorems), 24)
+        for thm in theorems:
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+        self.assertNotIn("sorry", lean_txt)
+
+        for mut in (
+            "MUTANT_SCAN_MAJOR_OVERRIDES_MINOR",
+            "MUTANT_CENSUS_RADIX_IGNORES_YOUNG_WINDOW",
+            "MUTANT_CENSUS_SLOW_ADD_SKIPS_SMALL_CHECK",
+            "MUTANT_LFQ_ELECTED_SPINS_NONZERO",
+            "MUTANT_LFQ_LINK_WAIT_SEVERE_TOO_HIGH",
+            "MUTANT_LFQ_CT_ADVANCE_CLOBBERS_DRAINED",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w73["zeroAbiBreak"])
+        self.assertEqual(w73["publicHeaderChurn"], 0)
+        self.assertEqual(w73["gscBootChurn"], 0)
+        self.assertEqual(w73["concPrimitivesSection"], 30)
+        self.assertEqual(w73["lean4Model"]["theoremsVerified"], 24)
+        self.assertEqual(w73["lean4Model"]["cumulativeLeanFiles"], 55)
+        self.assertEqual(w73["lean4Model"]["cumulativeTheorems"], 1266)
+        self.assertEqual(
+            w73["cbmcWave73DirectIncludeProductionPso"]["safeSweepsPassed"], 12
+        )
+        self.assertEqual(
+            w73["cbmcWave73DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"],
+            0,
+        )
+        self.assertTrue(
+            w73["cbmcWave73DirectIncludeProductionPso"]["directIncludeProductionHeader"]
+        )
+        self.assertEqual(
+            w73["cbmcWave73DirectIncludeProductionPso"]["cumulativeCbmcModels"], 67
+        )
+        self.assertEqual(
+            w73["cbmcWave73DirectIncludeProductionPso"]["backCompatWave45To72Passed"],
+            28,
+        )
+        self.assertEqual(w73["cbmcWave73PsoMutants"]["killed"], 6)
+
+        m = w73["codegenMetrics"]
+        self.assertEqual(m["scanCompleteHeapChunkInsnsAfter"], 588)
+        self.assertEqual(m["scanCompleteHeapChunkSpMemAfter"], 83)
+        self.assertEqual(m["scanCompleteHeapChunkHotMidSpAfter"], 22)
+        self.assertEqual(m["censusArrayInsnsAfter"], 496)
+        self.assertEqual(m["censusArraySpMemAfter"], 120)
+        self.assertEqual(m["censusArrayHotMidSpAfter"], 40)
+        self.assertEqual(m["scanResolveMatureMissColdInsns"], 34)
+        self.assertEqual(m["scanLargeObjectColdInsns"], 43)
+        self.assertEqual(m["scanSpecialObjectColdInsns"], 27)
+        self.assertEqual(m["censusResolveMatureMissColdInsns"], 12)
+        self.assertEqual(m["lfQueueEnqueueSpMemAfter"], 0)
+        self.assertEqual(m["lfQueueTryDequeueSpMemAfter"], 0)
+        self.assertEqual(m["lfqEnqSlowSpMemAfter"], 35)
+        self.assertEqual(m["lfqDeqSlowSpMemAfter"], 41)
+
+        mod = w73["quadLosslessModularization"]
+        self.assertEqual(mod["combinedLinesAdded"], 3396)
+        self.assertEqual(mod["combinedBytesVerified"], 105358)
+        self.assertEqual(mod["maxFragmentLines"], 337)
+        self.assertEqual(mod["combinedDisasmBodyLinesVerified"], 575566)
+        self.assertEqual(mod["combinedDisasmFullLinesVerified"], 575569)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 203574)
+
+        self.assertEqual(
+            w73["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 862
+        )
+        self.assertEqual(w73["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 90)
+        self.assertEqual(w73["runtimeAsanUbsanQualification"]["passed"], 136)
+        self.assertEqual(
+            w73["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4
+        )
+        self.assertEqual(w73["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w73["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w73["runtimeTsanQualification"]["passed"], 136)
+        self.assertEqual(w73["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w73["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w73["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w73["combinedNativeRunsPassed"], 1143)
+        self.assertEqual(w73["o1CacheV2"]["total"], 230)
+        self.assertEqual(w73["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 185)
+        self.assertEqual(w73["gerbilV019SpotBootstrap"]["stage0ScmFilesInLib"], 186)
+
+        lbo5 = w73["benchmarksAndFlamegraphs"]["lbo5Pair32RowsR2Ttas"]
+        self.assertAlmostEqual(lbo5["wallGeomean"], 0.9990, places=4)
+        self.assertAlmostEqual(lbo5["gcGeomean"], 0.9623, places=4)
+        lbo15 = w73["benchmarksAndFlamegraphs"]["lbo15Pair16RowsR2Ttas"]
+        self.assertEqual(lbo15["wins"], 4)
+        self.assertAlmostEqual(lbo15["wallGeomean"], 0.9892, places=4)
+        self.assertAlmostEqual(lbo15["gcGeomean"], 0.9787, places=4)
+        self.assertAlmostEqual(lbo15["cpuMsGeomean"], 0.9851, places=4)
+        r3 = w73["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5QuietR3"]
+        self.assertEqual(r3["medianWins"], 5)
+        self.assertAlmostEqual(r3["gambitOverRustMedianGeomean"], 1.0187, places=4)
+        self.assertAlmostEqual(r3["gambitOverRustPairedMedianGeomean"], 1.0141, places=4)
+        self.assertAlmostEqual(r3["gambitOverRustPairedGeomean"], 1.0313, places=4)
+        self.assertAlmostEqual(r3["eightWorkloadMedianGeomean"], 0.7776, places=4)
+        self.assertEqual(len(receipt["artifactSha256"]), 158)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
