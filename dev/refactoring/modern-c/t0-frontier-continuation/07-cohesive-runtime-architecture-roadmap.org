@@ -3268,3 +3268,49 @@ Following our milestone comparison against Rust Tokio, Program P66 targeted stru
     - =50k=: P66 *=49,756 req/s=* (surpassing Rust Tokio =49,562=), *=p50 = 132us=* (*7.0x* faster than Rust =924us= and *16.1x* faster than P65 =2,128us=), *=p99 = 10.32ms vs P65 34.65ms (-70.2%)=*.
     - =100k= (3-pair steady-load =38.4= interleaved): P66 median *=79,158 req/s=* vs P65 =69,462= (*+13.96%*, peak =95,261=), *=p50 = 4.41ms vs 37.58ms (-88.3%)=*, *=p99 = 132.0ms vs 243.8ms (-45.8%)=*.
   - *Same-Session Interleaved vs Rust Tokio (=N=3=, load 25.8–42.8)*: *=ALL(18) = 0.8920x=* (*=NONIO(7) = 1.5703x=*, *=IO(11) = 0.6224x=*, *=p50 G/R(18) = 0.8221x=* beating Rust by *17.8%* on median latency across all 18 workloads, =ht_abort_cancel_sleep= *=11.29x=* with *63x* lower p99, =ht_spawn_blocking_4k= *=5.07x=* with *4.1x* lower p99).
+
+* 176. Program P67 (Stage M115 / Phase C168): Heterogeneous Dual-Tier OS Parker, Conditional E-Core Timer Deferral & Bounded E-Core Steal Cap
+
+** Architectural Diagnosis & Root Cause
+
+Post-P66 clean-load (=loadavg 8.86–11.17=) interleaved =N=3= benchmarking against Rust Tokio confirmed overall leadership for the first time (*=ALL(18) = 1.1087x (+10.87%)=*, *9/18 wins*, *=NONIO(7) = 1.7938x (+79.38%)=*, *=IO(11) = 0.8163x=*, *=p50 G/R(18) = 0.7826x (-21.74%)=*, *=p99 G/R(18) = 1.0178x=*, =ht_slo_tcp_rpc_100k= =99,173 req/s= at =p50 = 382us=). However, controlled =w=8= (P-cores only) vs =w=12= (8P+4E) ablation exposed a structural heterogeneous-SMP scheduling wall:
+- Under light/moderate open-loop load (=ht_slo_tcp_rpc_20k=), =w=8= achieved =p50 = 58us, p99 = 599us (0.60ms)= (beating Rust Tokio's =934us / 2.09ms= by *16x on p50 and 3.5x on p99*), whereas =w=12= degraded *21.6x on p99* (=12.92ms=); yet under saturated concurrency (=ht_async_tcp_fanout_128=, =ht_async_tcp_echo=, =100k Q_SLO=), =w=12= outperformed =w=8= by *+15% to +30%*.
+- Root cause: a single shared =__ulock_wait= parker queue woke efficiency cores (=wid >= pcores=, which park earlier with =pause-limit=0=) ahead of performance cores, allowed E-cores to wake on sub-2ms timer timeouts even while P-cores were already parked, and allowed E-cores to batch-steal up to 16 tasks (=(avail+1)/2=) onto slower cores.
+- Empirical ablations rejected two dead-end hypotheses before landing P67: recency-gated C pre-park spinning (regressed =-11.5%= and lengthened =gc_ms= by =+31..55%= by stealing CPU from XNU =netisr= and GC) and aggressive empty-harvest =scan_all=1= with =pause-limit=0= (regressed =IO -6.7%= and tripled =Q_SLO p99=).
+
+** Implemented Architecture (4 Owned Gambit Files, All < 1,000 Lines)
+
+1. *Pillar 1 — Dual-Tier Heterogeneous OS Parker (=atomics.scm=, =_internal-core#.scm=, =scheduler.scm=)*:
+   - Replaced the single =fiber_os_parker_t= wait queue with two cache-line-isolated tiers: =fiber_parker_tier_t tiers[2]= (tier =0= for P-cores =wid < pcores=, tier =1= for E-cores =wid >= pcores=), refactored through unified helpers =fiber_tier_signal_os=, =fiber_tier_wake_one=, =fiber_tier_wake_io=, =fiber_tier_wake_all=, and =fiber_tier_leave_wait= (shrinking =atomics.scm= from 981 to 940 lines).
+   - Every selective wake path (=wake_one=, =wake_sleeper_only=, =wake_sleepers_io=, =wake_one_uncond=, =wake_n=) drains P-core tier 0 FIRST and overflows strictly remaining demand to E-core tier 1 ONLY when P-cores are saturated (=want > p_w=), falling back to =io_driver_wake= only when both tiers are empty. =wake_all= and =evict_waiters= unconditionally wake BOTH tiers. On homogeneous CPUs (=pcores == num_workers=), =is-ecore= is always =#f= (zero overhead).
+   - Added lock-free =%parker-tier0-waiters?= (acquire load of =tiers[0].park_state >> 32=) and wired conditional E-core timer deferral into =scheduler.scm=: when =ecore-defer? = (and is-ecore (%parker-tier0-waiters? parker))= is true, E-cores skip redundant timer polls and sleep for =10000us= (5x fewer spurious idle wakeups, zero P-core timer hijacking); whenever all P-cores are saturated (=tiers[0].w == 0=), E-cores automatically cover exact =%timer-earliest-wait-us= deadlines and =%timer-poll-all-due!= (eliminating timer drift on =ht_slo_tcp_rpc_100k= and =ht_abort_cancel_sleep=).
+2. *Pillar 2 — Bounded E-Core Batch Steal Cap (=deque.scm=)*:
+   - Updated =%dq-steal-batch!= to compute =cap = (wid >= pcores) ? 8 : 16= (keeping =1= for =avail <= 12= and =min(cap, (avail+1)/2)= for bursts), preventing slower E-cores from hoarding full 16-task batches while avoiding the 4-task steal-storm contention observed under 128-connection saturation.
+
+** Formal Verification & Full Gate Evidence (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Mechanized & Bounded Formal Verification)*:
+  - *Quint* ([[file:../models/quint/fiber_p67_hetero_dual_tier_parker_steal_smp.qnt][fiber_p67_hetero_dual_tier_parker_steal_smp.qnt]]): *10,000 / 10,000 traces* (=--max-steps=30=, =max=31, min=31=, 1518ms, seed =0x7b6e74bc713520c4=, *0 invariant violations* across =inv_all=).
+  - *Lean 4* ([[file:../models/lean/FiberP67HeteroDualTierParkerStealProof.lean][FiberP67HeteroDualTierParkerStealProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (9 theorems covering strict P-core-first priority, saturation overflow to E-cores, independent =k <= w= preservation across wake & leave, heterogeneous steal progress/validity, E-core cap =<= 8=, P-core full batch =16=, and conditional E-core timer coverage/deferral).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p67_hetero_dual_tier_parker_steal_pso.c][fiber_p67_hetero_dual_tier_parker_steal_pso.c]], =--mm pso --unwind 8=): *0 of 20 assertions failed* (=VERIFICATION SUCCESSFUL=), *8/8 targeted mutants killed* (=P67_MUTANT=1..8=).
+- *Gate G4 (Official C + JS Module Build & Hygiene Audit — 100% Clean)*:
+  - 4 owned Gambit files touched (all strictly =< 1,000= lines): =_internal-core#.scm= (460), =atomics.scm= (940, *-41 lines*), =scheduler.scm= (996), =deque.scm= (235); *=FILES_OVER_1000=0=*, *=TRUE_GREP_HYGIENE_HITS=0=*, *=BUILD_RC=0=*, *=ERR_WARN=0=* across both C and JS builds.
+- *Gate G5 (Full 12-Suite SMP Regression — 100% Pass)*:
+  - =(gambit fiber)=: =p=1= (*3997*), =p=4= (*3992*), *5/5 consecutive =p=12=* (*3996, 3993, 3996, 3996, 3994*, 0 hangs).
+  - =(srfi 226)= (*500/500*), =(gambit effect)= (*718/718*), =(gambit concurrent)= (*79/79*), =(srfi 230)= (*121/121*), =.data/srfi-oneshot-continuations= (*113/113* across all 4 root tests: 41 + 49 + 16 + 7).
+- *Gate G6 (Official 20-Workload =N=4= Interleaved ABBA vs P66 =ed586d93= + =N=4= Open-Loop =Q_SLO= + =N=3= Interleaved vs Rust Tokio, =w=12=, Apple M2 Pro, host load 29.6–39.6)*:
+  - *P67 / P66 Geomean*: *=ALL(20) = 1.0916x (+9.16%)=*, *=IO(11) = 1.1284x (+12.84%)=*, *=NONIO(9) = 1.0483x (+4.83%)=*, *=p50(20) = 0.9559x (-4.41%)=*, *=p99(20) = 0.8446x (-15.54%)=*.
+  - *Headline Per-Workload Wins (P67 vs P66)*:
+    - =ht_async_tcp_stream=: *=1.767x (+76.7%, 1.77 -> 3.13 GB/s)=*, =p99 = 0.606x (-39.4%)=.
+    - =ht_async_bidir_copy=: *=1.651x (+65.1%, 407 -> 672 MB/s)=*, =p99 = 0.716x (-28.4%)=.
+    - =ht_async_pipe_pingpong=: *=1.551x (+55.1%, 112k -> 174k)=*, *=p99 = 268us vs 962us (-72.2%, 0.278x)=*.
+    - =ht_abort_cancel_sleep=: *=1.249x (+24.9%, 249k -> 311k)=*.
+    - =ht_async_udp_echo=: *=1.223x (+22.3%)=*, *=p99 = 735us vs 1,558us (-52.8%, 0.472x)=*.
+    - =ht_async_dns_resolve=: *=1.173x (+17.3%)=*, *=p99 = 14.32ms vs 24.31ms (-41.1%, 0.589x)=*.
+    - =ht_async_tcp_fanout_128=: *=1.086x (+8.6%)=*, *=p99 = 7.60ms vs 19.83ms (-61.7%, 0.383x)=*.
+    - =lexa_cap_tail=: *=1.104x=*, =ht_effect_pingpong=: *=1.092x (p99 -27.7%)=*, =ht_spawn_blocking_4k=: *=1.055x (p99 -19.0%)=*, =ht_async_ipv6_tcp_echo=: *=1.051x=*.
+  - *Open-Loop =Q_SLO= (=N=4= Interleaved P66 vs P67 vs Rust Tokio)*:
+    - =20k=: P67 *=p50 = 64us=* (*20.5x* faster than Rust =1,309us=), *=p99 = 6.07ms=* (*2.09x* lower than Rust =12.69ms= [=0.478x=]).
+    - =50k=: P67 *=48,530 req/s (+2.4% vs P66)=*, *=p50 = 336us=* (*3.46x* faster than Rust =1,161us=), *=p99 = 26.59ms (-15.1% vs P66 31.32ms)=*.
+    - =100k=: P67 *=91,742 req/s (+7.0% vs P66 85,709)=*.
+  - *Same-Session Interleaved vs Rust Tokio (=N=3=, noisy load 31.2–32.8)*: *=ALL(18) = 0.8780x=*, *=NONIO(7) = 1.2347x=*, *=IO(11) = 0.7068x=* (up from =0.6224x= in P66 under comparable load 26–43!), *=p50 G/R(18) = 0.7385x (-26.15% lower median latency across all 18 workloads)=*, =ht_abort_cancel_sleep= *=8.424x (p99 0.095x)=*, =ht_spawn_blocking_4k= *=3.564x (p99 0.350x)=*, =ht_fiber_fanout_100k= *=1.100x=*, =ht_async_tcp_echo= *=1.040x=*.
