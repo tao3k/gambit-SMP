@@ -2260,7 +2260,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "macro-concurrent-table-fast?",
         ):
             self.assertIn(sym, conc_src)
-        list_scm_src = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text()
+        list_scm_src = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text() + "".join(
+            p.read_text()
+            for p in sorted((ROOT / "vendor/gambit/lib/gambit/list/parts").glob("*.scm"))
+        )
         self.assertIn("macro-length-unroll-prim", list_scm_src)
         self.assertIn("macro-length-unroll-checked", list_scm_src)
         self.assertIn("if (cbuf_avail <= 0)", os_io_src)
@@ -4201,7 +4204,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         num_cdecl = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
         num_str = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
         std_scm = (ROOT / "vendor/gambit/lib/_std.scm").read_text()
-        list_scm = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text()
+        list_scm = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text() + "".join(
+            p.read_text()
+            for p in sorted((ROOT / "vendor/gambit/lib/gambit/list/parts").glob("*.scm"))
+        )
         lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
         thr_mtx = (ROOT / "vendor/gambit/lib/_thread/smp-mutex.scm").read_text()
         gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
@@ -5896,7 +5902,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         # P2: balanced Chase-Lev backoff cap (16) + LFQ cold lag spin limit + flat small copy
         self.assertIn("___conc_unpack_yield_thr(", conc_scm)
-        self.assertIn("___conc_ws_retry_backoff_spins_balanced(", conc_scm)
+        self.assertIn("___conc_ws_retry_backoff_spins_", conc_scm)
         self.assertIn("___conc_lfq_lag_spin_limit(", conc_scm)
         self.assertIn("___conc_gc_copy_small_class(", copy_res)
 
@@ -6081,7 +6087,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         self.assertIn("* 67. Wave 63:", blueprint)
         self.assertIn("Root Cause 41 (Wave 63 — Completed)", progress)
-        self.assertIn("Root Cause 42 (Wave 64+", progress)
+        self.assertIn("Root Cause 42 (Wave 64", progress)
 
         for sym in (
             "___conc_census_queue_prefetch_valid",
@@ -6207,7 +6213,156 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             1.0426,
             places=4,
         )
-        self.assertEqual(len(receipt["artifactSha256"]), 138)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 138)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave64_census_bitmap_prefetch_chunk_ttas_ws_dual_cap_and_list_split(self) -> None:
+        receipt = json.loads(RECEIPT_PATH.read_text())
+        w64 = receipt["verificationResults"][
+            "wave64CensusBitmapPrefetchChunkTtasWsDualCapAndListSplit"
+        ]
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        copy_plan = (ROOT / "vendor/gambit/lib/_mem/copy-planning.inc").read_text()
+        heap_sec = (ROOT / "vendor/gambit/lib/_mem/heap-sections.inc").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        list_mk = (ROOT / "vendor/gambit/lib/gambit/list/makefile").read_text()
+        list_coord = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text()
+
+        self.assertIn("* 68. Wave 64:", blueprint)
+        self.assertIn("Root Cause 42 (Wave 64 — Completed)", progress)
+        self.assertIn("Root Cause 43 (Wave 65+", progress)
+
+        for sym in (
+            "___conc_census_bitmap_prefetch_valid",
+            "___conc_census_bitmap_word_index",
+            "___conc_census_drain_fast_arity",
+            "___conc_chunk_trylock_eligible",
+            "___conc_ws_retry_backoff_spins_dual",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        for sym in (
+            "___conc_census_bitmap_prefetch_valid(",
+            "___conc_census_bitmap_word_index(",
+            "___conc_census_drain_fast_arity(",
+            "c->queue[c->next + 16]",
+        ):
+            self.assertIn(sym, copy_plan)
+
+        self.assertIn("___conc_chunk_trylock_eligible(", heap_sec)
+        self.assertIn("___conc_ws_retry_backoff_spins_dual(", conc_scm)
+
+        for fn in (
+            "predicates-accessors-and-length.scm",
+            "membership-assoc-and-copy.scm",
+            "constructors-take-drop-and-append.scm",
+            "concatenate-reverse-fold-and-any.scm",
+            "every-filter-partition-and-sets.scm",
+        ):
+            self.assertTrue((ROOT / "vendor/gambit/lib/gambit/list/parts" / fn).is_file())
+            self.assertIn(f'(##include "parts/{fn}")', list_coord)
+            self.assertIn(f"gambit/list/parts/{fn}", lib_mk)
+            self.assertIn(f"parts/{fn}", list_mk)
+
+        lean_txt = (ROOT / w64["lean4UnboundedNProof"]["model"]).read_text()
+        self.assertEqual(w64["lean4UnboundedNProof"]["publicTheorems"], 24)
+        self.assertEqual(w64["lean4UnboundedNProof"]["cumulativeLeanFiles"], 46)
+        self.assertEqual(w64["lean4UnboundedNProof"]["cumulativeLeanTheorems"], 1050)
+        self.assertEqual(w64["lean4UnboundedNProof"]["sorryCount"], 0)
+        for thm in (
+            "census_bmp_pf_false_no_bits",
+            "census_bmp_pf_in_bounds",
+            "census_bmp_pf_outside_false",
+            "census_bmp_pf_below_base_false",
+            "census_bmp_word_idx_zero_spw",
+            "census_bmp_word_idx_large_shift",
+            "census_bmp_word_idx_64bit_msection",
+            "census_bmp_word_idx_monotone",
+            "census_drain_arity_pair",
+            "census_drain_arity_triple",
+            "census_drain_arity_other",
+            "census_drain_arity_exhaustive",
+            "chunk_trylock_empty_false",
+            "chunk_trylock_busy_gate_false",
+            "chunk_trylock_ready_true",
+            "chunk_trylock_implies_both",
+            "ws_dual_preempt_capped_16",
+            "ws_dual_calm_capped_32",
+            "ws_dual_bounded_by_base",
+            "ws_dual_universal_cap_32",
+            "ws_dual_monotone_base",
+            "ws_dual_monotone_thr",
+            "ws_dual_small_base_exact",
+            "list_split_cumulative_lines",
+        ):
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(thm, blueprint)
+
+        cbmc_txt = (ROOT / w64["cbmcWave64DirectIncludeProductionPso"]["model"]).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        for mut in (
+            "MUTANT_BMP_PF_IGNORE_NULL_BITS",
+            "MUTANT_BMP_WORD_IDX_OOB_NO_DIV",
+            "MUTANT_ARITY_MISCLASSIFY_FOUR",
+            "MUTANT_CHUNK_TTAS_IGNORE_BUSY_GATE",
+            "MUTANT_WS_DUAL_CALM_UNBOUNDED_131",
+            "MUTANT_WS_DUAL_PREEMPT_ALLOW_32",
+        ):
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(mut, blueprint)
+
+        self.assertTrue(w64["zeroAbiBreak"])
+        self.assertEqual(w64["publicHeaderChurn"], 0)
+        self.assertEqual(w64["gscBootChurn"], 0)
+        self.assertEqual(w64["cbmcWave64DirectIncludeProductionPso"]["safeSweepsPassed"], 12)
+        self.assertEqual(w64["cbmcWave64DirectIncludeProductionPso"]["failedChecksAcrossAllSweeps"], 0)
+        self.assertTrue(w64["cbmcWave64DirectIncludeProductionPso"]["directIncludeProductionHeader"])
+        self.assertEqual(w64["cbmcWave64DirectIncludeProductionPso"]["cumulativeCbmcModels"], 58)
+        self.assertEqual(w64["cbmcWave64DirectIncludeProductionPso"]["backCompatWave45To63Passed"], 19)
+        self.assertEqual(w64["cbmcWave64PsoMutants"]["killed"], 6)
+
+        m = w64["censusBitmapPrefetchChunkTtasAndWsDualCodegen"]
+        self.assertEqual(m["censusArrayInsnsAfter"], 503)
+        self.assertEqual(m["censusArrayPrfmAfter"], 2)
+        self.assertEqual(m["censusArraySpMemAfter"], 99)
+        self.assertEqual(m["planCopyRoundInsnsAfter"], 4436)
+        self.assertEqual(m["takeHeapChunkInsnsAfter"], 447)
+        self.assertEqual(m["takeHeapChunkSpMemAfter"], 63)
+        self.assertEqual(m["wsStealRetrySlowInsnsBefore"], 124)
+        self.assertEqual(m["wsStealRetrySlowInsnsAfter"], 114)
+        self.assertEqual(m["wsStealRetrySlowBlAfter"], 0)
+
+        mod = w64["losslessGambitListModularization"]
+        self.assertEqual(mod["origLines"], 2766)
+        self.assertEqual(mod["coordinatorLines"], 19)
+        self.assertEqual(mod["fragmentCount"], 5)
+        self.assertEqual(mod["disasmBodyLinesVerified"], 415555)
+        self.assertEqual(mod["disasmFullLinesVerified"], 415556)
+        self.assertEqual(mod["disasmDiffBytes"], 0)
+        self.assertEqual(mod["cumulativeModularizedLines"], 175918)
+
+        self.assertEqual(w64["unifiedMulticoreMatrixAndStress"]["totalTrackARunsPassed"], 732)
+        self.assertEqual(w64["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 72)
+        self.assertEqual(w64["runtimeAsanUbsanQualification"]["passed"], 118)
+        self.assertEqual(w64["runtimeAsanUbsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w64["runtimeAsanUbsanQualification"]["totalAsanErrors"], 0)
+        self.assertEqual(w64["runtimeAsanUbsanQualification"]["totalUbsanErrors"], 0)
+        self.assertEqual(w64["runtimeTsanQualification"]["passed"], 118)
+        self.assertEqual(w64["runtimeTsanQualification"]["officialStdlibPassed"], 4)
+        self.assertEqual(w64["runtimeTsanQualification"]["runtimeTsanWarnings"], 0)
+        self.assertTrue(w64["runtimeTsanQualification"]["c8P4Passed"])
+        self.assertEqual(w64["gerbilV019SpotBootstrap"]["stage0O1ModulesCompiled"], 186)
+        rust = w64["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5"]
+        self.assertEqual(rust["gambitOutrightWins"], 6)
+        self.assertAlmostEqual(rust["gambitOverRustGeomean"], 1.3802, places=4)
+        self.assertAlmostEqual(rust["eightWorkloadExclMpmcWsDagPairMedGeomean"], 0.9261, places=4)
+        self.assertEqual(len(receipt["artifactSha256"]), 140)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
