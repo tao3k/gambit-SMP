@@ -1902,6 +1902,20 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bm] missing required two-tier overlay bundle builder construct `{req}`")
 
+    # Rule 3bn: Fused single-cc bundle link (`gsc-link-flat` + `bundle-fused-link!`) and
+    # O(|Delta|) incremental `.pkg-baseline.sexp` merge (`fused_bundle_link_and_incremental_stamp.qnt`).
+    if rel_path == "gerbil/compiler/driver.ss":
+        for req in ("(def (gsc-link-flat ", "link-flat scm output: out linker-name: opts", "gambuild-obj-config"):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bn] missing required warm gsc link-flat construct `{req}`")
+    if rel_path == "std/make.ss":
+        for req in ("(def (bundle-fused-link! ", "(gsc-link-flat ", "(bundle-fused-link! "):
+            if req not in cleaned:
+                errors.append(f"src/{rel_path}: [Rule 3bn] missing required fused bundle link construct `{req}`")
+    if rel_path == "std/make/cas/snapshot.ss":
+        if "snap-write-baseline-stamp-incremental!" not in cleaned:
+            errors.append(f"src/{rel_path}: [Rule 3bn] missing required O(|Delta|) incremental baseline stamp construct")
+
     return errors
 
 

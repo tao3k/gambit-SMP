@@ -2342,6 +2342,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Fused Bundle Link (warm gsc link-flat + single-cc) & O(|Delta|) Incremental Baseline Stamp
+    fused_qnt = MODELS_DIR / "fused_bundle_link_and_incremental_stamp.qnt"
+    ok &= run_tlc(
+        fused_qnt,
+        "fused_bundle_link_and_incremental_stamp[tlc]",
+        "init",
+        "inv_All",
+        main="fused_bundle_link_and_incremental_stamp",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6"):
+        ok &= run_tlc(
+            fused_qnt,
+            f"fused_bundle_link_and_incremental_stamp_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="fused_bundle_link_and_incremental_stamp",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -2608,6 +2628,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv_All",
         main="two_tier_overlay_bundle",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "fused_bundle_link_and_incremental_stamp.qnt",
+        f"fused_bundle_link_and_incremental_stamp[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="fused_bundle_link_and_incremental_stamp",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
