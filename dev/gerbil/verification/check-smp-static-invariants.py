@@ -2348,11 +2348,60 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         for req in (
             "bs-stage0-elastic-limit",
             "(fxmax fe-cap (fxmin s0-cap (fx- total-cap p)))",
+            "gsc-skip-phi-native?",
         ):
             if req not in wk_txt:
                 errors.append(
-                    f"src/std/make/build/worker.ss: [Rule 3bz] missing proportional work-conserving Stage-0 construct `{req}`"
+                    f"src/std/make/build/worker.ss: [Rule 3bz/3ca] missing Stage-0 elastic / fast-meta CAS construct `{req}`"
                 )
+
+    # Rule 3ca: enforce parallel root-closure spec projection (`discover-module-closure` +
+    # `defbuild-script`), single-pass `%%app-dotted`, fail-closed fast-tier interpreted meta
+    # (`gsc-skip-phi-native?` + stale native cleanup), and zero-waste buffered bundle linker
+    # (`parallel_closure_fast_meta_and_bundle_link.qnt`).
+    deps_ss = src_root / "std" / "make" / "build" / "deps.ss"
+    bs_ss = src_root / "std" / "build-script.ss"
+    bndl_ss = src_root / "std" / "make" / "build" / "bundle.ss"
+    using_ss = src_root / "gerbil" / "core" / "contract" / "using.ss"
+    if deps_ss.is_file():
+        dp_txt = strip_scheme_comments(deps_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("discover-module-closure", "parallel-map", "fail-closed?"):
+            if req not in dp_txt:
+                errors.append(
+                    f"src/std/make/build/deps.ss: [Rule 3ca] missing parallel root-closure construct `{req}`"
+                )
+    if bs_ss.is_file():
+        bs_txt = strip_scheme_comments(bs_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("bs-resolve-build-spec", "discover-module-closure", "roots:", "closure:"):
+            if req not in bs_txt:
+                errors.append(
+                    f"src/std/build-script.ss: [Rule 3ca] missing unified build-script closure construct `{req}`"
+                )
+    if drv_ss.is_file():
+        drv_txt = strip_scheme_comments(drv_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "gsc-skip-phi-native?",
+            "cleanup-stale-phi-native-artifacts!",
+            "make-c-buf-writer",
+            "gambit-write-nstring/buf!",
+            "cbuf-flush!",
+        ):
+            if req not in drv_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3ca] missing fast-meta / buffered linkfile construct `{req}`"
+                )
+    if bndl_ss.is_file():
+        bn_txt = strip_scheme_comments(bndl_ss.read_text(encoding="utf-8", errors="replace"))
+        if "bundle-phase-scm-name?" not in bn_txt:
+            errors.append(
+                "src/std/make/build/bundle.ss: [Rule 3ca] missing zero-waste bundle walk helper `bundle-phase-scm-name?`"
+            )
+    if using_ss.is_file():
+        us_txt = strip_scheme_comments(using_ss.read_text(encoding="utf-8", errors="replace"))
+        if "expand-dotted-app" not in us_txt:
+            errors.append(
+                "src/gerbil/core/contract/using.ss: [Rule 3ca] missing single-pass `expand-dotted-app` fast path"
+            )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
