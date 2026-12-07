@@ -4137,5 +4137,49 @@ Hardware-counter (=/usr/bin/time -l=), per-iteration warm/cold profiling, and li
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 10.66–11.07)*:
     - *=ALL(18) = 1.1199x=*, *=NONIO(7) = 1.6335x=*, *=p50 G/R(18) = 0.7363x (-26.4%)=*; headline wins: =ht_abort_cancel_sleep 9.237x=, =ht_spawn_blocking_4k 3.223x=, =ht_fiber_fanout_100k 1.346x=, =ht_select_4ch_fanin 1.283x=, =ht_async_unix_echo 1.128x (p50 0.68x, p99 0.96x)=, =ht_async_pipe_pingpong 1.088x (p50 0.83x)=, =ht_async_tcp_echo 1.085x (p50 0.87x)=.
 
+* Section 196: Program P87 (Stage M135 / Phase C188) — Zero-Event Driver Wake & Timer-Hijack Shard Re-Coverage, Fused Stream/FD First-Try Paths, and Single-Arg Buffered Flush
+
+** Architecture, Profiling Attribution & Ablation Discipline
+
+Profiling and code-path attribution against pushed Program P86 (=tao3k/gambit@945925f0a7f6=, =tao3k/gambit-SMP@8f76c02c355c=) identified three residual tail-latency and Scheme-to-C crossing bottlenecks strictly within =lib/gambit/fiber/=, alongside one strictly ablated negative finding:
+1. *Negative Ablation — =__atomic_fetch_add= Split in =semaphore.scm= (P87 v1, Reverted)*:
+   - Replacing the =count=1= release CAS loop in =fiber-semaphore-release!= with a separate =__atomic_fetch_add(___p, ___FIX(4), __ATOMIC_RELEASE)= branch was isolated on a 1-thread 1,000,000-pair ABBA microbenchmark: under =gcc-16 -O1= targeting baseline ARMv8.0 (LL/SC =ldxr=/=stlxr= without LSE =ldaddl=), splitting into two =##c-code= paths regressed slightly (=26.1 ns/pair= vs =25.4 ns/pair= baseline). =semaphore.scm= was cleanly reverted to P86.
+2. *Driver Zero-Event Wake & Timer-Hijack Uncovered-Shard Windows (=io/c-driver.scm=, =io/reactor.scm=)*:
+   - When a blocking shard driver exited =fiber_io_reactor_wait_owned= with =n == 0= because =EVFILT_USER= (inbox wakeup / scheduler interrupt) fired (=saw_wake != 0=), or because =wait_us= expired and =%timer-poll-all-due!= populated =ctx.lifo=, =sh->driver_locked= was already cleared to =0= without calling =fiber_io_ensure_shard_covered=. The former driver immediately began executing the inbox or timer fiber, leaving its armed I/O shard uncovered until another worker went idle or timed out.
+   - *Fix*:
+     - =io/c-driver.scm= (=979= lines, =+3=): track =saw_wake= in =fiber_io_reactor_wait_owned= and invoke =fiber_io_ensure_shard_covered(r, sh)= immediately after =__atomic_store_n(&sh->driver_locked, 0u, __ATOMIC_SEQ_CST)= whenever =n == 0 && saw_wake && stop == 0=. Quiet idle timeouts (=saw_wake == 0=) issue zero cover wakes.
+     - =io/reactor.scm= (=998= lines, =-1= net): in =%io-park-and-poll-driver!= after =nev == 0= and =%timer-poll-all-due!=, immediately call =(%io-c-ensure-covered! pvec)= iff =(%wctx-lifo ctx)= became non-empty, handing shard coverage to a parked sleeper before the former driver executes the due timer fiber.
+3. *Stream, Raw-FD & Single-Arg Buffered Flush C-Fusion (=io/stream.scm=, =io/fd.scm=, =io/buf.scm=)*:
+   - *=%io-stream-read-exact!=, =%io-stream-read!=, =%io-stream-write!=, =%io-stream-write-all!= (=io/stream.scm=, 767 lines)*: add the zero-=%current-wctx= negative-fixnum first-try (=ior0= direct, disjoint return domains =[0, 100000000)= exact/EOF, =[100000000, 200000000)= partial+EAGAIN prefix handoff, =(-999999, -1)= errno, =-999999= closed write sentinel, =<= -1000000= encoded =seen_gen=) to =%io-stream-read-exact!= (eliminating redundant double acquire =closed= load + =%current-wctx= + =ctx.picked-n= churn on every RPC read), and fuse the initial acquire =closed= check directly into the first-try =##c-code= blocks of =read!=, =write!=, =read-exact!=, and =write-all!=.
+   - *=fiber-fd-read!= & =fiber-fd-read-exact!= (=io/fd.scm=, 551 lines)*: mirror the zero-=ctx.picked-n= negative-fixnum first-try fast path for raw pipe/FD reads.
+   - *=fiber-buf-flush!= (=io/buf.scm=, 995 lines)*: single-argument C-fused fast path passing only =bw=, reading =buf=/=len=/=fd=/=fdc=/=hc= directly from the structure body, verifying acquire =fdc=/=hc=, and clearing =bw.len = 0= directly in C on full write.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p87_wait_wake_timer_cover_stream_fd_buf_fusion_smp.qnt][fiber_p87_wait_wake_timer_cover_stream_fd_buf_fusion_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=invAll= -> *[ok] No violation found* (1,197ms, 8,354 traces/s, seed =0x75772d48c9b717ed=).
+  - *Lean 4* ([[file:../models/lean/FiberP87WaitWakeTimerCoverStreamFdBufFusionProof.lean][FiberP87WaitWakeTimerCoverStreamFdBufFusionProof.lean]]): *=LEAN_EXIT=0=*, *0 errors, 0 warnings, 0 =sorry=* (16 theorems covering =waitOwnedExitSawWake= / =waitOwnedExitTimeout= shard coverage restoration and zero idle/stopped spurious wakes, =encSeenGen=/=decSeenGen= & =encPartial=/=decPartial= exact round-trip/injectivity/sentinel disjointness across =exact=, =partial=, =writeClosed=, =errno=, and =seenGen=, plus single-arg =flushFastStep= closed rejection and full/partial byte conservation).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p87_wait_wake_timer_cover_stream_fd_buf_fusion_pso.c][fiber_p87_wait_wake_timer_cover_stream_fd_buf_fusion_pso.c]], =--mm pso --unwind 8=): *0 of 58 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT_H0_SKIP_SAW_WAKE_COVER=, =MUTANT_H0_RELAXED_UNLOCK=, =MUTANT_H1_SKIP_TIMER_COVER=, =MUTANT_H1_ALWAYS_COVER=, =MUTANT_H2_BAD_DECODE=, =MUTANT_H2_DROP_PARTIAL=, =MUTANT_H3_RELAXED_CLOSE=, =MUTANT_H3_SKIP_HC=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified under =lib/gambit/fiber/io/= (=io/c-driver.scm= 979 lines, =io/reactor.scm= 998 lines, =io/stream.scm= 767 lines, =io/buf.scm= 995 lines, =io/fd.scm= 551 lines; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P87_V2 = C00FA1BB-4EE9-30D3-840D-4E5BBF98320D= vs pinned =UUID_P86_REF = 15CF8AA1-3688-3DAB-9AEE-6AF581068A09=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3995/3995*, =p=8= *3996/3996*, =p=12= *5/5 consecutive* (*3996, 3997, 3995, 3997, 3997*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P87 v2 [C00FA1BB]= vs Pushed =P86 [15CF8AA1]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P87 v2= vs =P86_REF=, 20 Workloads, Steady Host Loadavg 6.96–7.94)*:
+    - *=ALL(20) = 1.0527x (+5.3%)=*, *=IO(11) = 1.0139x (+1.4%)=*, *=NONIO(9) = 1.1021x (+10.2%)=*, *=p50 = 0.9651x (-3.5%)=*, *=p99 = 0.8503x (-15.0%)=*.
+    - Key I/O gains: =ht_async_bidir_copy 1.118x (+11.8%, 1,238 MB/s, p50 3,180 -> 2,759 us, p99 3,324 -> 2,898 us)=, =ht_async_unix_echo 1.032x (p99 240 -> 232 us)=, =ht_async_tcp_stream 1.024x (p50 5,499 -> 5,225 us)=, =ht_async_dns_resolve 1.021x=, =ht_async_tcp_select_mux 1.016x (p50 1,633 -> 1,140 us -30.2%, p99 2,614 -> 1,619 us -38.1%)=, =ht_async_buf_lines 1.011x (p99 320 -> 317 us)=, =ht_async_pipe_pingpong 1.009x=, =ht_async_ipv6_tcp_echo 1.003x (p99 633 -> 578 us -8.7%)=.
+    - Key Non-I/O gains: =ht_select_4ch_fanin 1.375x (38.4M ops/s, p99 157 -> 40 us)=, =ht_effect_pingpong 1.342x (15.0M ops/s)=, =ht_fiber_fanout_100k 1.071x (2.70M ops/s)=, =ht_sem_fast 1.064x (256.3M ops/s, p99 1,432 -> 666 us)=, =ht_spawn_blocking_4k 1.059x=, =lexa_cap_tail 1.053x (237.3M ops/s)=.
+  - *Interleaved =N=5= Open-Loop =Q_SLO= (=P86_REF= vs =P87 v2= vs =Rust Tokio=)*:
+    - =ht_slo_tcp_rpc_20k=: =19,889 req/s=, =p50 = 40 us (23.8x < Rust 953 us)=, *=p99 767 -> 202 us (-73.7% vs P86; 10.3x < Rust 2,078 us)=*.
+    - =ht_slo_tcp_rpc_50k=: =49,796 req/s=, =p50 = 65 us (13.7x < Rust 888 us)=, *=p99 746 -> 740 us (-0.8% vs P86; 3.13x < Rust 2,318 us)=*.
+    - =ht_slo_tcp_rpc_100k=: *=99,328 req/s (beats Rust 99,322 req/s)=*, *=p50 337 -> 251 us (-25.5% vs P86; 3.12x < Rust 784 us)=*, *=p99 34,460 -> 9,808 us (-71.5% vs P86)=*.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1181x=*, *=WINS = 8/18=*, *=NONIO(7) = 1.6436x=*, *=p50 G/R(18) = 0.7867x (-21.3%)=*, *=p99 G/R(18) = 0.9922x (beats Rust Tokio on geomean p99 across all 18 workloads)=*.
+    - Headline wins vs Rust: =ht_abort_cancel_sleep 7.506x=, =ht_spawn_blocking_4k 4.511x=, =ht_select_4ch_fanin 1.315x=, =ht_fiber_fanout_100k 1.190x=, =ht_async_tcp_echo 1.140x (p50 0.83x)=, =ht_async_ipv6_tcp_echo 1.013x (p50 0.99x, p99 0.88x)=, =ht_sem_fast 1.013x=, =ht_async_unix_echo 1.012x (p50 0.89x, p99 0.99x)=; =ht_async_buf_lines= reaches =1.00x p50= parity (=118 vs 118 us=).
+
+
 
 
