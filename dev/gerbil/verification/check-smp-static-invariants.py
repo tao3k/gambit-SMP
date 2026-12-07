@@ -1538,7 +1538,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     if rel_path == "std/make.ss":
         for req in (
             "(def +stage0-worker-max-jobs+",
-            "(def +stage0-worker-loop-expr+",
+            "(def +stage0-worker-compiled-expr+",
             "(def (make-stage0-worker-pool",
             "(def (bs-stage0-acquire-elastic-slot!",
             "(compile-executor-pending-count)",
@@ -2134,7 +2134,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 if make_build_dir.is_dir():
                     parts = [text]
                     for sub_name in (
-                        "settings.ss", "stage0-pool.ss", "fastpath.ss", "bundle.ss",
+                        "settings.ss", "stage0-worker.ss", "stage0-pool.ss", "fastpath.ss", "bundle.ss",
                         "targets.ss", "deps.ss", "plan.ss", "worker.ss",
                         "coordinator.ss", "prepare.ss", "runner.ss", "engine.ss",
                     ):
@@ -2402,6 +2402,75 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             errors.append(
                 "src/gerbil/core/contract/using.ss: [Rule 3ca] missing single-pass `expand-dotted-app` fast path"
             )
+
+    # Rule 3cb: enforce Pre-Warmed POSIX CoW Fork-Zygote Stage-0 Worker Pool,
+    # Flattened Depth-1 Multi-Mark `syntax-wrap`, Power-of-2 Bitmask Hash Tables,
+    # Compact Zero-PRNG `local-context`, and 4-Slot Epoch-Guarded Lazy MRU
+    # (`stage0_cow_zygote_and_expander_algebra.qnt`).
+    s0w_ss = src_root / "std" / "make" / "build" / "stage0-worker.ss"
+    s0p_ss = src_root / "std" / "make" / "build" / "stage0-pool.ss"
+    tbl_ss = src_root / "gerbil" / "runtime" / "table.ss"
+    hsh_ss = src_root / "gerbil" / "runtime" / "hash.ss"
+    stx_ss = src_root / "gerbil" / "expander" / "stx.ss"
+    cor_ss = src_root / "gerbil" / "expander" / "core.ss"
+    if not s0w_ss.is_file():
+        errors.append(
+            "src/std/make/build/stage0-worker.ss: [Rule 3cb] missing compiled Stage-0 worker & CoW Zygote seed module"
+        )
+    else:
+        s0w_txt = strip_scheme_comments(s0w_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "stage0-zygote-seed-main",
+            "stage0-worker-stdio-main",
+            "stage0-external-prewarm-ids",
+            "zygote-single-threaded?",
+            "zygote-fork-safe",
+            "stage0-zygote-reap-all!",
+        ):
+            if req not in s0w_txt:
+                errors.append(
+                    f"src/std/make/build/stage0-worker.ss: [Rule 3cb] missing CoW Stage-0 Zygote construct `{req}`"
+                )
+    if s0p_ss.is_file():
+        s0p_txt = strip_scheme_comments(s0p_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "stage0-zygote-fork-count",
+            "spawn-zygote-worker",
+            "spawn-direct-worker",
+            "unix-connect",
+        ):
+            if req not in s0p_txt:
+                errors.append(
+                    f"src/std/make/build/stage0-pool.ss: [Rule 3cb] missing CoW Stage-0 pool construct `{req}`"
+                )
+    if tbl_ss.is_file():
+        tb_txt = strip_scheme_comments(tbl_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("##symbol-hash", "(fx- size 2)", "(fxarithmetic-shift-left i 1)"):
+            if req not in tb_txt:
+                errors.append(
+                    f"src/gerbil/runtime/table.ss: [Rule 3cb] missing power-of-2 bitmask / inline hash construct `{req}`"
+                )
+    if hsh_ss.is_file():
+        hs_txt = strip_scheme_comments(hsh_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("make-local-symbolic-hash-table", "make-symbolic-hash-table/unseeded"):
+            if req not in hs_txt:
+                errors.append(
+                    f"src/gerbil/runtime/hash.ss: [Rule 3cb] missing compact zero-PRNG symbolic table construct `{req}`"
+                )
+    if stx_ss.is_file():
+        sx_txt = strip_scheme_comments(stx_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("apply-marks-outer", "compose-outer-marks", "stx-wrap-outer"):
+            if req not in sx_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3cb] missing flattened multi-mark syntax-wrap construct `{req}`"
+                )
+    if cor_ss.is_file():
+        cr_txt = strip_scheme_comments(cor_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("make-local-symbolic-hash-table", "(vector-set! cache 9 #f)", "apply-marks-outer"):
+            if req not in cr_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cb] missing 4-slot MRU / compact local-context / flat-wrap construct `{req}`"
+                )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
