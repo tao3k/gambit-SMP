@@ -2312,6 +2312,48 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/tools/gxtest.ss: [Rule 3by] missing resident CoW zygote construct `{req}`"
                 )
 
+    # Rule 3bz: enforce tiered dynamic C backend, Gambit codegen de-bloat,
+    # proportional work-conserving Stage-0 elastic scheduler, and fail-closed
+    # binary `.ssib` module interface snapshots (`tiered_fast_native_build_and_binary_ssi.qnt`).
+    exp_mod_ss = src_root / "gerbil" / "expander" / "module.ss"
+    wrk_ss = src_root / "std" / "make" / "build" / "worker.ss"
+    if exp_mod_ss.is_file():
+        em_txt = strip_scheme_comments(exp_mod_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "core-try-read-binary-ssi",
+            "core-compiled-ssi-binary-hit-count",
+            "gerbil-ssib-v1",
+            "file-info-inode",
+            "u8vector->object",
+        ):
+            if req not in em_txt:
+                errors.append(
+                    f"src/gerbil/expander/module.ss: [Rule 3bz] missing binary `.ssib` snapshot construct `{req}`"
+                )
+    if drv_ss.is_file():
+        drv_txt = strip_scheme_comments(drv_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "emit-compiled-ssib!",
+            "gsc-codegen-mode",
+            "gsc-dynamic-cc-tier",
+            "gerbil-ssib-v1",
+            "(inlining-limit 0)",
+        ):
+            if req not in drv_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3bz] missing tiered native build / `.ssib` construct `{req}`"
+                )
+    if wrk_ss.is_file():
+        wk_txt = strip_scheme_comments(wrk_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "bs-stage0-elastic-limit",
+            "(fxmax fe-cap (fxmin s0-cap (fx- total-cap p)))",
+        ):
+            if req not in wk_txt:
+                errors.append(
+                    f"src/std/make/build/worker.ss: [Rule 3bz] missing proportional work-conserving Stage-0 construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
