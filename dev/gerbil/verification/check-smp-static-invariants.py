@@ -2322,8 +2322,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         for req in (
             "core-try-read-binary-ssi",
             "core-compiled-ssi-binary-hit-count",
-            "gerbil-ssib-v1",
-            "file-info-inode",
+            "gerbil-ssib-v2",
+            "core-file-content-fingerprint",
             "u8vector->object",
         ):
             if req not in em_txt:
@@ -2336,7 +2336,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "emit-compiled-ssib!",
             "gsc-codegen-mode",
             "gsc-dynamic-cc-tier",
-            "gerbil-ssib-v1",
+            "gerbil-ssib-v2",
             "(inlining-limit 0)",
         ):
             if req not in drv_txt:
@@ -2471,6 +2471,57 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 errors.append(
                     f"src/gerbil/expander/core.ss: [Rule 3cb] missing 4-slot MRU / compact local-context / flat-wrap construct `{req}`"
                 )
+
+    # Rule 3cc: enforce Portable Content-Fingerprint Binary `.ssib` v2,
+    # Stat-Validated Bounded AST Cache (`read-syntax-from-file`),
+    # Inlined Direct Symbolic-Table Probe + Unified Frozen-Context Expander MRU +
+    # Explicit Env Threading, and Explicit `-O0` Fast-Meta Eligibility
+    # (`portable_ssib_ast_cache_and_unified_expander.qnt`).
+    mod_ss_cc = src_root / "gerbil" / "expander" / "module.ss"
+    drv_ss_cc = src_root / "gerbil" / "compiler" / "driver.ss"
+    syn_ss_cc = src_root / "gerbil" / "runtime" / "syntax.ss"
+    snp_ss_cc = src_root / "std" / "make" / "cas" / "snapshot.ss"
+    bbl_ss_cc = src_root / "build" / "build-bundle.ss"
+    if mod_ss_cc.is_file():
+        md_txt = strip_scheme_comments(mod_ss_cc.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gerbil-ssib-v2", "core-file-content-fingerprint", "__module-pkg-dir-cell"):
+            if req not in md_txt:
+                errors.append(
+                    f"src/gerbil/expander/module.ss: [Rule 3cc] missing portable .ssib v2 / pkg-dir cache construct `{req}`"
+                )
+    if drv_ss_cc.is_file():
+        dr_txt = strip_scheme_comments(drv_ss_cc.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gerbil-ssib-v2", "(record-compilation-file! ssib-path)", '(equal? user-opt "-O0")'):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cc] missing portable .ssib v2 / CAS record / explicit -O0 fast-meta construct `{req}`"
+                )
+    if syn_ss_cc.is_file():
+        sy_txt = strip_scheme_comments(syn_ss_cc.read_text(encoding="utf-8", errors="replace"))
+        for req in ("__syntax-read-cache", "__syntax-file-stat-if-stable", "(< (+ mt 2.0) now)", "syntax-read-cache-stats", "syntax-read-cache-clear!"):
+            if req not in sy_txt:
+                errors.append(
+                    f"src/gerbil/runtime/syntax.ss: [Rule 3cc] missing stat-validated bounded AST cache construct `{req}`"
+                )
+    if cor_ss.is_file():
+        cr_txt = strip_scheme_comments(cor_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in ("fast-symtab-ref", "core-resolve-identifier/env", "resolve-identifier/env", "unused-obj"):
+            if req not in cr_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cc] missing inlined symbolic-table probe / explicit env threading construct `{req}`"
+                )
+    if snp_ss_cc.is_file():
+        sp_txt = strip_scheme_comments(snp_ss_cc.read_text(encoding="utf-8", errors="replace"))
+        if '".ssib"' not in sp_txt:
+            errors.append(
+                'src/std/make/cas/snapshot.ss: [Rule 3cc] missing ".ssib" in `snap-baseline-file-relevant?`'
+            )
+    if bbl_ss_cc.is_file():
+        bb_txt = strip_scheme_comments(bbl_ss_cc.read_text(encoding="utf-8", errors="replace"))
+        if "backfill-compiled-ssib!" not in bb_txt:
+            errors.append(
+                "src/build/build-bundle.ss: [Rule 3cc] missing `backfill-compiled-ssib!` for complete build/lib `.ssib` v2 coverage"
+            )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"

@@ -2642,6 +2642,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Portable Content-Fingerprint .ssib v2, Stat-Validated Bounded AST Cache, Unified Frozen-Context Expander MRU, & Explicit -O0 Phi-Skip
+    psau_qnt = MODELS_DIR / "portable_ssib_ast_cache_and_unified_expander.qnt"
+    ok &= run_tlc(
+        psau_qnt,
+        "portable_ssib_ast_cache_and_unified_expander[tlc]",
+        "init",
+        "inv",
+        main="portable_ssib_ast_cache_and_unified_expander",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9"):
+        ok &= run_tlc(
+            psau_qnt,
+            f"portable_ssib_ast_cache_and_unified_expander_{m_step}[tlc]",
+            "init",
+            "inv",
+            main="portable_ssib_ast_cache_and_unified_expander",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3062,6 +3082,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "portable_ssib_ast_cache_and_unified_expander.qnt",
+        f"portable_ssib_ast_cache_and_unified_expander[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv",
+        main="portable_ssib_ast_cache_and_unified_expander",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -3158,8 +3188,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 21 * max(1000000, args.samples)) // 1000
-            print(f"ALL_46_BUILD_TEST_MODELS_329_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 22 * max(1000000, args.samples)) // 1000
+            print(f"ALL_47_BUILD_TEST_MODELS_338_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
