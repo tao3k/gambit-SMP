@@ -2805,6 +2805,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Coherent MRU Direct-Hook Cache, Exact Type-ID Dispatch & Single-Pass Bind (Model 53)
+    mhtsb_qnt = MODELS_DIR / "mru_hook_cache_typeid_dispatch_and_single_pass_bind.qnt"
+    ok &= run_tlc(
+        mhtsb_qnt,
+        "mru_hook_cache_typeid_dispatch_and_single_pass_bind[tlc]",
+        "init",
+        "inv_all",
+        main="mru_hook_cache_typeid_dispatch_and_single_pass_bind",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            mhtsb_qnt,
+            f"mru_hook_cache_typeid_dispatch_and_single_pass_bind_{m_step}[tlc]",
+            "init",
+            "inv_all",
+            main="mru_hook_cache_typeid_dispatch_and_single_pass_bind",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3301,6 +3321,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv_All",
         main="env_threading_and_direct_app_ref_fusion",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "mru_hook_cache_typeid_dispatch_and_single_pass_bind.qnt",
+        f"mru_hook_cache_typeid_dispatch_and_single_pass_bind[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_all",
+        main="mru_hook_cache_typeid_dispatch_and_single_pass_bind",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),

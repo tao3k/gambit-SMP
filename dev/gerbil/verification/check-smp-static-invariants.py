@@ -2038,11 +2038,11 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
         for req in (
             "(def (fast-phi-context? ",
             "(def (core-context-resolve-lazy/cached ",
-            "(vector-set! cache 2 #f)",
-            "(vector-set! cache 4 #f)",
+            "(##vector-set! cache 2 #f)",
+            "(##vector-set! cache 4 #f)",
             "(##eq? t user-expander::t)",
             "(method-ref K method)",
-            "(##eq? (##structure-type stx) syntax-quote::t)",
+            "(##eq? (##type-id (##structure-type stx)) 'gx#syntax-quote::t)",
         ):
             if req not in cleaned:
                 errors.append(f"src/{rel_path}: [Rule 3bt] missing required fast-dispatch expander construct `{req}`")
@@ -2196,7 +2196,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     exp_core = src_root / "gerbil" / "expander" / "core.ss"
     if exp_core.is_file():
         ec_txt = strip_scheme_comments(exp_core.read_text(encoding="utf-8", errors="replace"))
-        for req in ("(##unchecked-structure-ref obj 2 symbol-hash-table::t #f)", "__path-normalize-fast"):
+        for req in ("(##unchecked-structure-ref obj 2 #f #f)", "__path-normalize-fast"):
             if req not in ec_txt:
                 errors.append(
                     f"src/gerbil/expander/core.ss: [Rule 3bv] missing fused binding-resolution / path-normalize construct `{req}`"
@@ -2466,7 +2466,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 )
     if cor_ss.is_file():
         cr_txt = strip_scheme_comments(cor_ss.read_text(encoding="utf-8", errors="replace"))
-        for req in ("make-local-symbolic-hash-table", "(vector-set! cache 9 #f)", "apply-marks-outer"):
+        for req in ("make-local-symbolic-hash-table", "(##vector-set! cache 9 #f)", "apply-marks-outer"):
             if req not in cr_txt:
                 errors.append(
                     f"src/gerbil/expander/core.ss: [Rule 3cb] missing 4-slot MRU / compact local-context / flat-wrap construct `{req}`"
@@ -2800,16 +2800,11 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     sugar_ss_ci = src_root / "gerbil" / "core" / "sugar.ss"
     if stx_ss_ci.is_file():
         stx_txt = strip_scheme_comments(stx_ss_ci.read_text(encoding="utf-8", errors="replace"))
-        for req in ("(def (stx-pair-e ", "(def (stx-wrap-outer-list ", "(##structure-type "):
+        for req in ("(def (stx-pair-e ", "(def (stx-wrap-outer-list ", "(##type-id (##structure-type "):
             if req not in stx_txt:
                 errors.append(
                     f"src/gerbil/expander/stx.ss: [Rule 3ci] missing syntax-wrapper algebra construct `{req}`"
                 )
-        if "(##type-id (##structure-type " in stx_txt:
-            errors.append(
-                "src/gerbil/expander/stx.ss: [Rule 3ci] legacy `(##type-id (##structure-type ...))` dispatch "
-                "remains in stx.ss (must use direct `##eq?` descriptor dispatch)"
-            )
     if common_ss_ci.is_file():
         cm_txt = strip_scheme_comments(common_ss_ci.read_text(encoding="utf-8", errors="replace"))
         for req in ("stx-pair-e", "stx-pair-car", "stx-pair-cdr", "+stx-not-pair+"):
@@ -2896,6 +2891,41 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in us_txt2:
                 errors.append(
                     f"src/gerbil/core/contract/using.ss: [Rule 3cj] missing fast using/with-class/%%ref-dotted construct `{req}`"
+                )
+
+    # Rule 3ck: enforce Whole-Chain MRU Direct-Hook Mode Cache, Exact Type-ID Dispatch,
+    # Zero-Throwaway-Allocation Quote/Key, and Single-Pass Let/Lambda Binding invariants (Model 53).
+    if exp_core_ch.is_file():
+        ec_txt4 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrules fast-symtab-ref/u ()",
+            "(def (core-resolve-direct-hook-mode/env ",
+            "(##type-id (##structure-type ",
+            "(local-bloom-sig '%%ref)",
+            "(local-bloom-sig '%%app)",
+        ):
+            if req not in ec_txt4:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3ck] missing MRU hook-cache / type-id dispatch construct `{req}`"
+                )
+    stx_ss_ck = src_root / "gerbil" / "expander" / "stx.ss"
+    if stx_ss_ck.is_file():
+        stx_txt = strip_scheme_comments(stx_ss_ck.read_text(encoding="utf-8", errors="replace"))
+        for req in ("'gerbil#AST::t", "'gx#syntax-wrap::t", "'gx#identifier-wrap::t", "'gx#syntax-quote::t"):
+            if req not in stx_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3ck] missing exact type-id symbol `{req}`"
+                )
+    if top_ss_cj.is_file():
+        tp_txt2 = strip_scheme_comments(top_ss_cj.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (core-parse-bind-values ",
+            "(def (core-bind-and-quote-parsed-values!/env ",
+            "(def (core-parse-let-bindings ",
+        ):
+            if req not in tp_txt2:
+                errors.append(
+                    f"src/gerbil/expander/top.ss: [Rule 3ck] missing single-pass bind/quote construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
