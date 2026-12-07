@@ -2269,6 +2269,49 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/gerbil/compiler/driver.ss: [Rule 3bx] missing `gsc-apply-unopt-cc-options` for `optimize: #f` auto `-O0` routing"
             )
 
+    # Rule 3by: enforce fail-closed POSIX Copy-on-Write Test Zygote primitives (`:std/os/zygote`)
+    # and Resident Zygote integration in `src/tools/gxtest.ss` (`gxtest_cow_zygote_and_resident_pool.qnt`).
+    zyg_h = src_root / "std" / "os" / "zygote-native.h"
+    zyg_ss = src_root / "std" / "os" / "zygote.ss"
+    gxt_ss = src_root / "tools" / "gxtest.ss"
+    if zyg_h.is_file():
+        zh_txt = zyg_h.read_text(encoding="utf-8", errors="replace")
+        for req in (
+            "gerbil_zygote_os_thread_count",
+            "gerbil_zygote_fork_safe",
+            "gerbil_zygote_lock_open",
+            "gerbil_zygote_stat_sig",
+        ):
+            if req not in zh_txt:
+                errors.append(
+                    f"src/std/os/zygote-native.h: [Rule 3by] missing native zygote primitive `{req}`"
+                )
+    if zyg_ss.is_file():
+        zs_txt = strip_scheme_comments(zyg_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "zygote-single-threaded?",
+            "zygote-fork-safe",
+            "zygote-watch-table-stale?",
+        ):
+            if req not in zs_txt:
+                errors.append(
+                    f"src/std/os/zygote.ss: [Rule 3by] missing zygote safety construct `{req}`"
+                )
+    if gxt_ss.is_file():
+        gx_txt = strip_scheme_comments(gxt_ss.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "gxtest-zygote-eligible?",
+            "gxtest-zygote-ffi-or-side-effect-module?",
+            "gxtest-zygote-record-watched!",
+            "gxtest-zygote-reap-all!",
+            "run-zygote-server",
+            "run-zygote-tests",
+        ):
+            if req not in gx_txt:
+                errors.append(
+                    f"src/tools/gxtest.ss: [Rule 3by] missing resident CoW zygote construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
