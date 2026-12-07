@@ -2663,6 +2663,45 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/expander/stx.ss: [Rule 3ce] missing zero-alloc syntax algebra construct `{req}`"
                 )
 
+    # Rule 3cf: enforce Multi-Client Multiplexed CoW Test Zygote, Transitive
+    # Safe-Subgraph Topological Prewarmer, Stable Socket Path, and Content-Addressed
+    # Test-Expansion Binary Cache (`multiplexed_zygote_transitive_prewarm_and_test_expand_cache.qnt`).
+    zyg_h_cf = src_root / "std" / "os" / "zygote-native.h"
+    zyg_ss_cf = src_root / "std" / "os" / "zygote.ss"
+    gxt_ss_cf = src_root / "tools" / "gxtest.ss"
+    if zyg_h_cf.is_file():
+        zh_txt = zyg_h_cf.read_text(encoding="utf-8", errors="replace")
+        for req in ("gerbil_zygote_sigchld_init", "gerbil_zygote_sigchld_reset_child", "gerbil_zygote_poll_many", "gerbil_zygote_fd_read_nonblock"):
+            if req not in zh_txt:
+                errors.append(
+                    f"src/std/os/zygote-native.h: [Rule 3cf] missing multiplexed zygote native primitive `{req}`"
+                )
+    if zyg_ss_cf.is_file():
+        zs_txt = strip_scheme_comments(zyg_ss_cf.read_text(encoding="utf-8", errors="replace"))
+        for req in ("zygote-sigchld-init!", "zygote-sigchld-reset-child!", "zygote-poll-many", "zygote-fd-read-nonblock"):
+            if req not in zs_txt:
+                errors.append(
+                    f"src/std/os/zygote.ss: [Rule 3cf] missing exported multiplexed zygote primitive `{req}`"
+                )
+    if gxt_ss_cf.is_file():
+        gx_txt = strip_scheme_comments(gxt_ss_cf.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "gxtest-zygote-collect-transitive-prewarm",
+            "gxtest-zygote-transitive-pure?",
+            "gxtest-expand-form-serializable?",
+            "gxtest-expand-cache-key",
+            "gxtest-prepare-module-cached",
+            "zygote-sigchld-reset-child!",
+            "zygote-poll-many",
+            "disconnect-client-hup!",
+            "release-listener!",
+            "\"/tmp/gz-\"",
+        ):
+            if req not in gx_txt:
+                errors.append(
+                    f"src/tools/gxtest.ss: [Rule 3cf] missing multiplexed zygote / expand-cache construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
