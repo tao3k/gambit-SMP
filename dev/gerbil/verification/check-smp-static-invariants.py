@@ -2857,6 +2857,47 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/gerbil/core/sugar.ss: [Rule 3ci] missing single-pass `~let` fast path"
             )
 
+    # Rule 3cj: enforce Env-Threaded Core Expansion, Direct %%ref / %%app Fusion,
+    # and Fast using / with-class / with-interface invariants (Model 52).
+    top_ss_cj = src_root / "gerbil" / "expander" / "top.ss"
+    if exp_core_ch.is_file():
+        ec_txt3 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (core-dotted-symbol? ",
+            "(def (core-direct-ref-mode ",
+            "(def (core-direct-app-mode ",
+            "(def (core-expand-core-expr/env ",
+            "(def (core-expand-expression/env ",
+            "(def (core-quote-form/env ",
+            "(def (core-quote-runtime-ref/env/bind ",
+            "(__register-core-expr-env-hooks!",
+        ):
+            if req not in ec_txt3:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cj] missing env-threaded / direct-fusion construct `{req}`"
+                )
+    if top_ss_cj.is_file():
+        tp_txt = strip_scheme_comments(top_ss_cj.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (core-expand-call%/env ",
+            "(def (core-expand-if%/env ",
+            "(def (core-expand-ref%/env ",
+            "(def (core-expand-let-values%/env ",
+            "(def (core-expand-lambda%/env ",
+            "(__register-core-expr-env-hooks!",
+        ):
+            if req not in tp_txt:
+                errors.append(
+                    f"src/gerbil/expander/top.ss: [Rule 3cj] missing env-threaded core form `{req}`"
+                )
+    if using_ss_ci.is_file():
+        us_txt2 = strip_scheme_comments(using_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(def (using-sigil-kind ", "(cons #'%%ref tail)", "(cons* #'%#let-values '() body)"):
+            if req not in us_txt2:
+                errors.append(
+                    f"src/gerbil/core/contract/using.ss: [Rule 3cj] missing fast using/with-class/%%ref-dotted construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
