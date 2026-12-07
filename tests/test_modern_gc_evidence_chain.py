@@ -3321,7 +3321,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         tc1_dir = ROOT / "vendor/gambit/gsc/_t-c-1"
         tc1_src = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text() + (
-            "".join(p.read_text() for p in sorted(tc1_dir.glob("*.scm")))
+            "".join(p.read_text() for p in sorted(tc1_dir.rglob("*.scm")))
             if tc1_dir.is_dir() else ""
         )
         conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
@@ -8914,7 +8914,201 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertAlmostEqual(r4["eightWorkloadMedianGeomean"], 0.7999, places=4)
         self.assertAlmostEqual(r4["parOldgenChurnLiveMedianRatio"], 0.9988, places=4)
 
-        self.assertEqual(len(receipt["artifactSha256"]), 166)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 166)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave78_scan_batch_bitwise_gc_acq_lfq_seg_rest_and_hepta_split(self) -> None:
+        """Wave 78 (RC 56): Pre-existing kernel finalizer/will-registry acquire-release
+        TSan fix, bitwise 2-bit word-batch scan validation, straight-line rest tail-3
+        host, direct LFQ slow-step outlining, and hepta 0B split (+3,513L -> 221,019L)."""
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org").read_text()
+        progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
+
+        self.assertIn("* 82. Wave 78:", blueprint)
+        self.assertIn("Root Cause 56 (Wave 78 — Completed)", progress)
+        self.assertTrue(
+            "Root Cause 57 (Wave 79+ — Planned" in progress
+            or "Root Cause 57 (Wave 79 — Completed)" in progress
+        )
+
+        # P1: conc_primitives.h Section 35 (7 pure inline C23 helpers)
+        conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        for sym in (
+            "___conc_scan_batch_done_mask",
+            "___conc_scan_batch_all_ready",
+            "___conc_scan_batch_unpub_mask",
+            "___conc_scan_batch_commit_mask",
+            "___conc_scan_batch_dup_mask",
+            "___conc_lfq_seg_advance_action",
+            "___conc_cas_list_retry_action",
+        ):
+            self.assertIn(sym, conc_hdr)
+
+        # P2: Acquire-release loaders in lib/_kernel/gc-and-vm.scm
+        gcvm = (ROOT / "vendor/gambit/lib/_kernel/gc-and-vm.scm").read_text()
+        self.assertIn("(define-prim (##gc-finalizing-threads-load)", gcvm)
+        self.assertIn("(define-prim (##final-will-registry-load)", gcvm)
+        self.assertIn("___WORD_LOAD_ACQUIRE(", gcvm)
+        self.assertNotIn("(##vector-ref ##gc-finalizing-threads 0))\n", gcvm.split("(else")[0])
+
+        # P3: Bitwise scan-batch validation in object-scanning.inc (no all_shift / b_shift)
+        obj_scan = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        self.assertIn("___conc_scan_batch_done_mask(", obj_scan)
+        self.assertIn("___conc_scan_batch_all_ready(", obj_scan)
+        self.assertIn("___conc_scan_batch_unpub_mask(", obj_scan)
+        self.assertIn("___conc_scan_batch_commit_mask(", obj_scan)
+        self.assertIn("___conc_scan_batch_dup_mask(", obj_scan)
+        self.assertNotIn("unsigned char all_shift[", obj_scan)
+        self.assertNotIn("unsigned char b_shift[", obj_scan)
+
+        # P4: Outlined rest slow host + decoupled stp in rest-fast-hosts.inc
+        rest_fast = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        self.assertIn("___rest_fast_get_rest_slow(", rest_fast)
+
+        # P5: Direct C lfq_deq_slow_step + %lfq-deq-slow-loop! in concurrent.scm
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        self.assertIn("lfq_deq_slow_step", conc_scm)
+        self.assertIn("___conc_lfq_seg_advance_action(", conc_scm)
+        self.assertIn("%lfq-deq-slow-loop!", conc_scm)
+        self.assertIn("(define (%lfq-deq-slow! hc)", conc_scm)
+
+        # Receipt structure & Lean 4 #60 / CBMC #72 formal verification
+        w78 = receipt["verificationResults"]["wave78ScanBatchBitwiseGcAcqLfqSegRestAndHeptaSplit"]
+        lean_rel = w78["lean4UnboundedNProof"]["model"]
+        cbmc_rel = w78["cbmcPsoVerification"]["model"]
+        self.assertIn(lean_rel, receipt["artifactSha256"])
+        self.assertIn(cbmc_rel, receipt["artifactSha256"])
+        lean_txt = (ROOT / lean_rel).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_txt, re.M))
+        self.assertEqual(w78["lean4UnboundedNProof"]["publicTheorems"], 24)
+        self.assertEqual(w78["lean4UnboundedNProof"]["cumulativeLeanFiles"], 60)
+        self.assertEqual(w78["lean4UnboundedNProof"]["cumulativeLeanTheorems"], 1386)
+        for thm in (
+            "scan_batch_even_mask_iff_and_odd_zero",
+            "scan_batch_done_mask_disjoint",
+            "scan_batch_done_mask_shr_roundtrip",
+            "scan_batch_unpub_commit_disjoint",
+            "scan_batch_unpub_dup_disjoint",
+            "scan_batch_commit_dup_disjoint",
+            "scan_batch_three_way_partition",
+            "scan_batch_unpub_lane_iff",
+            "scan_batch_commit_lane_iff",
+            "scan_batch_dup_lane_iff",
+            "scan_batch_all_ready_iff_zero_unpub_and_dup",
+            "scan_batch_all_ready_iff_commit_eq_done",
+            "scan_batch_all_ready_binary",
+            "scan_batch_body_shift_exact",
+            "lfq_seg_advance_bounded",
+            "lfq_seg_advance_invalid_cap_empty",
+            "lfq_seg_advance_negative_reloads",
+            "lfq_seg_advance_in_range_stays",
+            "lfq_seg_advance_closed_next_dispatch",
+            "cas_list_retry_bounded",
+            "cas_list_enter_prevents_reentry",
+            "cas_list_leave_idempotent_when_absent",
+            "cas_list_persistent_update_exact",
+            "wave78_split_totals_exact",
+        ):
+            self.assertIn(f"theorem {thm}", lean_txt)
+        cbmc_txt = (ROOT / cbmc_rel).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        self.assertEqual(w78["cbmcPsoVerification"]["safeChecksPassed"], 12)
+        self.assertEqual(w78["cbmcPsoVerification"]["negativeMutantsKilled"], 6)
+        self.assertEqual(w78["cbmcPsoVerification"]["backCompatModelsPassed"], 33)
+        self.assertEqual(w78["cbmcPsoVerification"]["cumulativeCbmcModels"], 72)
+
+        # P6: 7-file, 21-fragment byte-exact split check (+3,513L -> 221,019L)
+        gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+        split_specs = [
+            ("gsc", "_t-c-1/heap-objects.scm", "heap-objects", [
+                ("rsrc-tables.scm", 185), ("rsrc-validation.scm", 185),
+                ("proc-and-link-info.scm", 142), ("module-linking.scm", 225),
+            ], 737, "5a5101b541321667d71c3b67c471a1ccba852cee15888646693174480f962637"),
+            ("gsc", "_t-c-1/host-planner.scm", "host-planner", [
+                ("host-limits.scm", 90), ("cfg-host-plan.scm", 206),
+                ("proc-host-and-scope.scm", 205), ("linkfile-dump.scm", 223),
+            ], 724, "e815110052bf89ba59f7395a5ad7eb3755e9fc898c97507e0c5a3cb9874430c5"),
+            ("gsc", "_t-c-1/c-code-writer.scm", "c-code-writer", [
+                ("tags-and-macros.scm", 194), ("literals-and-ids.scm", 201),
+            ], 395, "db745a081819722059a2e1b6e7697b4743a5b65368db98d133ea96c7ae5423f4"),
+            ("gsc", "_t-c-1/target-params.scm", "target-params", [
+                ("abi-and-limits.scm", 192), ("target-state-and-opts.scm", 190),
+            ], 382, "5a7684a77b70bddbfe1bee9ed9b297014f5072888aa59c263c30756bc7316099"),
+            ("lib", "_nonstd/filesystem.scm", "filesystem", [
+                ("dirs-and-fifos.scm", 141), ("links-and-delete.scm", 142),
+                ("tree-and-c-ids.scm", 152),
+            ], 435, "901d0c776d3a8df1e8a118b36fea1e9ab17b1245d30f34bb58b16e133aa33f32"),
+            ("lib", "_repl/tools-server.scm", "tools-server", [
+                ("help-and-gambdoc.scm", 93), ("apropos-and-stats.scm", 184),
+                ("time-and-server.scm", 147),
+            ], 424, "8c8275773ef39ac1483b822c66147149d275c1566f6f48e71abd005ba1fd3b1c"),
+            ("lib", "_module/compile-install-load.scm", "compile-install-load", [
+                ("compile-mod.scm", 201), ("build-and-install.scm", 107),
+                ("search-load-trace.scm", 108),
+            ], 416, "1836f7a3fc5d61862e56b14ced31417fdaa8f09467e7586f40e77fcb1fa13066"),
+        ]
+        total_split_lines = 0
+        for base, coord_rel, sub, frags, exp_lines, exp_sha in split_specs:
+            coord_p = ROOT / "vendor/gambit" / base / coord_rel
+            coord_txt = coord_p.read_text()
+            parent_dir = str(Path(coord_rel).parent)
+            mk_txt = gsc_mk if base == "gsc" else lib_mk
+            concat = b""
+            f_lines = 0
+            for fn, fl in frags:
+                self.assertIn(f'(##include "{sub}/{fn}")', coord_txt)
+                self.assertIn(f"{parent_dir}/{sub}/{fn}", mk_txt)
+                fp = coord_p.parent / sub / fn
+                raw = fp.read_bytes()
+                self.assertEqual(len(raw.splitlines()), fl)
+                f_lines += fl
+                concat += raw
+            self.assertEqual(f_lines, exp_lines)
+            self.assertEqual(hashlib.sha256(concat).hexdigest(), exp_sha)
+            total_split_lines += f_lines
+        self.assertEqual(total_split_lines, 3513)
+
+        hm = w78["heptaZeroByteModularization"]
+        self.assertEqual(hm["totalLines"], 3513)
+        self.assertEqual(hm["totalFragments"], 21)
+        self.assertEqual(hm["cumulativeModularizedLines"], 221019)
+        self.assertEqual(hm["totalArm64DisasmBodyLinesIdentical"], 493818)
+        self.assertEqual(hm["bodyDiffBytes"], 0)
+
+        # Qualification & benchmarks
+        self.assertEqual(w78["unifiedMulticoreMatrixAndStress"]["passed"], 932)
+        self.assertEqual(w78["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 100)
+        self.assertEqual(w78["runtimeAsanUbsanQualification"]["passed"], 150)
+        self.assertEqual(w78["runtimeAsanUbsanQualification"]["initialRunPassed"], 149)
+        self.assertEqual(w78["runtimeAsanUbsanQualification"]["wave23StressRerunPassed"], 70)
+        self.assertEqual(w78["runtimeTsanQualification"]["passed"], 151)
+        self.assertEqual(w78["runtimeTsanQualification"]["tsanWarnings"], 0)
+        self.assertTrue(w78["runtimeTsanQualification"]["c8P4FirstTryOk"])
+        self.assertEqual(w78["runtimeTsanQualification"]["c8ConsecutivePostW75Clean"], 54)
+        self.assertEqual(w78["o1CacheV2"]["totalBundles"], 245)
+        self.assertEqual(w78["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w78["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+
+        lbo5 = w78["benchmarksAndFlamegraphs"]["lbo5PairP1P4P8P12"]
+        self.assertEqual(lbo5["wallWins"], 18)
+        self.assertAlmostEqual(lbo5["wallGeomean"], 1.0036, places=4)
+        self.assertAlmostEqual(lbo5["gcGeomean"], 1.0279, places=4)
+        lbo15 = w78["benchmarksAndFlamegraphs"]["lbo15PairP8P12R2"]
+        self.assertEqual(lbo15["wallWins"], 7)
+        self.assertAlmostEqual(lbo15["wallGeomean"], 1.0002, places=4)
+        r2 = w78["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5R2"]
+        self.assertEqual(r2["medianWins"], 6)
+        self.assertAlmostEqual(r2["gambitOverRustMedianGeomean"], 1.0374, places=4)
+        self.assertAlmostEqual(r2["eightWorkloadMedianGeomean"], 0.7720, places=4)
+        self.assertAlmostEqual(r2["parOldgenChurnLiveMedianRatio"], 0.9793, places=4)
+        self.assertAlmostEqual(r2["htMpmcPipelinePairedMedianRatio"], 3.9808, places=4)
+
+        self.assertEqual(len(receipt["artifactSha256"]), 168)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
