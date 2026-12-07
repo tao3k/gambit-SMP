@@ -2787,7 +2787,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("procedure-host)", conc_scm_src)
         self.assertIn("%try-values-ok", conc_scm_src)
         self.assertIn("___BEGIN_ALLOC_VALUES(2UL)", conc_scm_src)
-        self.assertIn("t_raw < b_raw", conc_scm_src)
+        self.assertTrue(
+            "t_raw < b_raw" in conc_scm_src
+            or "___conc_ws_steal_bounds_state(" in conc_scm_src
+        )
 
         os_io_orch_src = (ROOT / "vendor/gambit/lib/os_io.c").read_text()
         self.assertIn("OS_IO_SOURCES =", lib_mk_src)
@@ -4768,10 +4771,13 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         # P2: backoff-first pure-leaf ws_steal_retry_slow (post2_thr6)
         for sym in (
             "___conc_ws_retry_max_attempts(",
-            "___conc_ws_retry_precheck_abort(",
             "___conc_ws_retry_backoff_spins",
         ):
             self.assertIn(sym, conc_scm)
+        self.assertTrue(
+            "___conc_ws_retry_precheck_abort(" in conc_scm
+            or "___conc_ws_steal_bounds_state(" in conc_scm
+        )
 
         # P4: lossless 0-byte-diff gsc/_t-univ-1.scm modularization (4,532 lines exact)
         self.assertIn("T_UNIV_1_SOURCES =", gsc_mk)
@@ -7860,7 +7866,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         ]
         self.assertIn("* 77. Wave 73:", blueprint)
         self.assertIn("Root Cause 51 (Wave 73 — Completed", progress)
-        self.assertIn("Root Cause 52 (Wave 74+ — Planned", progress)
+        self.assertTrue(
+            "Root Cause 52 (Wave 74+ — Planned" in progress
+            or "Root Cause 52 (Wave 74 — Completed" in progress
+        )
 
         for sym in (
             "___conc_scan_mature_miss_action",
@@ -8071,7 +8080,205 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertAlmostEqual(r3["gambitOverRustPairedMedianGeomean"], 1.0141, places=4)
         self.assertAlmostEqual(r3["gambitOverRustPairedGeomean"], 1.0313, places=4)
         self.assertAlmostEqual(r3["eightWorkloadMedianGeomean"], 0.7776, places=4)
-        self.assertEqual(len(receipt["artifactSha256"]), 158)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 158)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave74_scan_lru_mark_outline_ws_bounds_lfq_clear_key_mask_and_penta_split(self):
+        receipt = json.loads(
+            (ROOT / "evidence/modern-gc-amplification-verification-receipt.json").read_text()
+        )
+        blueprint = (
+            ROOT / "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        ).read_text()
+        progress = (
+            ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        ).read_text()
+        conc_h = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
+        obj_scan = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
+        copy_res = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
+        rest_fast = (ROOT / "vendor/gambit/lib/_setup/rest-fast-hosts.inc").read_text()
+        conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
+        lib_mk = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
+
+        w74 = receipt["verificationResults"][
+            "wave74ScanLruMarkOutlineWsBoundsLfqClearKeyMaskAndSplit"
+        ]
+        self.assertIn("* 78. Wave 74:", blueprint)
+        self.assertIn("Root Cause 52 (Wave 74 — Completed", progress)
+        self.assertTrue(
+            "Root Cause 53 (Wave 75+ — Planned" in progress
+            or "Root Cause 53 (Wave 75 — Completed" in progress
+        )
+
+        helpers = (
+            "___conc_scan_mskip_mru2_lookup",
+            "___conc_mark_mskip_resolve_action",
+            "___conc_ws_steal_bounds_state",
+            "___conc_lfq_slot_clear_needed",
+            "___conc_key_rest_default_reload_mask",
+        )
+        self.assertEqual(w74["concPrimitivesSection"], 31)
+        self.assertEqual(w74["concPrimitivesLinesAdded"], 96)
+        self.assertGreaterEqual(w74["concPrimitivesTotalLines"], 2991)
+        self.assertEqual(tuple(w74["concPrimitivesHelpers"]), helpers)
+        for sym in helpers:
+            self.assertIn(sym, conc_h)
+
+        # Production wiring checks
+        self.assertIn("___conc_scan_mskip_mru2_lookup(", obj_scan)
+        self.assertIn("mark_resolve_mature_miss_cold", copy_res)
+        self.assertIn("___conc_mark_mskip_resolve_action(", copy_res)
+        self.assertIn("mature_radix_lookup_ro(work->vm, hdr_addr)", copy_res)
+        self.assertIn("___conc_ws_steal_bounds_state(", conc_scm)
+        self.assertIn("___conc_lfq_slot_clear_needed(", conc_scm)
+        self.assertIn("___conc_lfq_ct_monotone_advance_needed(", conc_scm)
+        self.assertIn("t_live >= t0 + 16 && t_live - h0 >= 16", conc_scm)
+        self.assertIn("___conc_key_rest_default_reload_mask(", rest_fast)
+        self.assertIn("___WORD_LOAD_RELAXED(&___ps->temp3)", rest_fast)
+
+        # Formal verification: Lean 4 #56 (24/24 theorems, 0 sorry) & CBMC #68 (12/12 + 6/6)
+        lean_rel = "dev/refactoring/modern-c/models/lean/Wave74ScanLruMarkOutlineWsBoundsLfqClearKeyMaskAndSplit.lean"
+        lean_txt = (ROOT / lean_rel).read_text()
+        self.assertIsNone(re.search(r"^\s*(?:sorry|admit)\b", lean_txt, re.M))
+        lean_thms = (
+            "scan_mru2_range",
+            "scan_mru2_zero_half_miss",
+            "scan_mru2_zero_bases_miss",
+            "scan_mru2_m0_priority",
+            "scan_mru2_m1_hit",
+            "scan_lru_promote_preserves_pair",
+            "scan_lru_retains_recently_hit_m1",
+            "mark_resolve_range",
+            "mark_resolve_disabled_zero",
+            "mark_resolve_m0_hit",
+            "mark_resolve_m1_skips_radix",
+            "mark_resolve_miss_probes_radix",
+            "mark_resolve_matches_scan_on_hit",
+            "ws_bounds_range",
+            "ws_bounds_empty_zero",
+            "ws_bounds_nonpos_min_eligible",
+            "ws_bounds_thin_one",
+            "ws_bounds_deep_two",
+            "ws_bounds_monotone_in_min_avail",
+            "lfq_slot_clear_exact",
+            "lfq_slot_zero_heap_retention_unbounded",
+            "key_rest_mask_range",
+            "key_rest_mask_exact_hot_zero",
+            "wave74_penta_split_line_conservation",
+        )
+        self.assertEqual(len(lean_thms), 24)
+        for thm in lean_thms:
+            self.assertIn(f"theorem {thm}", lean_txt)
+            self.assertIn(f"={thm}=", blueprint)
+        self.assertEqual(w74["lean4Model"]["modelIndex"], 56)
+        self.assertEqual(w74["lean4Model"]["theorems"], 24)
+        self.assertEqual(w74["lean4Model"]["cumulativeModels"], 56)
+        self.assertEqual(w74["lean4Model"]["cumulativeTheorems"], 1290)
+        self.assertIn(lean_rel, receipt["artifactSha256"])
+
+        cbmc_rel = "dev/refactoring/modern-c/models/cbmc/wave74_scan_lru_mark_outline_ws_bounds_lfq_clear_key_mask_pso.c"
+        cbmc_txt = (ROOT / cbmc_rel).read_text()
+        self.assertIn('#include "conc_primitives.h"', cbmc_txt)
+        mutants = (
+            "MUTANT_SCAN_LRU_DROPS_M1_PROMOTION",
+            "MUTANT_MARK_RESOLVE_IGNORES_FAST_MINOR",
+            "MUTANT_MARK_RESOLVE_SKIPS_M1_CACHE",
+            "MUTANT_WS_BOUNDS_ALLOWS_THIN_RETRY",
+            "MUTANT_LFQ_SKIPS_HEAP_SLOT_CLEAR",
+            "MUTANT_KEY_REST_MASK_LEAKS_BIT1_FOR_NB1",
+        )
+        for mut in mutants:
+            self.assertIn(mut, cbmc_txt)
+            self.assertIn(f"={mut}=", blueprint)
+        self.assertEqual(w74["cbmcWave74DirectIncludeProductionPso"]["modelIndex"], 68)
+        self.assertEqual(w74["cbmcWave74DirectIncludeProductionPso"]["safeChecksPassed"], 12)
+        self.assertEqual(w74["cbmcWave74DirectIncludeProductionPso"]["backCompatWaves45To73Rc0"], 29)
+        self.assertEqual(w74["cbmcWave74PsoMutants"]["killedCount"], 6)
+        self.assertIn(cbmc_rel, receipt["artifactSha256"])
+
+        # Penta active-SMP lossless split (+3,442L -> 207,016L)
+        splits = [
+            ("_repl/decompile.scm", "decompile", [
+                ("containers-and-case.scm", 258),
+                ("bindings-and-calls.scm", 253),
+                ("async-and-subprocedures.scm", 252),
+            ], 763, "38da782ce7d241bd1c0d0e6964e21f91e780c644c2e96af25ee0b5b8600ec187"),
+            ("_kernel/runtime-structures.scm", "runtime-structures", [
+                ("exit-and-type-root.scm", 230),
+                ("type-accessors-and-main.scm", 228),
+                ("module-registry-and-load.scm", 231),
+            ], 689, "92498f3d9ca95300ab422174229158140831bef468a05e7e3b61d450ebc309c8"),
+            ("_num/sqrt-expt-exact.scm", "sqrt-expt-exact", [
+                ("sqrt-and-pow2.scm", 149),
+                ("internal-expt.scm", 311),
+                ("public-expt-and-exact.scm", 220),
+            ], 680, "f86f935a719fc753668657468db02904cb30e4e591df56819cff50fee68190eb"),
+            ("_thread/smp-exception-handlers.scm", "smp-exception-handlers", [
+                ("handlers-and-internal-values.scm", 224),
+                ("values-and-return.scm", 178),
+                ("wind-graft-and-apply.scm", 257),
+            ], 659, "88fd5422cdbc81952ef8822cee32bd6ad14dd332633961117074b737e004a605"),
+            ("_eval/cte.scm", "cte", [
+                ("constructors-and-macro-tables.scm", 213),
+                ("relink-add-and-clone.scm", 222),
+                ("lookup-and-tail-call.scm", 216),
+            ], 651, "5f0650c30c2d5c2dbc80ca35f9aee585e320c0ffa7f0c71cfe150ac1cbc580f1"),
+        ]
+        total_split = 0
+        for coord_rel, sub, frags, exp_lines, exp_sha in splits:
+            coord_path = ROOT / "vendor/gambit/lib" / coord_rel
+            coord_txt = coord_path.read_text()
+            self.assertLessEqual(len(coord_txt.splitlines()), 15)
+            buf = b""
+            fsum = 0
+            parent_rel = coord_rel.rsplit("/", 1)[0]
+            for fn, fl in frags:
+                self.assertIn(f'(##include "{sub}/{fn}")', coord_txt)
+                self.assertIn(f"{parent_rel}/{sub}/{fn}", lib_mk)
+                fp = coord_path.parent / sub / fn
+                raw = fp.read_bytes()
+                self.assertEqual(len(raw.splitlines()), fl)
+                buf += raw
+                fsum += fl
+            self.assertEqual(fsum, exp_lines)
+            self.assertEqual(hashlib.sha256(buf).hexdigest(), exp_sha)
+            total_split += fsum
+        self.assertEqual(total_split, 3442)
+        pm = w74["pentaLosslessModularization"]
+        self.assertEqual(pm["totalLinesSplit"], 3442)
+        self.assertEqual(pm["cumulativeModularizedLines"], 207016)
+        self.assertEqual(pm["totalArm64DisasmBodyLinesIdentical"], 875061)
+        self.assertEqual(pm["bodyDiffBytes"], 0)
+
+        # Honest qualification (preserving initial TSan c8[p4] catch!) & benchmarks
+        self.assertEqual(w74["unifiedMulticoreMatrixAndStress"]["passed"], 876)
+        self.assertEqual(w74["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 92)
+        self.assertEqual(w74["runtimeAsanUbsanQualification"]["passed"], 142)
+        self.assertEqual(w74["runtimeTsanQualification"]["initialPassed"], 142)
+        self.assertEqual(w74["runtimeTsanQualification"]["totalRuns"], 143)
+        self.assertEqual(w74["runtimeTsanQualification"]["tsanWarnings"], 0)
+        self.assertFalse(w74["firstTryZeroRetry"])
+        self.assertFalse(w74["runtimeTsanQualification"]["c8P4Diagnostics"]["initialOk"])
+        self.assertEqual(w74["runtimeTsanQualification"]["c8P4Diagnostics"]["cleanPostRestorePassed"], 25)
+        self.assertEqual(w74["o1CacheV2"]["totalBundles"], 233)
+        self.assertEqual(w74["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w74["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+
+        lbo15 = w74["benchmarksAndFlamegraphs"]["lbo15PairP8P12"]
+        self.assertEqual(lbo15["wallWins"], 11)
+        self.assertAlmostEqual(lbo15["wallGeomean"], 1.0119, places=4)
+        self.assertAlmostEqual(lbo15["p12WallGeomean"], 1.0279, places=4)
+        self.assertAlmostEqual(lbo15["p12GcGeomean"], 1.0803, places=4)
+        r1 = w74["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5R1"]
+        self.assertEqual(r1["medianWins"], 6)
+        self.assertAlmostEqual(r1["gambitOverRustMedianGeomean"], 1.0625, places=4)
+        r2 = w74["benchmarksAndFlamegraphs"]["rustVsGambitInterleavedAbBaW12R5R2"]
+        self.assertEqual(r2["medianWins"], 3)
+        self.assertAlmostEqual(r2["gambitOverRustMedianGeomean"], 1.2382, places=4)
+        self.assertAlmostEqual(r2["htMpmcPipelineMedianRatio"], 3.9959, places=4)
+
+        self.assertEqual(len(receipt["artifactSha256"]), 160)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
