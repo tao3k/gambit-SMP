@@ -4093,4 +4093,49 @@ Multi-worker scaling and per-operation stall attribution against pushed Program 
     - *=ALL(18) = 1.2045x=*, *=WINS = 11/18=*, *=IO_WINS = 5/11=* (up from 1/11!), *=NONIO(7) = 1.8699x=*, *=p50 G/R(18) = 0.7326x (-26.7%)=*, *=p99 G/R(18) = 0.9866x (-1.3%)=*.
     - *5/11 Async I/O H2H Wins*: =ht_async_pipe_pingpong 1.173x (p50 0.81x, p99 0.91x)=, =ht_async_unix_echo 1.153x (p50 0.77x, p99 0.90x)=, =ht_async_tcp_echo 1.130x (p50 0.84x)=, =ht_async_tcp_select_mux 1.021x (p50 0.78x; flipped from 0.514x!)=, =ht_async_udp_echo 1.002x (p50 0.97x, p99 1.00x)=.
 
+* Section 195: Program P86 (Stage M134 / Phase C187) — Early 4-Task Spawn Ramp, Pre-Sleep Acquire-Abort Re-Coverage & 2-Round Micro-Repoll, and Triple-Path Buffered I/O C-Fusion
+
+** Architecture, Profiling Attribution & Ablation Discipline
+
+Hardware-counter (=/usr/bin/time -l=), per-iteration warm/cold profiling, and live 200-us reactor sampling against pushed Program P85 (=tao3k/gambit@af27d0c2cd6a=, =tao3k/gambit-SMP@72738e3eff0f=) established three crucial architectural facts on Apple M2 Pro (8 P-cores + 4 E-cores, XNU =kqueue=):
+1. *Cold vs Warm =ht_async_tcp_stream= Attribution*:
+   - Both Gambit P85 (=2.27–2.44 GB/s=) and cold single-iteration Rust Tokio (=2.40–2.56 GB/s=) start at parity on a fresh OS process due to macOS XNU per-process =lo0= / TCP ramp-up over the first ~25–40 ms; once warmed across iterations 4–10 in the same process, Gambit reaches =5.71–7.12 GB/s= (=2.36–2.94 ms=), matching or exceeding warmed Rust Tokio (=5.51–6.44 GB/s=).
+   - At =p=1=, Gambit (=2.92 GB/s=) already beats Rust Tokio (=2.59 GB/s=).
+2. *Negative Ablation of Aggressive =target_p = 8= I/O Fanout & Non-Owner Awake-Inbox Spill (P86 v1–v3)*:
+   - Expanding =fiber_io_dispatch_batch_inline= idle-P-core wake ceiling from =half_p = 4= to =eff_pc = 8= on =nev >= 3= bursts regressed steady-state =IO(11)= to =0.956x= and increased =ht_async_tcp_fanout_128= =p99= (=2,774 -> 4,306 us=) due to XNU =kq_lock= / =lo0= contention above 4 active P-cores and cross-core continuation stack-affinity loss when pushing =own != cand= into awake non-owner inboxes (=u_ms +65%= in v1).
+   - Preserving P85's proven =half_p = 4= XNU sweet spot while keeping strictly positive, zero-regression optimizations yielded clean wins across both I/O and non-I/O workloads.
+3. *P86 Solution (3 Owned Files Strictly Under =lib/gambit/fiber/=, Net -2 Lines, Zero New Allocations)*:
+   - *Early 4-Task Spawn Batch Wake (=spawn.scm:669=)*: adds =___qlen == 4= to =___batch_wake= (=___qlen == 4 || ___qlen == 8 || ___qlen == 11 || (___qlen >= 16 && (___t & 15) == 0)=). Small-to-medium 4–7 fiber bursts immediately engage up to 4 P-cores via bounded =fiber_parker_wake_n_ptr= (honoring in-flight =km= bits, P-cores first) instead of stalling behind single-worker =km != 0= suppression until =qlen == 8=.
+   - *Pre-Sleep 2-Round Micro-Repoll & Early-Abort Shard Re-Coverage (=io/c-driver.scm:613-624=)*: tightens =fiber_io_reactor_acquire_or_poll= from =allow_spin ? 3 : 1= to =allow_spin ? 2 : 1= (eliminating 33% of redundant back-to-back =kevent(0)= XNU =kq_lock= probes while retaining single-spin loopback catch), and invokes =fiber_io_ensure_shard_covered(r, sh)= immediately after releasing =sh->driver_locked = 0= on =rp > 0= work/inbox/stop early abort so a =force-cover= abort inside pre-sleep spin can never leave an armed shard uncovered.
+   - *Triple-Path Buffered I/O C-Fusion (=io/buf.scm=, 989 lines, -4 lines net)*:
+     - =fiber-buf-read-line!= eliminates per-call =%current-wctx=, =%ior-ptr-vec=, and =%wctx-picked-n= store/load/clear overhead on empty-buffer refills by passing =ior0= directly into =fiber_fbr_read_line_fast= and encoding =seen_gen= directly in the fixnum return code =-1000000 - (seen + 1)=.
+     - =fiber-buf-write-string!= fuses length/capacity checks, 1-char and 4-wide ASCII validation/copy, and atomic =bw.len= commit (with zero-mutation rollback on non-ASCII/overflow) into a single =##c-code= crossing.
+     - =fiber-buf-flush!= fuses acquire =fdc=/=hc= closed-atom checks into the fast non-blocking =write= =##c-code= block (returning disjoint =-1000000= sentinel when closed).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p86_early_spawn_wake_acquire_abort_cover_buf_fusion_smp.qnt][fiber_p86_early_spawn_wake_acquire_abort_cover_buf_fusion_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=allInvariants= -> *[ok] No violation found* (2,907ms, 3,440 traces/s, seed =0xe4e520a087b9bcd=).
+  - *Lean 4* ([[file:../models/lean/FiberP86EarlySpawnWakeAcquireAbortCoverBufFusionProof.lean][FiberP86EarlySpawnWakeAcquireAbortCoverBufFusionProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (14 theorems proving early-abort shard coverage restoration & lock release, =qlen==4= batch wake firing & =pm/km= no-overwake bounds, =encodeSeenGen=/=decodeSeenGen= exact round-trip/injectivity/sentinel disjointness, flush closed-sentinel disjointness, and =writeStringFast= bounds preservation & non-ASCII rollback).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p86_early_spawn_wake_acquire_abort_cover_buf_fusion_pso.c][fiber_p86_early_spawn_wake_acquire_abort_cover_buf_fusion_pso.c]], =--mm pso --unwind 8=): *0 of 71 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT_1..8=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly *3 owned files* modified under =lib/gambit/fiber/= (=io/buf.scm= 989 lines, =io/c-driver.scm= 976 lines, =spawn.scm= 768 lines; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P86_V4 = 15CF8AA1-3688-3DAB-9AEE-6AF581068A09= vs pinned =UUID_P85_REF = 21F74678-68A6-364B-BB4F-3A49EF292E5F=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3994/3994*, =p=8= *3995/3995*, =p=12= *5/5 consecutive* (*3996, 3997, 3997, 3996, 3994*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P86 v4 [15CF8AA1]= vs Pushed =P85 [21F74678]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P86 v4= vs =P85_REF=, 20 Workloads, Steady Host Loadavg 7.86–8.47)*:
+    - *=ALL(20) = 1.0429x (+4.3%)=*, *=IO(11) = 1.0488x (+4.9%)=*, *=NONIO(9) = 1.0356x (+3.6%)=*, *=p50 = 0.9704x (-3.0%)=*, *=p99 = 0.8132x (-18.7%)=*.
+    - Key I/O gains (9/11 improved): =ht_async_tcp_select_mux 1.200x (+20.0%, p50 2,100 -> 1,432 us -31.8%, p99 3,256 -> 2,334 us -28.3%)=, =ht_async_udp_echo 1.146x (+14.6%, p99 280 -> 214 us -23.6%)=, =ht_async_pipe_pingpong 1.060x (+6.0%)=, =ht_async_ipv6_tcp_echo 1.057x (+5.7%, p99 1,725 -> 703 us -59.2%)=, =ht_async_bidir_copy 1.035x (+3.5%, 1,219 MB/s)=, =ht_async_tcp_stream 1.026x (+2.6%, p50 4,992 -> 4,314 us -13.6%)=, =ht_async_unix_echo 1.023x (+2.3%)=, =ht_async_dns_resolve 1.012x (p99 -17.7%)=, =ht_async_tcp_fanout_128 1.006x=.
+    - Key Non-I/O & tail-latency gains: =ht_abort_cancel_sleep 1.235x (p99 4 -> 2 us)=, =ht_spawn_blocking_4k 1.202x (p99 438 -> 376 us)=, =ht_generator_stream_batch16 1.083x (123.4M ops/s, p99 77 -> 48 us -37.7%)=, =ht_generator_stream 1.040x (90.5M ops/s)=, =ht_sem_fast 1.030x (209.4M ops/s, p99 -27.8%)=, =ht_fiber_fanout_100k 1.008x (p99 1,965 -> 1,280 us -34.9%)=, =ht_effect_pingpong p99 1,006 -> 364 us (-63.8%)=.
+  - *Tight =N=5= Interleaved Open-Loop =Q_SLO= (=P85_REF= vs =P86 v4=, Loadavg 8.13–9.92)*:
+    - =ht_slo_tcp_rpc_20k=: =p50 43 -> 43 us=, *=p99 176 -> 167 us (-5.1%, 13.2x lower than Rust 2,211 us)=*.
+    - =ht_slo_tcp_rpc_50k=: *=p50 71 -> 68 us (-4.2%)=*, *=p99 1,497 -> 1,394 us (-6.9%, beats Rust 1,778 us)=*.
+    - =ht_slo_tcp_rpc_100k=: =p50 279 us (2.95x lower than Rust 823 us)=, =p99 13,457 us= (load-dominated).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Loadavg 10.66–11.07)*:
+    - *=ALL(18) = 1.1199x=*, *=NONIO(7) = 1.6335x=*, *=p50 G/R(18) = 0.7363x (-26.4%)=*; headline wins: =ht_abort_cancel_sleep 9.237x=, =ht_spawn_blocking_4k 3.223x=, =ht_fiber_fanout_100k 1.346x=, =ht_select_4ch_fanin 1.283x=, =ht_async_unix_echo 1.128x (p50 0.68x, p99 0.96x)=, =ht_async_pipe_pingpong 1.088x (p50 0.83x)=, =ht_async_tcp_echo 1.085x (p50 0.87x)=.
+
+
 
