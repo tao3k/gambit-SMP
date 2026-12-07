@@ -2040,7 +2040,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(def (core-context-resolve-lazy/cached ",
             "(##vector-set! cache 2 #f)",
             "(##vector-set! cache 4 #f)",
-            "(##eq? t user-expander::t)",
+            "(##eq? tid 'gx#user-expander::t)",
             "(method-ref K method)",
             "(##eq? (##type-id (##structure-type stx)) 'gx#syntax-quote::t)",
         ):
@@ -2926,6 +2926,41 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in tp_txt2:
                 errors.append(
                     f"src/gerbil/expander/top.ss: [Rule 3ck] missing single-pass bind/quote construct `{req}`"
+                )
+
+    # Rule 3cl: enforce 128-slot Direct-Mapped Whole-Chain & Hook Cache, Direct %#quote
+    # Datum Bypass, Single-Unwrap Expression Head Fusion, and Single-Step Core Sugar Collapse (Model 54).
+    if exp_core_ch.is_file():
+        ec_txt5 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrules core-expander-dm-index ()",
+            "(def (core-expander-dm-find-entry ",
+            "(def (core-direct-quote-mode ",
+            "(def (core-expand-expression/head/env/pe ",
+            "(local-bloom-sig '%#quote)",
+            "(make-vector 128 #f)",
+        ):
+            if req not in ec_txt5:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cl] missing direct-mapped cache / quote bypass / head fusion construct `{req}`"
+                )
+    sugar_ss_cl = src_root / "gerbil" / "core" / "sugar.ss"
+    if sugar_ss_cl.is_file():
+        sg_txt2 = strip_scheme_comments(sugar_ss_cl.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defsyntax% (let*-values stx)",
+            "(defsyntax% (let* stx)",
+            "(defsyntax% (letrec stx)",
+            "(defsyntax% (letrec* stx)",
+            "(defsyntax% (and stx)",
+            "(defsyntax% (or stx)",
+            "(defsyntax% (cond stx)",
+            "#'%#let-values",
+            "#'%#if",
+        ):
+            if req not in sg_txt2:
+                errors.append(
+                    f"src/gerbil/core/sugar.ss: [Rule 3cl] missing single-step core sugar collapse construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
