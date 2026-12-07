@@ -2741,6 +2741,54 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     "`{:init! local-context}` (must stay zero-alloc inline until 3rd distinct symbol key)"
                 )
 
+    # Rule 3ch: enforce Whole-Chain Unified Expander Resolution Cache (Model 50)
+    # and `gxtest` isolated subprocess `--no-zygote` / `--no-daemon` forwarding.
+    exp_core_ch = src_root / "gerbil" / "expander" / "core.ss"
+    exp_mod_ch = src_root / "gerbil" / "expander" / "module.ss"
+    gxt_ss_ch = src_root / "tools" / "gxtest.ss"
+    if exp_core_ch.is_file():
+        ec_txt = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "__expander-invalidation-epoch-mutex",
+            "__module-context-slot-mut-ver",
+            "core-extract-raw-symtab",
+            "core-source-path?",
+            "core-expander-cache-reset!",
+            "fast-expander-cache-prepare!",
+            "core-context-chain-frozen?",
+            "core-expander-mru-promote-source!",
+            "core-expander-mru-refresh-source!",
+            "core-expander-cache-on-source-put!",
+            "&module-context-raw-symtab",
+            "&module-context-src-mod?",
+            "&module-context-mut-ver",
+        ):
+            if req not in ec_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3ch] missing whole-chain expander cache construct `{req}`"
+                )
+        m_src_pred = re.search(r"\(def\s+\(core-source-module-context\?\s+ctx\)(.*?)\n\(def\s+\(core-context-resolve-at", ec_txt, re.S)
+        if m_src_pred and "string-ref" in m_src_pred.group(1):
+            errors.append(
+                "src/gerbil/expander/core.ss: [Rule 3ch] `core-source-module-context?` must read precomputed "
+                "`&module-context-src-mod?` instead of per-lookup `string-ref` suffix scanning"
+            )
+    if exp_mod_ch.is_file():
+        em_txt = strip_scheme_comments(exp_mod_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in ("core-extract-raw-symtab", "core-source-path?"):
+            if req not in em_txt:
+                errors.append(
+                    f"src/gerbil/expander/module.ss: [Rule 3ch] missing module-context init fast-slot helper `{req}`"
+                )
+    if gxt_ss_ch.is_file():
+        gx_txt = strip_scheme_comments(gxt_ss_ch.read_text(encoding="utf-8", errors="replace"))
+        m_iso = re.search(r"\(def\s+options\s+\[program\s+([^\]]+)\]", gx_txt, re.S)
+        if not m_iso or '"--no-zygote"' not in m_iso.group(1) or '"--no-daemon"' not in m_iso.group(1):
+            errors.append(
+                "src/tools/gxtest.ss: [Rule 3ch] `run-isolated-tests` child `options` must unconditionally forward "
+                "`\"--no-zygote\"` and `\"--no-daemon\"` (`inv_GxtestIsolatedSubprocessNeverEntersZygote`)"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

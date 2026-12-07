@@ -2745,6 +2745,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Whole-Chain Unified Expander Resolution Cache & gxtest Isolated Subprocess Forwarding (Model 50)
+    wce_qnt = MODELS_DIR / "whole_chain_expander_resolution_cache.qnt"
+    ok &= run_tlc(
+        wce_qnt,
+        "whole_chain_expander_resolution_cache[tlc]",
+        "init",
+        "inv_All",
+        main="whole_chain_expander_resolution_cache",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            wce_qnt,
+            f"whole_chain_expander_resolution_cache_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="whole_chain_expander_resolution_cache",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3211,6 +3231,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "safety",
         main="local_context_bloom_index_and_inline_storage",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "whole_chain_expander_resolution_cache.qnt",
+        f"whole_chain_expander_resolution_cache[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="whole_chain_expander_resolution_cache",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),
