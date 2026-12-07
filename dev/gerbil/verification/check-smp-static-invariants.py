@@ -2789,6 +2789,74 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "`\"--no-zygote\"` and `\"--no-daemon\"` (`inv_GxtestIsolatedSubprocessNeverEntersZygote`)"
             )
 
+    # Rule 3ci: enforce Syntax-Wrapper Algebra, Single-Hop AST Peel, and Fused syntax-case
+    # Dispatch invariants (Model 51).
+    stx_ss_ci = src_root / "gerbil" / "expander" / "stx.ss"
+    common_ss_ci = src_root / "gerbil" / "expander" / "common.ss"
+    stxcase_ss_ci = src_root / "gerbil" / "expander" / "stxcase.ss"
+    core_exp_ci = src_root / "gerbil" / "core" / "expander.ss"
+    opt_ann_ci = src_root / "gerbil" / "compiler" / "optimize-ann.ss"
+    using_ss_ci = src_root / "gerbil" / "core" / "contract" / "using.ss"
+    sugar_ss_ci = src_root / "gerbil" / "core" / "sugar.ss"
+    if stx_ss_ci.is_file():
+        stx_txt = strip_scheme_comments(stx_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(def (stx-pair-e ", "(def (stx-wrap-outer-list ", "(##structure-type "):
+            if req not in stx_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3ci] missing syntax-wrapper algebra construct `{req}`"
+                )
+        if "(##type-id (##structure-type " in stx_txt:
+            errors.append(
+                "src/gerbil/expander/stx.ss: [Rule 3ci] legacy `(##type-id (##structure-type ...))` dispatch "
+                "remains in stx.ss (must use direct `##eq?` descriptor dispatch)"
+            )
+    if common_ss_ci.is_file():
+        cm_txt = strip_scheme_comments(common_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("stx-pair-e", "stx-pair-car", "stx-pair-cdr", "+stx-not-pair+"):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/expander/common.ss: [Rule 3ci] missing fused core-syntax-case construct `{req}`"
+                )
+    if stxcase_ss_ci.is_file():
+        sc_txt = strip_scheme_comments(stxcase_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("'stx-pair-e", "'stx-pair-car", "'stx-pair-cdr", "'+stx-not-pair+", "stx-wrap-outer-list"):
+            if req not in sc_txt:
+                errors.append(
+                    f"src/gerbil/expander/stxcase.ss: [Rule 3ci] missing fused syntax-case / spine construct `{req}`"
+                )
+    if core_exp_ci.is_file():
+        ce_txt = strip_scheme_comments(core_exp_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("stx-pair-e", "stx-pair-car", "stx-pair-cdr", "+stx-not-pair+"):
+            if req not in ce_txt:
+                errors.append(
+                    f"src/gerbil/core/expander.ss: [Rule 3ci] missing ExpanderRuntime export `{req}`"
+                )
+    if opt_ann_ci.is_file():
+        oa_txt = strip_scheme_comments(opt_ann_ci.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gx#stx-pair-e", "gx#stx-pair-car", "gx#stx-pair-cdr"):
+            if req not in oa_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-ann.ss: [Rule 3ci] missing pure whitelist entry `{req}`"
+                )
+    if exp_core_ch.is_file():
+        ec_txt2 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        if "(def (core-quote-form " not in ec_txt2:
+            errors.append(
+                "src/gerbil/expander/core.ss: [Rule 3ci] missing shared-env `core-quote-form` helper"
+            )
+    if using_ss_ci.is_file():
+        us_txt = strip_scheme_comments(using_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        if "(cons #'%%app tail)" not in us_txt:
+            errors.append(
+                "src/gerbil/core/contract/using.ss: [Rule 3ci] missing zero-splice `%%app-dotted` fast path"
+            )
+    if sugar_ss_ci.is_file():
+        sg_txt = strip_scheme_comments(sugar_ss_ci.read_text(encoding="utf-8", errors="replace"))
+        if "(define-values (parse-pair2)" not in sg_txt:
+            errors.append(
+                "src/gerbil/core/sugar.ss: [Rule 3ci] missing single-pass `~let` fast path"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
