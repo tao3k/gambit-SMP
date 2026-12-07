@@ -4044,3 +4044,53 @@ Per-RPC stop-the-world GC pause attribution and 12-worker allocation decompositi
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 7.3–11.1)*:
     - *=NONIO(7) = 1.4262x=*, *=p50 G/R(18) = 0.8035x (-19.6%)=*, headline wins: =ht_abort_cancel_sleep 9.205x (p50 0.10x, p99 0.06x)=, =ht_spawn_blocking_4k 3.599x (p50 0.15x, p99 0.44x)=, =ht_async_tcp_echo 1.159x (p50 0.77x)=, =ht_select_4ch_fanin 1.105x (p50 0.43x, p99 0.61x)=.
 
+* Section 194: Program P85 (Stage M133 / Phase C186) — Lossless Shard-Coverage Token, Force-Cover Driver Honoring, Fused 2-FD 4-State Commit/Rollback & Universal Secondary-Park Coverage
+
+** Architecture & Root-Cause Attribution
+
+Multi-worker scaling and per-operation stall attribution against pushed Program P84 (=tao3k/gambit@b3395de=, =tao3k/gambit-SMP@d184da0=) exposed why multi-stream and multi-FD I/O workloads (=ht_async_tcp_stream=, =ht_async_tcp_select_mux=, =ht_async_bidir_copy=, and loaded =ht_slo_tcp_rpc_50k/100k=) suffered sporadic =1–2 ms= tail stalls whenever remote peers held queued fibers:
+1. *Lost Dedicated Coverage Tokens & Remote-Work Abort*:
+   - =%parker-abort-wait!= (=atomics.scm=) invoked =fiber_parker_leave_wait_ptr= and discarded its =got_cover= return value (=___RESULT = ___VOID=), silently dropping a shard's dedicated =cover_waking= token whenever a worker aborted wait in the =begin-wait -> abort-wait= window.
+   - =%io-park-and-poll-driver!= (=io/reactor.scm=) unconditionally bailed out on =%sched-any-work-visible?= both before and after acquiring a shard — even when the carrier had been woken specifically with =cov != 0= (=cover_waking=) or entered on =io-st == 2= (uncovered armed shard). Whenever any remote worker had work in its deque, the dedicated cover worker aborted without polling =kevent=, stranding parked FDs on the uncovered shard until a =2,000 us= timeout expired.
+2. *Uncovered Secondary I/O Park Paths*:
+   - Program P83 added =fiber_io_ensure_shard_covered= only to the fast single-FD edge park paths (=%io-park-edge-and-pop-c!= and =%io-park-edge-c-sched!=), leaving four secondary I/O park paths uncovered when switching to another ready fiber:
+     - 4-socket TCP select (=%io-sel-reg-tcp4-c!= in =io/tcp.scm=),
+     - 2-FD bidirectional proxy park (=fiber_io_sel_reg_2fd= in =io/ffi-driver.scm= + =%io-wait-2fd-on-sched!= in =io/park.scm=),
+     - =EINPROGRESS= non-blocking connect park (=%io-park-connect-on-sched!= in =io/park.scm=), and
+     - slow/timed edge park (=%io-park-edge-slow-body!= / =%io-park-edge-timeout-on-sched!= in =io/park.scm=).
+3. *P85 Solution (6 Owned Files Strictly Under =lib/gambit/fiber/=, Zero New Allocations)*:
+   - *Lossless Cover-Token Return (=atomics.scm=, =scheduler.scm=)*: =%parker-abort-wait!= now returns =___FIX(fiber_parker_leave_wait_ptr(...))= (=0 | 1=). All abort branches in =scheduler.scm= preserve a non-zero cover token via =%io-c-ensure-covered!=, and the =io-st == 2= abort / idle-dispatch / =cov != 0= wakeup paths invoke =%io-park-and-poll-driver!= with =force-cover? = #t=.
+   - *Force-Cover Driver Honoring (=io/reactor.scm=)*: =%io-park-and-poll-driver!= accepts =#!optional (force-cover? #f)=. When =force-cover?= is =#t=, pre-acquire skips =%sched-any-work-visible?= (honoring only =caller0-done?= and quiescence), post-acquire aborts only on local worker queues (not remote deques), and any non-shutdown force-cover abort re-publishes =%io-c-ensure-covered!= for lossless handoff.
+   - *Fused 2-FD 4-State Commit/Rollback & Multi-Shard Coverage (=io/ffi-driver.scm=, =io/tcp.scm=, =io/park.scm=)*:
+     - =%io-sel-reg-tcp4-c!= accumulates registered shard bitmask =___smask= and ensures every set shard is covered immediately after the =0 -> 1 PARKED= CAS succeeds.
+     - =fiber_io_sel_reg_2fd= fuses the 4-state =est= CAS (=0 -> 1 PARKED=), dual-slot rollback on early signal, clean =est = 0= reset on uncontended fallback (=-1=), and multi-shard =fiber_io_ensure_shard_covered= in one C call (simplifying =%io-wait-2fd-on-sched!= by -4 lines).
+     - =%io-park-connect-on-sched!=, =%io-park-edge-slow-body!=, =%io-park-edge-timeout-on-sched!=, and the Scheme 2-FD fallback ensure shard coverage before switching to the next ready fiber.
+   - *Ablation Discipline (P85 v1 -> v2)*:
+     - v1 also halved busy-worker periodic I/O polling from 32 to 16 ticks and re-covered on non-force-cover aborts; tight =N=5= ABBA showed mild micro-RPC poll overhead on =ht_async_udp_echo= (=0.881x=). v2 restored 32-tick steady-state polling and restricted abort re-cover strictly to =force-cover?= aborts, recovering micro-RPC efficiency while preserving full tail-latency and multi-FD gains.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p85_lossless_cover_token_force_driver_smp.qnt][fiber_p85_lossless_cover_token_force_driver_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (1571ms, 6,365 traces/s, seed =0xf4f322c1c5f19f61=).
+  - *Lean 4* ([[file:../models/lean/FiberP85LosslessCoverTokenForceDriverProof.lean][FiberP85LosslessCoverTokenForceDriverProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (13 theorems proving lossless =abort_wait= cover return & handoff, =force-cover?= immunity to remote work pre/post-acquire, local-abort re-cover handoff, shutdown non-spuriousness, fused 2-FD 4-state commit/early-rollback/clean-fallback-reset/raced-rollback soundness, and 32-tick zero-syscall steady-state / bounded uncovered poll).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p85_lossless_cover_token_force_driver_pso.c][fiber_p85_lossless_cover_token_force_driver_pso.c]], =--mm pso --unwind 8=): *0 of 14 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT_1..8=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly *6 owned files* modified under =lib/gambit/fiber/= (=atomics.scm= 992 lines, =io/ffi-driver.scm= 620 lines, =io/tcp.scm= 441 lines, =io/park.scm= 979 lines, =io/reactor.scm= 999 lines, =scheduler.scm= 999 lines; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P85_V2 = 21F74678-68A6-364B-BB4F-3A49EF292E5F= vs pinned =UUID_P84_REF = D66C969F-2BE3-353A-BC75-66F2968855A8=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3995/3995*, =p=8= *3997/3997*, =p=12= *5/5 consecutive* (*3996, 3997, 3996, 3997, 3995*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit= *41/41*, =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P85 v2 [21F74678]= vs Pushed =P84 [D66C969F]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P85 v2= vs =P84_REF=, 20 Workloads, Host Loadavg 13.6–18.9)*:
+    - *=ALL(20) = 1.1412x (+14.1%)=*, *=IO(11) = 1.0613x (+6.1%)=*, *=NONIO(9) = 1.2470x=*, *=p99 = 0.8514x (-14.9%)=*.
+    - Key gains: =ht_async_tcp_stream 1.212x (+21.2%, p99 6,842 -> 5,396 us -21.1%)=, =ht_async_tcp_select_mux 1.106x (+10.6%, p50 3,230 -> 2,789 us -13.7%)=, =ht_async_tcp_echo 1.072x (+7.2%)=, =ht_async_pipe_pingpong 1.825x (p99 1,079 -> 291 us -73.0%)=, =ht_async_buf_lines 1.042x=, =ht_async_bidir_copy= tight =N=5= ABBA *1.313x (+31.3%)* (=422.0 -> 553.9 MB/s=).
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P84= vs =P85 v2= vs =Rust Tokio=, Host Loadavg 18.3–19.6)*:
+    - =ht_slo_tcp_rpc_20k=: P85 =19,789 req/s, p50=62 us (16.5x lower than Rust 1,025 us), p99=7,253 us (-13.2% vs P84 8,357 us; beats Rust 7,795 us)=.
+    - =ht_slo_tcp_rpc_50k=: P85 =49,667 req/s, p50=97 us (-73.8% vs P84 370 us; 11.4x lower than Rust 1,106 us), p99=4,479 us (-92.0% vs P84 56,215 us; 1.83x lower than Rust 8,194 us)=.
+    - =ht_slo_tcp_rpc_100k=: P85 =98,564 req/s, p50=722 us (-66.7% vs P84 2,171 us; 2.26x lower than Rust 1,634 us), p99=38,259 us (-38.0% vs P84 61,660 us)=.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 14.8–16.8)*:
+    - *=ALL(18) = 1.2045x=*, *=WINS = 11/18=*, *=IO_WINS = 5/11=* (up from 1/11!), *=NONIO(7) = 1.8699x=*, *=p50 G/R(18) = 0.7326x (-26.7%)=*, *=p99 G/R(18) = 0.9866x (-1.3%)=*.
+    - *5/11 Async I/O H2H Wins*: =ht_async_pipe_pingpong 1.173x (p50 0.81x, p99 0.91x)=, =ht_async_unix_echo 1.153x (p50 0.77x, p99 0.90x)=, =ht_async_tcp_echo 1.130x (p50 0.84x)=, =ht_async_tcp_select_mux 1.021x (p50 0.78x; flipped from 0.514x!)=, =ht_async_udp_echo 1.002x (p50 0.97x, p99 1.00x)=.
+
+
