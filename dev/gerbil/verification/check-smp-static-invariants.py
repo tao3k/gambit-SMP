@@ -2702,6 +2702,45 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/tools/gxtest.ss: [Rule 3cf] missing multiplexed zygote / expand-cache construct `{req}`"
                 )
 
+    # Rule 3cg: enforce Hierarchical Local-Context Bloom Index, Zero-Alloc Inline
+    # 2-Slot Storage, Bare Unwrapped symbol-hash-table Spill, Late-Outer-Mutation
+    # Version Guard, and Wait-Free phi!=0 Boundary Skip
+    # (`local_context_bloom_index_and_inline_storage.qnt`).
+    exp_core_cg = src_root / "gerbil" / "expander" / "core.ss"
+    if exp_core_cg.is_file():
+        ec_txt = strip_scheme_comments(exp_core_cg.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "local-bloom-sig",
+            "&local-context-boundary",
+            "&local-context-root-box",
+            "&local-context-snap-ver",
+            "&local-context-self-bloom",
+            "&local-context-chain-bloom",
+            "&local-context-has-child?",
+            "local-context-get",
+            "local-context-put!",
+            "local-context-spill-to-hash!",
+            "__expander-context-slot-table",
+        ):
+            if req not in ec_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cg] missing local-context Bloom/inline storage construct `{req}`"
+                )
+        # Ensure local-context::init! never re-introduces global gensym contention or eager HashTable alloc
+        m_init = re.search(r"\(defmethod\s+\{:init!\s+local-context\}(.*?)\n\(defstruct\s+binding", ec_txt, re.S)
+        if m_init:
+            init_body = m_init.group(1)
+            if "(gensym " in init_body:
+                errors.append(
+                    "src/gerbil/expander/core.ss: [Rule 3cg] forbidden `(gensym ...)` in `{:init! local-context}` "
+                    "(causes global SMP gensym lock contention on every lexical frame)"
+                )
+            if "make-local-symbolic-hash-table" in init_body:
+                errors.append(
+                    "src/gerbil/expander/core.ss: [Rule 3cg] forbidden eager `make-local-symbolic-hash-table` in "
+                    "`{:init! local-context}` (must stay zero-alloc inline until 3rd distinct symbol key)"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
