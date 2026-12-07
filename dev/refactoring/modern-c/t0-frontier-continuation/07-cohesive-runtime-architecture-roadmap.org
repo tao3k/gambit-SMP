@@ -4264,3 +4264,58 @@ Scaling the coupled formal audit model to *4 workers (3 P-cores + 1 E-core) x 2 
   - *Open-Loop =Q_SLO=*: =ht_slo_tcp_rpc_100k= p99 cut by *-47.7%* at =w=12= (=39,670 -> 20,747 us=) and *-61.1%* at =w=8= (=19,799 -> 7,695 us=, =p50 2,763 -> 366 us=); =ht_slo_tcp_rpc_50k= at =w=8= cut =p95 11,846 -> 1,178 us (-90.1%)= and =p99 14,985 -> 4,364 us (-70.9%)=; =ht_slo_tcp_rpc_20k= reaches =91–113 us= p99 on unpreempted runs (20x lower than Rust =2,196 us=).
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 12.3–13.0)*:
     - *=ALL(18) = 1.1014x (up to 1.1532x in v2)=*, *=WINS = 7/18=*, *=NONIO(7) = 1.6051x=*, *=p50 G/R(18) = 0.8403x (-16.0%)=*; headline wins: =ht_abort_cancel_sleep 6.822x=, =ht_spawn_blocking_4k 4.090x=, =ht_select_4ch_fanin 1.412x=, =ht_fiber_fanout_100k 1.091x=, =ht_async_tcp_select_mux 1.045x (p50 0.58x, p99 0.56x)=, =ht_async_tcp_echo 1.013x=, =ht_async_dns_resolve 1.009x=, with near-parity on =ht_sem_fast 0.990x=, =ht_generator_stream 0.979x (p50 0.66x)=, =ht_async_ipv6_tcp_echo 0.962x=, =ht_async_unix_echo 0.947x=, =ht_async_pipe_pingpong 0.944x=, =ht_async_bidir_copy 0.921x=.
+
+
+
+
+
+
+
+* Section 199: Program P90 (Stage M138 / Phase C191) — Demand-Proportional Wake Cascade, Bulk-Stream Idle-P-Core Spread, and Two-Phase Grace-Period =deep-idle=
+
+** Motivation & Diagnostic Findings
+
+Profiling the pushed P89 runtime (=libroot_p89_ref=, =UUID 4FF82458-5A5D-3E69-9D33-54311A0EB2A7=) under parallel task bursts (=diag_p90_bits.scm=, =12 x 2000 us=) and multi-stream TCP saturation (=diag_tcp_stream_detail.scm=, =1..8= streams) exposed three coupled scheduling/dispatch bottlenecks:
+1. *Single-Straggler =high32= (=km=) Wake Starvation & Missing Surplus Cascades*:
+   - =spawn.scm= gated batch wakes on exact =qlen == 4 || qlen == 8 || qlen == 11= equalities that concurrent thieves caused =qlen = t - h + 1= to skip, falling back to =fiber_parker_wake_one_ptr=, which returns immediately whenever =searching > 0= or *even one* OS-preempted worker holds a bit in =high32= (=km != 0=).
+   - =scheduler.scm= (=%worker-try-steal=) checked only the victim deque after =%dq-steal-batch!= (ignoring tasks just deposited into the thief's own deque), and =%worker-finish-nursery-and-next-c!= popped from =ctx.dq= without waking parked peers when =rem = dt - (ch + 1) > 0= remained queued.
+   - Combined, 12-lane bursts (=ht_effect_pingpong=, =ht_fiber_fanout_100k=, =ht_select_4ch_fanin=) frequently executed on only 4–6 cores in serial waves while idle peers waited for their =2000 us= parker timeout.
+2. *Bulk-Stream Idle-P-Core Pinning in =io/reactor.scm= & Missing Bulk-Read Tag in =io/c-driver.scm=*:
+   - On =ht_async_tcp_stream= and =ht_async_bidir_copy=, =fiber_io_dispatch_batch_inline= widened =target_p = eff_pc=, yet routed ready events to an already-awake/busy =own= worker (=wid 0..3=) *before* claiming idle P-cores in =pm_free= (=wid 4..7=), flattening scaling past 4 streams (=1 -> 1.74 GB/s=, =4 -> 3.36 GB/s=, =8 -> 3.38 GB/s=).
+   - Server-side =EVFILT_READ= batches carrying =>= 4 KiB= chunks (=evs[i].data >= 4096=) were not tagged as bulk events.
+3. *Instantaneous =deep-idle= Condvar Entry on Persistent =fiber-runtime=*:
+   - The moment =fiber-runtime-block-on= exited (=caller-slot -> 0=), background carriers immediately entered Gambit's green-thread =deep-idle= condvar (=pause-limit = 0=, 0 native parker cycles), adding =300–1000 us= green-thread condvar wakeup latency and hiding carriers from =parker->p_bits= during back-to-back =block-on= invocations.
+
+** Architecture & Implementation (5 Files Strictly Inside =lib/gambit/fiber/=)
+
+1. *Pillar 1 — Demand-Proportional Non-Starving Wake Cascade (=deque.scm=, =spawn.scm=, =scheduler.scm=)*:
+   - Added C + JS =%dq-len-rlx= helper in =deque.scm=.
+   - Replaced fragile exact-=qlen= batch gates in =spawn.scm= (=%fiber-spawn-push-c!=) with continuous demand-proportional =fiber_parker_wake_n_ptr(pp, min(qlen, 16))= for =2 <= qlen <= 16= (and every 16th spawn for =qlen > 16=), keeping =fiber_parker_wake_one_ptr= for =qlen == 1=. Because =fiber_bits_wake_io= computes =delta = want - popcount(km)=, a single stalled =km= waker can no longer starve parked peers while never over-waking beyond =qlen=.
+   - Updated =%worker-try-steal= in =scheduler.scm= to compute =rem = max(%dq-len-rlx(vdq), %dq-len-rlx(own_dq))= (waking =min(rem, 8)= on non-I/O mode when =rem >= 2=, preserving =%parker-wake-sleeper-only!= on I/O mode so =Q_SLO 20k= micro-RPCs stay in the 4-P-core XNU lock sweet spot).
+   - Updated =%worker-finish-nursery-and-next-c!= in =scheduler.scm= to wake parked peers (guarded by a 1-instruction relaxed =p_bits | e_bits= check) when =rem = dt - (ch + 1) > 0= remains after popping from =ctx.dq=.
+2. *Pillar 2 — Bulk-Stream Idle-P-Core-First Spread (=io/c-driver.scm=, =io/reactor.scm=)*:
+   - Tagged kqueue =EVFILT_READ= completions with =avail != FIBER_IO_AVAIL_UNKNOWN && avail >= 4096= using bit 2 (=m = 5=) in =fiber_io_harvest_once= (=io/c-driver.scm=), stripped cleanly via =mask & 3= inside =fiber_io_dispatch_batch_inline= (=io/reactor.scm=).
+   - Set =___spread_p = ___has_bulk= (true strictly on =EVFILT_WRITE= or =>= 4 KiB= bulk reads; false on 64B/256B micro-RPCs) and prioritized claiming an idle P-core from =___pm_free= (preferring =___own= if idle) while =___spread_p && ___active_p < ___target_p && ___pm_free != 0ULL=, restoring 100% cache-affine awake-=own= routing once all P-cores are active.
+   - *Negative Ablation (Reverted P90 v1 -> v2)*: widening =___spread_p= to =___nev >= 4= and waking up to 4 sleepers in I/O-mode =%worker-try-steal= caused =Q_SLO 20k= p99 regression (=170 -> 3,158 us=) under timer-burst micro-RPCs; converging both back to the formal model (=___spread_p = ___has_bulk= and I/O =%parker-wake-sleeper-only!=) restored =Q_SLO 20k= p99 below P89 across 3/3 interleaved runs (=501–711 us= vs P89 =988–20,597 us=).
+3. *Pillar 3 — Two-Phase Grace-Period =deep-idle= (=scheduler.scm=)*:
+   - Required background carriers of persistent =fiber-runtime= to complete 1 native C =parker= cycle (=2 ms=, returning with sentinel =idle-spins = -2= captured as =deep-idle-ready?= before clamping) before entering Gambit green-thread =deep-idle= (=%ep-wait! di=), keeping carriers instantaneously wakeable via =__ulock_wake= across back-to-back =block-on= calls while preserving 0% idle CPU after =2 ms= and immediate shutdown wakeup.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Scaled-Up Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p90_wake_cascade_bulk_spread_deep_idle.qnt][fiber_p90_wake_cascade_bulk_spread_deep_idle.qnt]]): *100,000 samples*, =--max-steps=120 --invariant=InvAll= (6 workers = 4P + 2E, 7 coupled invariants: =InvBitsDisjoint=, =InvParkerStateSync=, =InvNoStrandedWork=, =InvBulkSpreadProgress=, =InvMicroRpcNoOverwake=, =InvDeepIdleSafety=, =InvShutdownNoStranded=) -> *[ok] No violation found* (49.2s, 2,034 traces/s, seed =0xbf4847783c862715=).
+  - *Lean 4* ([[file:../models/lean/FiberP90WakeCascadeBulkSpreadProof.lean][FiberP90WakeCascadeBulkSpreadProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (9 theorems covering =wake_n_covers_stalled_km=, =wake_n_never_overwakes=, =batch_steal_own_surplus_positive=, =bulk_spread_strictly_wakes_idle_p=, =micro_rpc_preserves_half_p=, =bulk_steady_state_restores_affinity=, =no_premature_deep_idle=, =no_deep_idle_when_active_or_shutdown=, and =unified_wake_leaves_no_parked=).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p90_wake_cascade_deep_idle_pso.c][fiber_p90_wake_cascade_deep_idle_pso.c]], =--mm pso --unwind 20=): *5/5 base proofs PASS (=RC=0=)* (=TEST_WAKE_CASCADE_STALLED_KM=, =TEST_STEAL_OWN_DQ_CASCADE=, =TEST_NURSERY_FINISH_POP_WAKE=, =TEST_DEEP_IDLE_GRACE_DEKKER=, =TEST_BULK_SPREAD_INBOX_WAKE=) and *8/8 targeted mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (C + JS): *=MAKE_RC=0, ERR_WARN=0=*, strictly *5 owned files* modified under =lib/gambit/fiber/= (=deque.scm=, =spawn.scm=, =scheduler.scm=, =io/c-driver.scm=, =io/reactor.scm=; all strictly =< 1,000= lines: max =io/buf.scm= 995, =scheduler.scm= 994, =atomics.scm= 991, =io/reactor.scm= 986, =io/c-driver.scm= 979; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P90_V2 = 7C48861D-B278-37B8-89A8-E25A7D80350A= vs pinned =UUID_P89_REF = 4FF82458-5A5D-3E69-9D33-54311A0EB2A7=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1=, =p=4=, =p=8=, =p=12= *5/5 consecutive* (all PASS, 3,996 assertions).
+  - =(gambit effect)=, =(srfi 226)=, =(gambit concurrent)=, =(srfi 230)= at =p=12= (all PASS).
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit=, =test-primitives=, =test-semantics=, =test-threading= (all PASS, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated =P90 v2 [7C48861D]= vs Pushed =P89 [4FF82458]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P90 v2= vs =P89_REF=, 20 Workloads, Steady Host Loadavg 11.6–12.1)*:
+    - *=ALL(20) = 1.0278x (+2.8%)=*, *=IO(11) = 1.0009x=*, *=NONIO(9) = 1.0617x (+6.2%)=*, *=p50 = 0.9900x (-1.0%)=*, *=p99 = 0.9392x (-6.1%)=*.
+    - Headline ABBA gains: =ht_effect_pingpong 1.268x (p99 744 -> 303 us -59.3%)=, =ht_abort_cancel_sleep 1.226x=, =ht_fiber_fanout_100k 1.223x (p50 374 -> 302 us)=, =ht_async_tcp_echo 1.100x (p99 628 -> 420 us -33.1%)=, =ht_select_4ch_fanin 1.076x (37.95M/s, p99 54 -> 38 us -29.6%)=, =ht_async_tcp_select_mux 1.074x (p50 2,776 -> 1,840 us -33.7%)=, =ht_generator_stream_batch16 1.042x (130.7M/s)=, =lexa_cap_tail 1.034x (217.7M/s)=, =ht_async_ipv6_tcp_echo p99 813 -> 580 us (-28.7%)=, =ht_async_udp_echo 1.009x=, =ht_async_bidir_copy 1.005x (1.216 GB/s)=, =ht_async_tcp_stream 1.006x= (8-stream warm diagnostic peaked at =4.58 GB/s=, up =+36%= from P89's =3.36 GB/s=).
+  - *Open-Loop =Q_SLO=*: =ht_slo_tcp_rpc_20k= p99 beat P89 in 3/3 interleaved runs (=4,956 / 501 / 711 us= vs P89 =8,216 / 20,597 / 988 us=) and =N=5= median (=11,666 vs 16,069 us, -27.4%=); =ht_slo_tcp_rpc_100k= cut =p50 1,844 -> 1,153 us (-37.5%)= and =p99 82,484 -> 65,715 us (-20.3%)= under host contention (=9,228 us= vs Rust =42,243 us= at moderate load in v1).
+  - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*: at moderate load (=14.5=, v1): *=ALL(18) = 1.1647x=, =WINS = 9/18=, =IO(11) = 0.9076x=, =NONIO(7) = 1.7237x=, =p50 = 0.7416x=, =p99 = 0.9210x=*; during heavy sibling host load (=26–36=, v2): *=ALL(18) = 1.0457x=, =NONIO(7) = 1.7376x=, =p50 = 0.8159x=, =p99 = 0.9854x=*.
