@@ -412,6 +412,7 @@ def run_quint_sim(
     samples: int = 2000,
     steps: int = 160,
     shards: int = 1,
+    main: str | None = None,
 ) -> bool:
     eff_shards = max(1, min(shards, samples)) if samples >= 100000 else 1
 
@@ -431,6 +432,8 @@ def run_quint_sim(
             "--verbosity",
             "1",
         ]
+        if main:
+            cmd.extend(["--main", main])
         if eff_shards > 1:
             cmd.extend(["--seed", str(10007 + shard_idx * 7919)])
         sim_timeout = max(300, (shard_samples * steps) // 10000)
@@ -2662,6 +2665,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Unified defbuild-script Lazy/Witness Spec Cache, Portable .ssxi.ssb v1 & Stage-0 Zygote .ssxi Pre-Warm, Balanced Elastic Floor, & Unified phi=0/phi!=0 Expander MRU
+    udse_qnt = MODELS_DIR / "unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander.qnt"
+    ok &= run_tlc(
+        udse_qnt,
+        "unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander[tlc]",
+        "init",
+        "inv",
+        main="unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            udse_qnt,
+            f"unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander_{m_step}[tlc]",
+            "init",
+            "inv",
+            main="unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3088,6 +3111,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "inv",
         main="portable_ssib_ast_cache_and_unified_expander",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander.qnt",
+        f"unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv",
+        main="unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),

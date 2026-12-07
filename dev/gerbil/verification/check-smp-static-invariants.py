@@ -2523,6 +2523,82 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/build/build-bundle.ss: [Rule 3cc] missing `backfill-compiled-ssib!` for complete build/lib `.ssib` v2 coverage"
             )
 
+    # Rule 3cd: enforce Unified `defbuild-script` Lazy/Witness Spec Cache & Parallel
+    # Spec Branches, Portable Binary `.ssxi.ssb` v1 & Stage-0 Zygote External `.ssxi`
+    # Pre-Warm, Balanced Work-Conserving Stage-0 Elastic Floor with CV Wakeup, and
+    # Unified `phi=0`/`phi!=0` Expander MRU + Open-`.ss` Fast Path
+    # (`unified_defbuild_spec_cache_stage0_ssxib_and_fast_expander.qnt`).
+    bs_ss_cd = src_root / "std" / "build-script.ss"
+    opt_ss_cd = src_root / "gerbil" / "compiler" / "optimize.ss"
+    drv_ss_cd = src_root / "gerbil" / "compiler" / "driver.ss"
+    s0w_ss_cd = src_root / "std" / "make" / "build" / "stage0-worker.ss"
+    dep_ss_cd = src_root / "std" / "make" / "build" / "deps.ss"
+    wrk_ss_cd = src_root / "std" / "make" / "build" / "worker.ss"
+    cor_ss_cd = src_root / "gerbil" / "expander" / "core.ss"
+    snp_ss_cd = src_root / "std" / "make" / "cas" / "snapshot.ss"
+    bbl_ss_cd = src_root / "build" / "build-bundle.ss"
+    if bs_ss_cd.is_file():
+        bs_txt = strip_scheme_comments(bs_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("resolve-cached-build-spec", "gerbil-spec-cache-v1", "bs-eval-spec-branches", "parallel-spec:", "(lambda () build-spec)"):
+            if req not in bs_txt:
+                errors.append(
+                    f"src/std/build-script.ss: [Rule 3cd] missing lazy/witness spec cache or parallel-spec construct `{req}`"
+                )
+    if opt_ss_cd.is_file():
+        op_txt = strip_scheme_comments(opt_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("optimizer-try-read-binary-ssxi", "gerbil-ssxib-v1", "core-file-content-fingerprint", "optimizer-ssxib-stats"):
+            if req not in op_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize.ss: [Rule 3cd] missing portable .ssxi.ssb v1 reader construct `{req}`"
+                )
+    if drv_ss_cd.is_file():
+        dr_txt = strip_scheme_comments(drv_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("emit-compiled-ssxib!", "gerbil-ssxib-v1", "(record-compilation-file! ssxib-path)"):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cd] missing portable .ssxi.ssb v1 emitter construct `{req}`"
+                )
+    if s0w_ss_cd.is_file():
+        sw_txt = strip_scheme_comments(s0w_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gxc#optimizer-load-ssxi-deps", "gxc#optimizer-load-ssxi"):
+            if req not in sw_txt:
+                errors.append(
+                    f"src/std/make/build/stage0-worker.ss: [Rule 3cd] missing Stage-0 Zygote external .ssxi pre-warm `{req}`"
+                )
+    if dep_ss_cd.is_file():
+        dp_txt = strip_scheme_comments(dep_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("stage0-elastic-floor", "stage0-busy-cv"):
+            if req not in dp_txt:
+                errors.append(
+                    f"src/std/make/build/deps.ss: [Rule 3cd] missing balanced Stage-0 elastic floor / CV construct `{req}`"
+                )
+    if wrk_ss_cd.is_file():
+        wk_txt = strip_scheme_comments(wrk_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("BuildState-stage0-elastic-floor", "BuildState-stage0-busy-cv", "condition-variable-broadcast!"):
+            if req not in wk_txt:
+                errors.append(
+                    f"src/std/make/build/worker.ss: [Rule 3cd] missing balanced Stage-0 elastic slot / CV wakeup construct `{req}`"
+                )
+    if cor_ss_cd.is_file():
+        cr_txt = strip_scheme_comments(cor_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        for req in ("core-source-module-context?", "core-context-resolve-at/cache", "core-expander-mru-promote-frozen!"):
+            if req not in cr_txt:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cd] missing unified phi=0/phi!=0 MRU or open-.ss fast-path construct `{req}`"
+                )
+    if snp_ss_cd.is_file():
+        sp_txt = strip_scheme_comments(snp_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        if '".ssxi.ssb"' not in sp_txt:
+            errors.append(
+                'src/std/make/cas/snapshot.ss: [Rule 3cd] missing ".ssxi.ssb" in `snap-baseline-file-relevant?`'
+            )
+    if bbl_ss_cd.is_file():
+        bb_txt = strip_scheme_comments(bbl_ss_cd.read_text(encoding="utf-8", errors="replace"))
+        if "emit-compiled-ssxib!" not in bb_txt:
+            errors.append(
+                "src/build/build-bundle.ss: [Rule 3cd] missing `emit-compiled-ssxib!` backfill for build/lib `.ssxi.ssb` coverage"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
