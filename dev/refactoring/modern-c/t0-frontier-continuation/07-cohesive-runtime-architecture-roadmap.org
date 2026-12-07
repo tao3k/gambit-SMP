@@ -3996,3 +3996,51 @@ P83 v1 triggered unconditional =fiber_io_ensure_all_shards_covered= on every =wo
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1174x (+11.7% overall vs Rust Tokio!)=*, *=WINS = 9/18=*, *=NONIO(7) = 1.6438x=*, *=p50 G/R(18) = 0.7857x (-21.4%)=*, *=p99 G/R(18) = 0.8926x (-10.7% overall P99 vs Rust Tokio — first sub-0.90x P99 record!)=*.
     - Individual wins vs Rust Tokio: =ht_abort_cancel_sleep 6.972x=, =ht_spawn_blocking_4k 4.146x=, =ht_select_4ch_fanin 1.545x (p99 0.28x)=, =ht_fiber_fanout_100k 1.202x=, =ht_async_unix_echo 1.118x (p99 0.94x)=, =ht_generator_stream 1.091x (p99 0.84x)=, =ht_async_tcp_echo 1.079x (p50 0.87x)=, =ht_async_pipe_pingpong 1.040x (p99 0.99x)=, =ht_async_tcp_select_mux 1.020x (p50 0.40x, p99 0.41x)=.
+
+* Section 193: Program P84 (Stage M132 / Phase C185) — Zero-Cons Intrusive Timer Wheel, Generational Nursery Sleep-Node Pool, Tail-Call Continuation Park & Inlined ASCII Line Reader
+
+** Architecture & Root-Cause Attribution
+
+Per-RPC stop-the-world GC pause attribution and 12-worker allocation decomposition against pushed Program P83 (=0efd192098=) revealed why =ht_slo_tcp_rpc_50k/100k= still experienced multi-millisecond P99 tail spikes despite sub-100us median RPC RTT:
+1. *STW GC Pause Attribution*:
+   - Instrumenting every =ht_slo_tcp_rpc_100k= RPC exceeding =1,500 us= showed *63/64* spikes coincided directly with =dgc = 1= (stop-the-world GC pausing all 32 open-loop connections simultaneously for =2.2–3.9 ms=).
+   - Decomposing 12-worker allocation across zero-allocation workloads showed =w12_32f_yield_320k= allocated only =23–69 B/op= (=0= GCs), whereas =w12_32f_sleep_48k= allocated =942–1,110 B/sleep= (=43–51 MB=, =3–4= STW GCs) and =w12_32c_tcp_48k= allocated =947–1,126 B/RPC= (=43–52 MB=, =1–2= STW GCs).
+2. *Owned =lib/gambit/fiber/= Allocation & Continuation-Frame Root Causes (Addressed in P84)*:
+   - *Zero-Cons Intrusive Timer Wheel & Nursery Sleep-Node Pool* (=timer.scm=, =context.scm=, =scheduler.scm=, =_internal-core#.scm=):
+     - Upgraded timer nodes to a 6-slot vector =#(dl-us kind state payload tw next)= where slot 5 (=next=) serves as a disjoint-lifetime intrusive singly-linked list across =tw.inbox= (under =in-lock=), cleared on heap ingest, and reused for the drainer's private =to-fire= list — eliminating per-sleep =cell = (cons node '())=, per-expiry =to-fire= consing, and per-drain =(cons to-fire had-work?)= (recording =tw.had-work?= directly in slot 11 of =%timer-wheel=).
+     - Added a per-carrier nursery-resident =sleep-pool= (=ctx.sleep-pool=, =ctx.sleep-pool-len=) gated strictly by =FIBER_FK_PTR_IN_NURSERY= (zero mature->young GC retention; non-sleep cancellable timeout nodes never enter the pool), plus pre-capture =ctx.fk-pool= refill in =fiber-sleep!= matching =%io-wait-fd-edge!=.
+   - *Tail-Call Continuation Capture on =fiber-sleep!= & Untimed =%io-wait-fd-edge!=* (=timer.scm=, =io/park.scm=):
+     - Removed the trailing =#!void= in =fiber-sleep!= and the redundant =(eq? (##continuation-capture ...) #t)= wrapper in untimed =%io-wait-fd-edge!= (all untimed edge-park wake paths already return strict boolean =#t | #f= and sleep wakes return =#!void=), eliminating one full continuation frame per sleep and per untimed I/O park.
+   - *Inlined Pure-ASCII Line-Slice Conversion* (=io/buf.scm=, =_internal-io#.scm=):
+     - Added same-unit =%fbr-line-slice->string= right beside =fiber-buf-read-line!= so Gambit's =(inlining-limit 400)= inlines the 8-byte SWAR pure-ASCII copy directly into buffered and refilled line reads while preserving full =%io-c-u8-slice->string= UTF-8 fallback on any byte =>= 128=.
+   - *Ablation Discipline (P84 v1/v2 -> v3)*:
+     - Prototype v1 tested pre-publish cross-worker peer inbox/deque stealing inside inline park (=fiber_try_claim_peer_fk=); =N=2= ABBA immediately proved it degraded core affinity on =ht_async_tcp_echo= (=0.893x=) and =ht_slo_tcp_rpc_100k= (=gcs 6 -> 9=). Prototype v2 tested duplicated C blocks in =io/stream.scm= and =semaphore.scm=; tight =N=5= ABBA proved code-size bloat regressed =ht_sem_fast= (=0.900x=). All three were cleanly reverted in P84 v3, retaining strictly the zero-regression, affinity-preserving wins.
+3. *Strategic Finding for Next Program (P85, Core Runtime Scope)*:
+   - Even after P84 v3 slashes =w12_32f_sleep_48k= by =-19.8%= (=942 -> 755 B/sleep=) and =w12_32c_tcp_48k= by =-10.4%= (=1,126 -> 1,010 B/RPC=), exact =stack_break= profiling confirmed the remaining =~350 B/switch= stems from =lib/_mem/continuation-roots.inc= =Fast Path B= (which only resets =stack_break= to =top_break= when =claim->raw_live_spans == 1=, causing >=2 co-resident fibers on a worker to inchworm downward through =stack_msection=). Addressing that requires explicit user authorization outside =lib/gambit/fiber/=.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p84_intrusive_timer_tail_park_smp.qnt][fiber_p84_intrusive_timer_tail_park_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (735ms, 13,605 traces/s, seed =0x1ea9cecb612fa5c3=).
+  - *Lean 4* ([[file:../models/lean/FiberP84IntrusiveTimerTailParkProof.lean][FiberP84IntrusiveTimerTailParkProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (12 theorems proving slot-5 intrusive link disjointness, generational nursery sleep-pool fence across GC epochs, non-recycling of cancellable timeout nodes, single-fire mutual exclusion, zero-cons =tw.had-work?= exactness, =fk-pool= pre-refill non-emptiness/freshness, tail-call boolean/void return domain identity, and pure-ASCII SWAR soundness).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p84_intrusive_timer_tail_park_pso.c][fiber_p84_intrusive_timer_tail_park_pso.c]], =--mm pso --unwind 8=): *0 of 10 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT=1..8=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly *7 owned files* modified under =lib/gambit/fiber/= (=_internal-core#.scm= 476 lines, =_internal-io#.scm= 427 lines, =context.scm= 758 lines, =scheduler.scm= 993 lines, =timer.scm= 991 lines, =io/park.scm= 983 lines, =io/buf.scm= 993 lines; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P84_V3 = D66C969F-2BE3-353A-BC75-66F2968855A8= vs pinned =UUID_P83_REF = F1FA20C2-0C35-351B-BFB3-017BEF2AC095=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3997/3997*, =p=8= *3996/3996*, =p=12= *5/5 consecutive* (*3993, 3997, 3997, 3996, 3996*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15*, =test-native-gambit= *41/41* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P84 v3 [D66C969F]= vs Pushed =P83 [F1FA20C2]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Direct 12-Worker Allocation Microbench*:
+    - =w12_32f_sleep_48k=: =43.13 MB (942.1 B/sleep) -> 34.58 MB (755.3 B/sleep)= (*-19.8%, -186.8 B/sleep*).
+    - =w12_32c_tcp_48k=: =51.56 MB (1,126.2 B/RPC) -> 46.22 MB (1,009.7 B/RPC)= (*-10.4%, -116.6 B/RPC*).
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P83= vs =P84 v3= vs =Rust Tokio=, Host Loadavg 7.1–7.6)*:
+    - =ht_slo_tcp_rpc_20k=: P84 =19,873 req/s, p50=38 us (25.3x lower than Rust 960 us), p99=92 us (-6.1% vs P83 98 us; 24.2x lower than Rust 2,225 us)=.
+    - =ht_slo_tcp_rpc_50k=: P84 =49,819 req/s, p50=58 us (15.4x lower than Rust 895 us), p99=264 us (-64.0% vs P83 734 us; 7.43x lower than Rust 1,961 us)=.
+    - =ht_slo_tcp_rpc_100k=: P84 =99,410 req/s, p50=134 us (-8.8% vs P83 147 us; 6.40x lower than Rust 857 us), p99=10,087 us= (and in tight =N=5= interleaved ABBA: =p50 290 -> 272 us=, *=p99 17,763 -> 11,278 us (-36.5%)=*, *=gcs 10 -> 8 (-20%)=*).
+  - *Full =N=4= Interleaved ABBA (=P84 v3= vs =P83_REF=, 20 Workloads, Host Loadavg 8.7–10.6) & Tight =N=5= Verification*:
+    - Key gains: =ht_fiber_fanout_100k 1.110x (+11.0%, p50 -19.1%, p99 -19.0%; N=5 1.114x)=, =ht_select_4ch_fanin 1.090x (41.45M)=, =ht_abort_cancel_sleep 1.045x (382.8k; 9.205x Rust Tokio in H2H)=, =ht_async_tcp_echo 1.027x (1.159x Rust Tokio in H2H)=, =ht_async_tcp_stream 1.021x=, =ht_async_tcp_select_mux 1.017x (p50 -8.1%, p99 -5.2%)=, =ht_async_buf_lines N=5 140,403 ops/s (1.016x, p99 187 -> 181 us)=, =ht_sem_fast 1.009x (p99 1,031 -> 641 us; N=5 243.9M)=, =ht_effect_pingpong N=5 0.996x (16.06M)=, =ht_async_bidir_copy N=5 1.002x= (zero regressions).
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 7.3–11.1)*:
+    - *=NONIO(7) = 1.4262x=*, *=p50 G/R(18) = 0.8035x (-19.6%)=*, headline wins: =ht_abort_cancel_sleep 9.205x (p50 0.10x, p99 0.06x)=, =ht_spawn_blocking_4k 3.599x (p50 0.15x, p99 0.44x)=, =ht_async_tcp_echo 1.159x (p50 0.77x)=, =ht_select_4ch_fanin 1.105x (p50 0.43x, p99 0.61x)=.
+
