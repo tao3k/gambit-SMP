@@ -2599,6 +2599,70 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/build/build-bundle.ss: [Rule 3cd] missing `emit-compiled-ssxib!` backfill for build/lib `.ssxi.ssb` coverage"
             )
 
+    # Rule 3ce: enforce Zero-C Pure-Scheme Dev/Check Fast-Build Tier fail-closed
+    # FFI/release guards, stale native object/bundle cleanup, cross-tier CAS
+    # isolation, and Zero-Allocation Mark-Invariant Datum & Peeled-Spine Syntax
+    # Algebra (`zero_c_dev_tier_and_zero_alloc_stx_expander.qnt`).
+    cbase_ss_ce = src_root / "gerbil" / "compiler" / "base.ss"
+    comp_ss_ce = src_root / "gerbil" / "compiler" / "compile.ss"
+    cdrv_ss_ce = src_root / "gerbil" / "compiler" / "driver.ss"
+    set_ss_ce = src_root / "std" / "make" / "build" / "settings.ss"
+    fp_ss_ce = src_root / "std" / "make" / "build" / "fastpath.ss"
+    bnd_ss_ce = src_root / "std" / "make" / "build" / "bundle.ss"
+    cg_ss_ce = src_root / "std" / "make" / "compiler-graph.ss"
+    stx_ss_ce = src_root / "gerbil" / "expander" / "stx.ss"
+    if cbase_ss_ce.is_file():
+        cb_txt = strip_scheme_comments(cbase_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "current-compile-fast-runtime" not in cb_txt:
+            errors.append(
+                "src/gerbil/compiler/base.ss: [Rule 3ce] missing `current-compile-fast-runtime` parameter"
+            )
+    if comp_ss_ce.is_file():
+        cp_txt = strip_scheme_comments(comp_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "apply-find-foreign-code" not in cp_txt:
+            errors.append(
+                "src/gerbil/compiler/compile.ss: [Rule 3ce] missing AST FFI classifier `apply-find-foreign-code`"
+            )
+    if cdrv_ss_ce.is_file():
+        dr_txt = strip_scheme_comments(cdrv_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gsc-resolve-fast-runtime-flag", "gsc-skip-runtime-native?", "scm-code-has-foreign?", "scm-file-has-foreign-forms?", "cleanup-stale-native-artifacts!"):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3ce] missing Zero-C fail-closed construct `{req}`"
+                )
+    if set_ss_ce.is_file():
+        st_txt = strip_scheme_comments(set_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "settings-fast-runtime" not in st_txt:
+            errors.append(
+                "src/std/make/build/settings.ss: [Rule 3ce] missing `settings-fast-runtime` field"
+            )
+    if fp_ss_ce.is_file():
+        fp_txt = strip_scheme_comments(fp_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        for req in ("gsc-skip-runtime-native?", "runtime-phase-ready?", "scm-file-has-foreign-forms?"):
+            if req not in fp_txt:
+                errors.append(
+                    f"src/std/make/build/fastpath.ss: [Rule 3ce] missing Dev<->Native freshness construct `{req}`"
+                )
+    if bnd_ss_ce.is_file():
+        bn_txt = strip_scheme_comments(bnd_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "(and (null? compiled-entries) (gsc-skip-runtime-native?))" not in bn_txt:
+            errors.append(
+                "src/std/make/build/bundle.ss: [Rule 3ce] missing stale-bundle unlink guard for 0-object Zero-C builds"
+            )
+    if cg_ss_ce.is_file():
+        cg_txt = strip_scheme_comments(cg_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "CompilerGraph-fast-runtime?" not in cg_txt:
+            errors.append(
+                "src/std/make/compiler-graph.ss: [Rule 3ce] missing cross-tier `CompilerGraph-fast-runtime?` isolation"
+            )
+    if stx_ss_ce.is_file():
+        sx_txt = strip_scheme_comments(stx_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        for req in ("stx-mark-invariant-datum?", "stx-pair-cdr"):
+            if req not in sx_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3ce] missing zero-alloc syntax algebra construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
