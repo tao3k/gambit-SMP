@@ -3949,3 +3949,50 @@ An initial P82 v1 experiment raised =io/reactor.scm='s P-core routing cap above 
     - =ht_slo_tcp_rpc_100k=: P82 =99,190 req/s, p50=323 us (-14.1% vs P81 376 us, 2.85x lower than Rust 922 us), p99=10,381 us (-2.4% vs P81 10,637 us)=.
   - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads, Host Loadavg 33–35)*:
     - *=NONIO(7) = 1.2927x=*, *=p50 G/R(18) = 0.8049x (-19.5%)=*, *5/18 throughput wins under heavy host contention* (=ht_abort_cancel_sleep 3.846x [p99 0.10x]=, =ht_spawn_blocking_4k 2.838x [p50 0.25x, p99 0.48x]=, =ht_select_4ch_fanin 1.279x [p50 0.40x]=, =ht_fiber_fanout_100k 1.139x [p50 0.47x]=, =ht_async_dns_resolve 1.137x [p99 0.79x]=).
+
+* Section 192: Program P83 (Stage M131 / Phase C184) — Dedicated Per-Shard Driver-Coverage Token Protocol & Full-Chunk Streaming Read-Credit Preservation
+
+** Architecture & Root-Cause Attribution
+
+Quantitative per-stream gap tracing and open-loop decile profiling against pushed Program P82 (=e201e68325=) exposed two compounding bottlenecks behind our remaining multi-millisecond P99 tail cliffs (=ht_slo_tcp_rpc_20k/50k/100k=, =ht_async_tcp_fanout_128=, =ht_async_buf_lines=) and bulk streaming gap (=ht_async_tcp_stream=, =ht_async_bidir_copy=):
+1. *Uncovered-Shard =2,000 us= Starvation Under Inbox-Routed =km= Wakes & 2-Shard Handover*:
+   - When =fiber_io_dispatch_batch_inline= routed woken fibers into idle workers' inboxes via =fiber_parker_wake_mask=, those workers transitioned from =p_bits= low32 (=pm=) to high32 (=km=). Immediately afterward, =%io-driver-dispatch-fast-c!= called =fiber_parker_wake_sleepers_io(pp, surplus, uncov)= where =fiber_bits_wake_io= capped =want = min(k + uncov, surplus + uncov + 1)=; with =k >= 2= inbox-bound workers already in =km=, =delta = want - k = 0= suppressed waking a driver for the uncovered shard. Likewise, =fiber_io_ensure_shard_covered= skipped coverage whenever =(pb >> 32) != 0=, and =fiber_io_reactor_wait_owned= entered blocking =kevent(2000us)= on shard =si= without checking whether sibling shard =1 - si= remained uncovered. Any shard left without a driver stalled every parked FD on that shard for a full =2,000 us= =ulock_wait= timeout.
+   - *Solution (Dedicated Per-Shard =cover_waking= Token + Dekker Non-Leakage)*:
+     - Each =fiber_io_shard_t= carries a cache-line-colocated =cover_waking= token (=0= idle, =1= claiming, =wid + 2= dedicated cover sleeper) alongside =driver_locked=.
+     - =fiber_bits_claim_one_direct= moves one parked worker =pm -> km= independently of unrelated inbox =km= bits while =cover_waking= CAS (=0 -> 1=) caps wakes strictly to at most 1 per uncovered shard (zero thundering herd).
+     - Classic 2-variable =SEQ_CST= Dekker pairing between =fiber_io_ensure_shard_covered= (store =cover_waking = wid + 2= -> check =km=) and =fiber_parker_leave_wait_ptr= (clear =pm | km= -> scan/CAS =cover_waking == wid + 2 -> 0=) guarantees zero leaked tokens on concurrent timeout/=abort_wait=, and routes a woken cover sleeper directly into =%io-park-and-poll-driver!= ahead of work-stealing.
+     - =fiber_io_reactor_wait_owned= ensures all sibling shards =j != shard_idx= are covered prior to entering blocking =kevent=.
+     - =fiber_tick_needs_sched= (=context.scm=) and =scheduler.scm= poll genuinely uncovered shards (=driver_locked == 0 && nowait_locked == 0=) every 32 ticks across all shards (2x faster than P82's 64-tick single-shard poll, zero overhead when shards are covered).
+     - =fiber_io_dispatch_batch_inline= clamps =eff_pc = min(nw, pc)= for accurate =active_p= accounting when =w < pcores=.
+2. *Full-Chunk Streaming Read-Credit Preservation (=fiber_io_st_consume_read=)*:
+   - On bulk streaming reads (=req_len >= 4096=, e.g., 16 KiB chunks in =ht_async_tcp_stream= and =ht_async_bidir_copy=), when =read(2)= fills the entire caller buffer (=n >= req_len=) and exhausts an earlier =kevent= =evs[i].data= snapshot (=n >= av=), clearing =r_ready = 0= prematurely forced a spurious park + =kqueue= round-trip even when additional bytes had already arrived in =SO_RCVBUF=.
+   - Passing =req_len= into =fiber_io_st_consume_read(st, seen_gen, n, req_len)= preserves =r_ready = 1= while widening =avail= to =FIBER_IO_AVAIL_UNKNOWN= exclusively on full bulk reads (=req_len >= 4096 && n >= req_len=), while keeping 100% of P81/P82's exact zero-=EAGAIN= byte-credit clearing on all small RPCs (=req_len < 4096=) and short reads (=n < req_len=, e.g. =ht_async_buf_lines= 64B into 8192B).
+
+** Empirical Refinement (P83 v1 vs P83 v2)
+
+P83 v1 triggered unconditional =fiber_io_ensure_all_shards_covered= on every =woken >= 1= harvest and polled uncovered shards every 16 ticks, which delivered =+21%–+42%= on =ht_async_tcp_stream=, =ht_async_tcp_fanout_128=, =ht_async_pipe_pingpong=, and =ht_async_tcp_select_mux= but woke extra P-cores above =half_p = 4= on single-event =ht_slo_tcp_rpc_20k= harvests. P83 v2 gates single-event (=woken == 1 && nev < 2=) driver-cover claims on =active_p < half_p= and sets the uncovered-shard in-band poll cadence to 32 ticks, eliminating XNU over-waking and turning all three open-loop =Q_SLO= tiers into massive wins.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (1-to-1 Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p83_shard_cover_stream_credit_smp.qnt][fiber_p83_shard_cover_stream_credit_smp.qnt]]): *10,000 samples*, =--max-steps=30 --invariant=inv_all= -> *[ok] No violation found* (996ms, 10,040 traces/s, seed =0x452b873174cd63c4=).
+  - *Lean 4* ([[file:../models/lean/FiberP83ShardCoverStreamCreditProof.lean][FiberP83ShardCoverStreamCreditProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (15 theorems proving Dekker token non-leakage on both interleavings, unrelated-worker non-interference, acquire token clearing, single-wake thundering-herd cap, immunity to inbox =km=, full-bulk read-credit widening to =UNKNOWN=, small-RPC & short-read exact =r_ready= clearing, partial subtraction, and stale-generation immutability).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p83_shard_cover_stream_credit_pso.c][fiber_p83_shard_cover_stream_credit_pso.c]], =--mm pso --unwind 8=): *0 of 14 assertion failures* (=VERIFICATION SUCCESSFUL=, =RC=0=), *8/8 targeted mutants killed* (=MUTANT=1..8=, all =RC=10=).
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules=: *=BUILD_RC=0, ERR_WARN=0=*, strictly owned files under =lib/gambit/fiber/= (=FILES_OVER_1000=0=, =SCM_HITS=0=; max modified files: =io/reactor.scm= 996 lines, =atomics.scm= 993 lines, =scheduler.scm= 993 lines, =io/c-driver.scm= 974 lines).
+  - Distinct =UUID_P83_V2 = F1FA20C2-0C35-351B-BFB3-017BEF2AC095= vs pinned =UUID_P82_REF = 5499C35A-FACE-3394-9C2E-342F457E7C05=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1= *3997/3997*, =p=4= *3992/3992*, =p=8= *3995/3995*, =p=12= *5/5 consecutive* (*3996, 3997, 3995, 3995, 3997*).
+  - =(gambit effect)= *718/718*, =(srfi 226)= *508/508*, =(gambit concurrent)= *79/79*, =(srfi 230)= *121/121*.
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-primitives= *49/49*, =test-semantics= *16/16*, =test-threading= *15/15*, =test-native-gambit= *41/41* (*121/121, 0 failed*).
+- *Gate G6 (UUID-Isolated =P83 v2 [F1FA20C2]= vs Pushed =P82 [5499C35A]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Full =N=4= Interleaved ABBA (=P83 v2= vs =P82_REF=, 20 Workloads)*:
+    - *=ALL(20) = 1.0808x (+8.1%)=*, *=IO(11) = 1.1620x (+16.2%)=*, *=p99(20) = 0.8479x (-15.2% global P99 reduction!)=*.
+    - Headline I/O wins: =ht_async_bidir_copy 2.522x (+152.2%, p99 8,774 -> 3,870 us [-55.9%])=, =ht_async_tcp_stream 1.798x (+79.8%)=, =ht_async_tcp_fanout_128 1.303x (+30.3%, p99 18,361 -> 6,168 us [-66.4%])=, =ht_async_buf_lines 1.264x (+26.4%, p99 688 -> 590 us [-14.2%])=, =ht_async_tcp_echo 1.174x (+17.4%, p99 -26.9%)=, =ht_async_unix_echo 1.152x (+15.2%, p99 -40.9%)=, =ht_async_udp_echo 1.126x (+12.6%, p99 -35.6%)=, =ht_async_ipv6_tcp_echo 1.098x (+9.8%, p99 -29.1%)=, =ht_select_4ch_fanin 1.959x (+95.9%, p99 -55.3%)=.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved =P82= vs =P83 v2= vs =Rust Tokio=)*:
+    - =ht_slo_tcp_rpc_20k=: P83 =19,891 req/s, p50=43 us (22.3x lower than Rust 957 us), p99=263 us (-91.3% vs P82 3,009 us; 8.2x lower than Rust 2,160 us)=.
+    - =ht_slo_tcp_rpc_50k=: P83 =49,762 req/s, p50=72 us (-32.7% vs P82 107 us; 11.9x lower than Rust 855 us), p99=1,187 us (-94.9% vs P82 23,195 us; 2.49x lower than Rust 2,954 us)=.
+    - =ht_slo_tcp_rpc_100k=: P83 =98,901 req/s, p50=286 us (-43.9% vs P82 510 us; 2.86x lower than Rust 819 us), p99=12,510 us (-34.8% vs P82 19,200 us)=.
+  - *Head-to-Head Interleaved vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1174x (+11.7% overall vs Rust Tokio!)=*, *=WINS = 9/18=*, *=NONIO(7) = 1.6438x=*, *=p50 G/R(18) = 0.7857x (-21.4%)=*, *=p99 G/R(18) = 0.8926x (-10.7% overall P99 vs Rust Tokio — first sub-0.90x P99 record!)=*.
+    - Individual wins vs Rust Tokio: =ht_abort_cancel_sleep 6.972x=, =ht_spawn_blocking_4k 4.146x=, =ht_select_4ch_fanin 1.545x (p99 0.28x)=, =ht_fiber_fanout_100k 1.202x=, =ht_async_unix_echo 1.118x (p99 0.94x)=, =ht_generator_stream 1.091x (p99 0.84x)=, =ht_async_tcp_echo 1.079x (p50 0.87x)=, =ht_async_pipe_pingpong 1.040x (p99 0.99x)=, =ht_async_tcp_select_mux 1.020x (p50 0.40x, p99 0.41x)=.
