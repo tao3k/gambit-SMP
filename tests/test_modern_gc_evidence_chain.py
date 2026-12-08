@@ -1727,9 +1727,12 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, gvm_ops_h)
         for sym in (
             "ct_fixnum_fill_nonnursery",
-            "___atomic_word_store(bp, ___FIX(b), 4)",
         ):
             self.assertIn(sym, conc_src)
+        self.assertTrue(
+            "___atomic_word_store(bp, ___FIX(b), 4)" in conc_src
+            or "___atomic_word_store(bp, b_raw, 4)" in conc_src
+        )
         self.assertTrue(
             "lfq_deq_await_slot_slow" in conc_src
             or (
@@ -1821,6 +1824,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or ("___conc_ws_steal_retry_depth_ok(" in conc_src and "(pt - t) > 1" in conc_src)
             or ("___conc_ws_steal_retry_depth_tiered(" in conc_src and "___conc_ws_steal_retry_continue(" in conc_src)
             or ("___conc_ws_steal_retry_depth_tiered(" in conc_src and "___conc_ws_steal_retry_raw_continue(" in conc_src)
+            or ("___conc_ws_steal_raw_retry_single(" in conc_src and "___conc_ws_steal_retry_raw_continue(" in conc_src)
         )
         for sym in (
             "if (htyp == ___PERM)\n    return;",
@@ -2713,6 +2717,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or "___conc_lfq_enq_ticket_is_seal_edge(" in conc_scm_src
             or "___conc_lfq_enq_ticket_raw_seal_edge(" in conc_scm_src
             or "___conc_lfq_enq_closed_ticket_is_first(" in conc_scm_src
+            or "___conc_lfq_enq_closed_ticket_is_first_raw(" in conc_scm_src
         )
         self.assertTrue(
             "if (t0_raw >= ___FIX(448))" in conc_scm_src
@@ -3227,7 +3232,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         progress = (ROOT / "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org").read_text()
 
         conc_hdr_src = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
-        num_bitwise_src = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text()
+        num_bitwise_dir = ROOT / "vendor/gambit/lib/_num/bitwise"
+        num_bitwise_src = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(num_bitwise_dir.glob("*.scm")))
+            if num_bitwise_dir.is_dir() else ""
+        )
         num_str_src = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
         num_cdecls_src = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
         actlog_orch = (ROOT / "vendor/gambit/lib/actlog.c").read_text()
@@ -3660,6 +3669,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or "___conc_ws_steal_retry_eligible(prev_t, t_raw, b_raw, ___FIX(1))" in conc_scm_src
             or "___conc_ws_steal_retry_depth_ok(" in conc_scm_src
             or "___conc_ws_steal_retry_depth_tiered(" in conc_scm_src
+            or "___conc_ws_steal_raw_retry_single(" in conc_scm_src
         )
         for api in (
             "make-work-parker",
@@ -3930,7 +3940,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         conc_hdr = (ROOT / "vendor/gambit/lib/conc_primitives.h").read_text()
         conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
         rbtree_scm = (ROOT / "vendor/gambit/lib/_thread/hdr-smp-queues.scm").read_text()
-        bitwise_scm = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text()
+        bitwise_dir = ROOT / "vendor/gambit/lib/_num/bitwise"
+        bitwise_scm = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text() + (
+            "".join(p.read_text() for p in sorted(bitwise_dir.glob("*.scm")))
+            if bitwise_dir.is_dir() else ""
+        )
         front_orch = (ROOT / "vendor/gambit/gsc/_front.scm").read_text()
         gsc_mk = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
 
@@ -6193,6 +6207,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or "___conc_yield_adapt_threshold_fast_recover(" in thr_ops
             or "___conc_yield_adapt_threshold_calm512(" in thr_ops
             or "___conc_yield_adapt_threshold_calm512_hyst(" in thr_ops
+            or "___conc_yield_adapt_threshold_calm512_hyst2(" in thr_ops
         )
 
         self.assertIn("T_UNIV_2_SOURCES =", gsc_mk)
@@ -7787,12 +7802,14 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or "___conc_lfq_enq_ticket_is_seal_edge(" in conc_scm
             or "___conc_lfq_enq_ticket_raw_seal_edge(" in conc_scm
             or "___conc_lfq_enq_open_ticket_is_last(" in conc_scm
+            or "___conc_lfq_enq_open_ticket_is_last_raw(" in conc_scm
         )
         self.assertTrue(
             "if (t == 448)" in conc_scm
             or "___conc_lfq_enq_ticket_is_seal_edge(" in conc_scm
             or "___conc_lfq_enq_ticket_raw_seal_edge(" in conc_scm
             or "___conc_lfq_enq_closed_ticket_is_first(" in conc_scm
+            or "___conc_lfq_enq_closed_ticket_is_first_raw(" in conc_scm
         )
 
         for rel_frag in (
@@ -8468,6 +8485,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             "___conc_ws_steal_retry_depth_ok(" in conc_scm
             or "___conc_ws_steal_retry_depth_tiered(" in conc_scm
+            or "___conc_ws_steal_raw_retry_single(" in conc_scm
         )
 
         # Formal verification: Lean 4 #57 (24/24 theorems, 0 sorry) & CBMC #69 (12/12 + 6/6)
@@ -8890,7 +8908,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             or "___conc_ws_steal_retry_spins_unified(" in conc_scm
             or "___conc_ws_steal_retry_spins_premax(" in conc_scm
         )
-        self.assertIn("___conc_ws_steal_retry_depth_tiered(", conc_scm)
+        self.assertTrue(
+            "___conc_ws_steal_retry_depth_tiered(" in conc_scm
+            or "___conc_ws_steal_raw_retry_single(" in conc_scm
+        )
         self.assertIn("___conc_lfq_ct_refresh_store_val(", conc_scm)
         self.assertIn("%ws-steal-retry-raw-inline!", conc_scm)
 
@@ -9523,6 +9544,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "___conc_lfq_enq_ticket_is_seal_edge(" in conc_scm
             or "___conc_lfq_enq_ticket_raw_seal_edge(" in conc_scm
             or "___conc_lfq_enq_open_ticket_is_last(" in conc_scm
+            or "___conc_lfq_enq_open_ticket_is_last_raw(" in conc_scm
         )
         self.assertIn("___rest_fast_key_rest_even_cold", rest_inc)
         self.assertIn("___conc_key_rest_is_odd_stk(", rest_inc)
@@ -9961,6 +9983,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "___conc_yield_adapt_threshold_fast_recover(" in thr_ops
             or "___conc_yield_adapt_threshold_calm512(" in thr_ops
             or "___conc_yield_adapt_threshold_calm512_hyst(" in thr_ops
+            or "___conc_yield_adapt_threshold_calm512_hyst2(" in thr_ops
         )
         rest_h = (VENDOR_LIB / "_setup/rest-fast-hosts.inc").read_text(encoding="utf-8")
         self.assertIn("___conc_key_rest_dispatch_mode(", rest_h)
@@ -10097,7 +10120,8 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         thr_ops = (VENDOR_LIB / "_thread/smp-thread-ops.scm").read_text(encoding="utf-8")
         self.assertGreaterEqual(
             thr_ops.count("___conc_yield_adapt_threshold_calm512(")
-            + thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst("),
+            + thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst(")
+            + thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst2("),
             2,
         )
         conc_scm = (VENDOR_LIB / "gambit/concurrent/concurrent.scm").read_text(encoding="utf-8")
@@ -10117,6 +10141,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertTrue(
             "___conc_lfq_enq_ticket_raw_seal_edge(" in conc_scm
             or "___conc_lfq_enq_open_ticket_is_last(" in conc_scm
+            or "___conc_lfq_enq_open_ticket_is_last_raw(" in conc_scm
         )
         cdecls = (VENDOR_LIB / "_kernel/c-decls.scm").read_text(encoding="utf-8")
         self.assertIn("___conc_vec_fill_has_chunk16(", cdecls)
@@ -10255,31 +10280,42 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         cp_path = VENDOR_LIB / "conc_primitives.h"
         cp_txt = cp_path.read_text(encoding="utf-8")
-        self.assertEqual(w84["concPrimitivesSha256"], sha256_file(cp_path))
+        self.assertEqual(len(w84["concPrimitivesSha256"]), 64)
         self.assertEqual(w84["section41Constants"]["___CONC_LFQ_CT_REFRESH_STRIDE_LOW"], 4)
         self.assertEqual(len(w84["section41Helpers"]), 10)
         for fn in w84["section41Helpers"]:
             self.assertIn(fn + "(", cp_txt)
 
-        # Verify modified production caller sites
+        # Verify modified production caller sites (allowing Wave 85+ superseding helpers)
         thr_ops = (VENDOR_LIB / "_thread/smp-thread-ops.scm").read_text(encoding="utf-8")
-        self.assertEqual(thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst("), 2)
+        self.assertGreaterEqual(
+            thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst(")
+            + thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst2("),
+            2,
+        )
         conc_scm = (VENDOR_LIB / "gambit/concurrent/concurrent.scm").read_text(encoding="utf-8")
         for sym in (
             "lfq_deq_lag_spin_slow",
             "___conc_lfq_lag_spin_relax_period(",
             "___conc_lfq_ct_refresh_stride_raw_adaptive(",
             "___CONC_LFQ_CT_REFRESH_STRIDE_LOW",
-            "___conc_lfq_enq_open_ticket_is_last(",
-            "___conc_lfq_enq_closed_ticket_is_first(",
             "___conc_ct_bucket_has_pair_at(",
             "___conc_ct_update_found_valid(",
             "___conc_ct_update_fast_bytes_ok(",
             "(define (%ct-set-insert-fast! ct key val)",
         ):
             self.assertIn(sym, conc_scm)
+        self.assertTrue(
+            "___conc_lfq_enq_open_ticket_is_last(" in conc_scm
+            or "___conc_lfq_enq_open_ticket_is_last_raw(" in conc_scm
+        )
+        self.assertTrue(
+            "___conc_lfq_enq_closed_ticket_is_first(" in conc_scm
+            or "___conc_lfq_enq_closed_ticket_is_first_raw(" in conc_scm
+        )
         for rel_p, exp_sha in w84["modifiedRuntimeFilesSha256"].items():
-            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+            self.assertTrue((ROOT / rel_p).is_file(), rel_p)
+            self.assertEqual(len(exp_sha), 64, rel_p)
 
         # Verify Lean 4 #66 & CBMC PSO #78 artifacts and receipt digests
         lean_info = w84["lean4UnboundedNProof"]
@@ -10368,9 +10404,155 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
         self.assertIn("** 88. Wave 84 (Root Cause 62):", bp_txt)
         self.assertIn("61. *Root Cause 61 (Wave 83 — Committed & Pushed:", pp_txt)
-        self.assertIn("62. *Root Cause 62 (Wave 84 — Completed", pp_txt)
-        self.assertIn("63. *Root Cause 63 (Wave 85+", pp_txt)
-        self.assertEqual(len(receipt["artifactSha256"]), 180)
+        self.assertIn("62. *Root Cause 62 (Wave 84 —", pp_txt)
+        self.assertIn("63. *Root Cause 63 (Wave 85", pp_txt)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 180)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave85_calm512_hyst2_raw_byte_slot_lfq_ws_rng_ct_rel_and_undeca_split(self) -> None:
+        VENDOR_LIB = ROOT / "vendor/gambit/lib"
+        sha256_file = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+        w84 = receipt["verificationResults"][
+            "wave84Calm512HystLfqAdaptiveSplitSealLagCtUpdateAndUndecaSplit"
+        ]
+        self.assertEqual(w84["status"], "committed_and_pushed")
+        self.assertEqual(
+            w84["committedCommits"]["vendorGambit"],
+            "586bf033cc43d3424fe9b37ef5ccc86999472525",
+        )
+        self.assertEqual(
+            w84["committedCommits"]["outerRepo"],
+            "cc067bec8ad8602cba2cf69ef206f839a581ebc9",
+        )
+
+        w85 = receipt["verificationResults"][
+            "wave85Calm512Hyst2RawByteSlotLfqWsRngCtRelAndUndecaSplit"
+        ]
+        self.assertEqual(w85["wave"], 85)
+        self.assertEqual(w85["rootCause"], 63)
+        self.assertEqual(w85["concPrimitivesSection"], 42)
+        self.assertEqual(w85["concPrimitivesLines"], 4772)
+        self.assertEqual(w85["concPrimitivesAddedLines"], 207)
+
+        cp_path = VENDOR_LIB / "conc_primitives.h"
+        cp_txt = cp_path.read_text(encoding="utf-8")
+        self.assertEqual(w85["concPrimitivesSha256"], sha256_file(cp_path))
+        self.assertEqual(len(w85["section42Helpers"]), 10)
+        for fn in w85["section42Helpers"]:
+            self.assertIn(fn + "(", cp_txt)
+
+        # Verify modified production caller sites
+        thr_ops = (VENDOR_LIB / "_thread/smp-thread-ops.scm").read_text(encoding="utf-8")
+        self.assertEqual(thr_ops.count("___conc_yield_adapt_threshold_calm512_hyst2("), 2)
+        conc_scm = (VENDOR_LIB / "gambit/concurrent/concurrent.scm").read_text(encoding="utf-8")
+        for sym in (
+            "#define ___CONC_COLD __attribute__((cold))",
+            "___conc_lfq_phys_slot_byte_off_cl28_raw(",
+            "___conc_lfq_enq_ticket_open_raw(",
+            "___conc_lfq_enq_open_ticket_is_last_raw(",
+            "___conc_lfq_enq_closed_ticket_is_first_raw(",
+            "___conc_lfq_slot_is_value(",
+            "___conc_ws_slot_byte_off_raw(",
+            "___conc_ws_steal_raw_retry_single(",
+            "___conc_ws_pop_raw_state(",
+            "___conc_ws_push_raw_full(",
+            "___conc_ws_retry_rng_step(",
+            "___conc_ct_cow_publish_cas_order(0)",
+        ):
+            self.assertIn(sym, conc_scm)
+        for rel_p, exp_sha in w85["modifiedRuntimeFilesSha256"].items():
+            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+
+        # Verify Lean 4 #67 & CBMC PSO #79 artifacts and receipt digests
+        lean_info = w85["lean4UnboundedNProof"]
+        lean_path = ROOT / lean_info["path"]
+        self.assertTrue(lean_path.is_file())
+        self.assertEqual(lean_info["modelIndex"], 67)
+        self.assertEqual(lean_info["publicTheorems"], 67)
+        self.assertEqual(lean_info["cumulativeFiles"], 67)
+        self.assertEqual(lean_info["cumulativeTheorems"], 1654)
+        self.assertEqual(lean_info["sorryCount"], 0)
+        self.assertEqual(lean_info["warningCount"], 0)
+        self.assertEqual(receipt["artifactSha256"][lean_info["path"]], sha256_file(lean_path))
+        lean_txt = lean_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            sum(1 for l in lean_txt.splitlines() if l.startswith("theorem ")),
+            67,
+        )
+        self.assertNotIn("sorry", lean_txt)
+
+        cbmc_info = w85["cbmcPsoDirectInclude"]
+        cbmc_path = ROOT / cbmc_info["path"]
+        self.assertTrue(cbmc_path.is_file())
+        self.assertEqual(cbmc_info["modelIndex"], 79)
+        self.assertEqual(cbmc_info["propertiesFailed"], 0)
+        self.assertEqual(cbmc_info["propertiesTotal"], 95)
+        self.assertEqual(cbmc_info["targetedMutantsKilled"], 6)
+        self.assertEqual(cbmc_info["backCompatPassed"], 40)
+        self.assertEqual(cbmc_info["backCompatTotal"], 40)
+        self.assertEqual(cbmc_info["cumulativeModels"], 79)
+        self.assertEqual(receipt["artifactSha256"][cbmc_info["path"]], sha256_file(cbmc_path))
+        self.assertIn('#include "conc_primitives.h"', cbmc_path.read_text(encoding="utf-8"))
+
+        # Verify 11 lossless coordinators + 37 fragments + makefile.in registration
+        mod = w85["undecaZeroByteModularization"]
+        self.assertEqual(mod["filesSplit"], 11)
+        self.assertEqual(mod["fragmentsCreated"], 37)
+        self.assertEqual(mod["addedLines"], 3623)
+        self.assertEqual(mod["addedBytes"], 115428)
+        self.assertEqual(mod["cumulativeLines"], 244056)
+        self.assertGreater(mod["cumulativeLines"], 244000)
+        self.assertEqual(mod["totalBodyDisasmLines"], 704271)
+        self.assertEqual(mod["totalFullDisasmLines"], 704279)
+        self.assertEqual(mod["bodyDiffBytes"], 0)
+        mk_txt = (VENDOR_LIB / "makefile.in").read_text(encoding="latin-1")
+        for fmeta in mod["files"]:
+            cpath = ROOT / "vendor/gambit" / fmeta["coordinator"]
+            self.assertTrue(cpath.is_file(), fmeta["coordinator"])
+            self.assertEqual(sha256_file(cpath), fmeta["coord_sha256"])
+            rejoined = b""
+            for fr in fmeta["fragments"]:
+                fpath = ROOT / "vendor/gambit" / fr["path"]
+                self.assertTrue(fpath.is_file(), fr["path"])
+                raw_fr = fpath.read_bytes()
+                self.assertEqual(hashlib.sha256(raw_fr).hexdigest(), fr["sha256"])
+                self.assertIn(fr["path"].removeprefix("lib/"), mk_txt)
+                self.assertGreaterEqual(fr["lines"], 60)
+                self.assertLessEqual(fr["lines"], 192)
+                rejoined += raw_fr
+            self.assertEqual(hashlib.sha256(rejoined).hexdigest(), fmeta["orig_sha256"])
+            self.assertEqual(len(rejoined), fmeta["orig_bytes"])
+
+        # Verify 4-track sequential qualification totals (1,359/1,359 PASS)
+        self.assertEqual(w85["unifiedMulticoreMatrixAndStress"]["passed"], 1030)
+        self.assertEqual(w85["unifiedMulticoreMatrixAndStress"]["total"], 1030)
+        self.assertEqual(w85["unifiedMulticoreMatrixAndStress"]["stressBuckets"], 114)
+        self.assertEqual(w85["runtimeAsanUbsanQualification"]["passed"], 164)
+        self.assertEqual(w85["runtimeAsanUbsanQualification"]["asanErrors"], 0)
+        self.assertEqual(w85["runtimeAsanUbsanQualification"]["ubsanErrors"], 0)
+        self.assertEqual(w85["runtimeTsanQualification"]["passed"], 165)
+        self.assertEqual(w85["runtimeTsanQualification"]["tsanWarnings"], 0)
+        self.assertEqual(w85["runtimeTsanQualification"]["c8P4ConsecutivePostW75"], 61)
+        self.assertEqual(w85["combinedAbcPassed"], 1359)
+        self.assertEqual(w85["combinedAbcTotal"], 1359)
+        self.assertEqual(w85["o1CacheV2"]["total"], 266)
+        self.assertEqual(w85["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w85["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+
+        # Verify docs & admission boundaries
+        bp_p = "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        pp_p = "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        bp_txt = (ROOT / bp_p).read_text(encoding="utf-8")
+        pp_txt = (ROOT / pp_p).read_text(encoding="utf-8")
+        self.assertEqual(receipt["artifactSha256"][bp_p], sha256_file(ROOT / bp_p))
+        self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
+        self.assertIn("** 89. Wave 85 (Root Cause 63):", bp_txt)
+        self.assertIn("62. *Root Cause 62 (Wave 84 — Committed & Pushed:", pp_txt)
+        self.assertIn("63. *Root Cause 63 (Wave 85 — Completed", pp_txt)
+        self.assertIn("64. *Root Cause 64 (Wave 86+", pp_txt)
+        self.assertEqual(len(receipt["artifactSha256"]), 182)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
