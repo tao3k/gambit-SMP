@@ -4637,3 +4637,53 @@ Compiled P95 allocation profiling of =(srfi 226)= exposed three root causes prev
     - =ht_slo_tcp_rpc_100k= (clean): *=p50 622 -> 411 us (-33.9%), p99 38,068 -> 15,487 us (-59.3%)=* — beats Rust Tokio on both p50 (=411 vs 1,493 us=, *3.6x*) and p99 (=15,487 vs 26,299 us=, *-41.1%*).
   - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1007x (WINS = 7/18)=*, *=NONIO(7) = 1.5641x=*, *=p50 = 0.7868x=*; beats Rust on =ht_async_tcp_echo (1.151x, p50 0.86x, p99 0.87x)=, =ht_async_tcp_select_mux (1.052x, p50 0.61x, p99 0.70x)=, =ht_fiber_fanout_100k (1.247x)=, =ht_generator_stream (1.088x)=, =ht_select_4ch_fanin (1.506x)=, =ht_spawn_blocking_4k (3.868x)=, and =ht_abort_cancel_sleep (5.865x)=.
+
+* 206. Program P97 (Stage M145 / Phase C198): Zero-Allocation SRFI-226 Mutable Shadow Mark-Slot Stack, Direct =R0= Capture & STW Pre-Plan Mounted-TC Dirtying
+
+** Problem & Root Cause
+
+After Program P96 eliminated all per-prompt heap allocations (=0.0 B/op, 0 GCs=), the last remaining heap allocation on the SRFI-226 non-capturing dynamic control hot path was =with-continuation-mark= (=192.0 B/op= post-GC, =189.2 B/op=, =10–21 GCs / 100k–200k ops=):
+
+1. *Four Cons Pairs Per =with-continuation-mark= Push*: =%call-with-continuation-mark= allocated =(cons key val)= solely to fit =##tail-call-with-r0='s 2-argument signature, =%mark-dispatch= allocated =(list kv)=, and =%mark-push-and-run!= allocated =(cons fid alist)= and =(cons frame ms)= onto =st.marks=, while =call-with-immediate-continuation-mark= also allocated =(cons key default)= whenever =default != #f=.
+2. *Parallel Minor-GC Half-Copied To-Space Dereference Race*: During 12-core SMP stress (=M6=), =mark_mounted_tc_window= inside parallel =mark_processor_scmobj= could dereference a newly-forwarded young =thr=/=tc=/=slots= pointer in another worker's to-space arena *before* that worker finished its body-copy loop (=copy-reservations.inc= stores =___GC_STORE_FINAL_FORW= ahead of the word copy).
+
+** Architecture & Implementation (Core VM + =(srfi 226)= + =(gambit effect)= + =(gambit fiber)= — Zero ABI Change)
+
+- *Core VM GC Hooks (5 files under =include/_gambit/=, =lib/_mem/= — zero =___global_state_struct= ABI change, backward-compatible via =___TC_STATE_MARK_WORDS=18=)*:
+  - =gvm_operations.h.in=: defined =___TC_MARK_SLOTS_FIELD=16=, =___TC_MARK_SP_FIELD=17=, =___TC_MARK_FRAME_STRIDE=3=, =___TC_MARK_FRAME_CAP=16=, =___TC_STATE_MARK_WORDS=18=.
+  - =concurrent-major.inc=: extended =___tc_mount_barrier_slow= and STW Mark-Start =major_initial_mark_seed_mounted_tc= to eagerly shade =mark_slots[0 .. mark_sp*3 - 1]= when =tc_words >= 18=.
+  - =generational.inc=: extended =___tc_suspend_dirty= to card-dirty =mark_slots[0 .. mark_sp*3 - 1]= (64-word step + explicit tail word =nwords - 1= for arbitrary heap alignment) without early-returning when =win_sp == 0=.
+  - =root-origins.inc= & =collection-round.inc=: removed =mark_mounted_tc_window= from parallel root scanning and replaced it with single-threaded STW coordinator pre-plan dirtying of every mounted processor's =tc= via =___tc_suspend_dirty(___ps, tc)= immediately before =plan_copy_round= (while all objects remain frozen in from-space, guaranteeing zero half-copied to-space dereference and exclusive per-card-run worker ownership in both census and Minor GC).
+- *=(srfi 226)= Two-Tier Mutable Shadow Mark-Slot Stack (7 source files + 2 test files)*:
+  - =state.scm=, =_internal#.scm=, =226#.scm=: extended =%tc-state= to 17 fields (=16=mark-slots [48 words = 16 frames x 3 words (key, val, extra)]= fitting in 3 ARM64 cache lines, =17=mark-sp [0..16]=) above immutable =mark-tail= (slot 2); implemented barrier-free =%mark-win-push-raw!=, =%mark-win-pop-raw!= (immediate =___FAL= clear), =%mark-win-replace-top!= (O(1) 0 B same-key overwrite & disjoint =extra= alist update), Half-Window Hysteresis spill (=%mark-win-spill-half!=, =CAP=16 -> HALF=8=), =%tc-freeze-marks!=, =%tc-clear-marks!=, zero-freeze L1 =%mark-win-find-first= / =%mark-win-lookup-top=, and fused inline =%mc-win-prepare-push!= enforcing *Invariant I-STOP* (freezing =mark-slots= before pushing any prompt or unwind-guard) plus zero-alloc prompt-exit/abort =mark-slots= clear.
+  - =marks.scm= & =unwind.scm=: captured caller =___R0= directly in C-compiled =%call-with-continuation-mark=, =%call-with-continuation-marks=, and =call-with-immediate-continuation-mark= (0 B heap demand, direct =___JUMPINT=, zero =##tail-call-with-r0=), unified all mark entries onto a single =%mark-run-thunk-and-pop!= return site (=%mark-pop-ra=), added inline top-slot L1 hit in =continuation-mark-set-first= (skips prompt-tag search on L1 hit), and updated =%tc-wipe-for-recycle!= to require =mark-sp == 0=.
+  - =test/shadow-mark-stack-gc.scm= (NEW, included from =test/test.scm= & =makefile=): dedicated M1–M6 verification suite covering strict =0 B= / =0 GC= / zero-zombie slots across 20k prompt-enclosed & 20k top-level marks (M1), 50k O(1) tail-call replacement + multi-key same-frame + post-freeze immutable tail replacement (M2), depth-64 Half-Window Hysteresis + 500 boundary oscillations (M3), Invariant I-STOP prompt boundary isolation + zero-alloc abort truncation + =dynamic-wind= after-thunk visibility (M4), Minor Copying GC forwarding on mature =mark-slots= holding 12 young values with =win_sp == 0= and =win_sp > 0= (M5), and 8-thread SMP suspend-dirtying + mount-boundary eager blackening + =call/comp= lazy freeze & replay isolation under concurrent GC (M6).
+- *=(gambit effect)= & =(gambit fiber)= Integration (4 files)*:
+  - =lib/gambit/effect/_internal#.scm=: guarded =%st-marks= / =%st-marks-set!= and zero-freeze =%st-restore-mbh!= on =mark-sp > 0=.
+  - =lib/gambit/fiber/_internal-io#.scm= & =context.scm=: guarded =%tc-marks-fast= / =%tc-marks-set-fast!= on =%tc-mark-sp-fast > 0= and required =mark-sp == 0= in =%release-tc!=.
+  - =lib/gambit/fiber/test/oneshot-stack.scm=: added dedicated 12-core SMP cross-carrier migration test (=14l=: live mature =mark-slots= at depth =19 > CAP=16= across channel parks, concurrent GC, and zero-zombie =%wctx-tc-cache= recycling).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:../models/lean/Srfi226P97ShadowMarkStackProof.lean][Srfi226P97ShadowMarkStackProof.lean]]): *=LEAN_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (unbounded inductive =BlueStep=/=Reachable= transition system, =absMarks= refinement, zero-freeze =twoTierLookup_eq_canonical= under Invariant I-STOP, SATB & Minor GC safety, and 4 reachability-based Red-Team refutations =red1..red4=).
+  - *Quint* ([[file:../models/quint/srfi226_p97_shadow_mark_stack.qnt][srfi226_p97_shadow_mark_stack.qnt]]): *Apalache 0.62.1 SMT (=max-steps=5=): =NoError= (90s, =SMT_RC=0=)* + *10-seed Rust Monte Carlo: 60,000,000 transitions (=10 x 200,000 x 30=), =PASS=10/10, FAIL=0=* + *4/4 Red-Team mutants falsified (=RC=1=)*.
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/srfi226_p97_shadow_mark_stack_pso.c][srfi226_p97_shadow_mark_stack_pso.c]], =--mm pso --object-bits 12 --unwind 16 --unwinding-assertions=): *=0 of 107 failed — VERIFICATION SUCCESSFUL (RC=0)=* (including symbolic arbitrary card alignment =mark_slots_base_off < 8=) + *6/6 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Core VM (=mem.o=, =libgambit.a=, =gsi=, =gsc=) + =srfi/226=, =gambit/effect=, =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =SCM_HITS=0=; all 4 rebuilt runtime Mach-O UUIDs strictly distinct (=gsi= =613D1DCD= vs =DE0B2802=, =226= =B353F0E8= vs =3B88DE01=, =effect= =D8187FE9= vs =2556A4C0=, =fiber= =F566CEE4= vs =60A49BC0=).
+- *Gate G5 (Full 24-Run SMP Regression Matrix — 24/24 PASS, SRFI_DIRTY=0)*:
+  - =(srfi 226)= =p=1, 4, 8, 12 x 5= (*1,661–1,669 tests each*, incl. M1–M6 & S1–S6; plus 50/50 extra =p=12= stress runs), =(gambit fiber)= =p=1, 4, 8, 12 x 5= (*4,001–4,003 tests each*, incl. =14l=, =14k=, =12e=), =(gambit effect)= =p=1, 12= (*718 tests*), =(gambit concurrent)= =p=12= (*79 tests*), =(srfi 230)= =p=12= (*121 tests*), and all 4 =.data/srfi-oneshot-continuations/test-*.scm= suites (*121 tests*, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Compiled Microbenchmarks, =P97= vs =P96=, Apple M2 Pro)*:
+  - *Exact Post-GC Allocation Verification (=100k= ops)*:
+    - =wcm-const-in-prompt=: *=192.0 B/op (10 GCs) -> 0.00 B/op (0 GCs, -100.0%)=*.
+    - =wcm-toplevel=: *=192.0 B/op (10 GCs) -> 0.00 B/op (0 GCs, -100.0%)=*.
+    - =wcm-tail-replace=: *=304.0 B/op (16 GCs) -> 46.0 B/op (1 GC, -84.9% — caller closure only)=*.
+  - *Compiled SRFI-226 Interleaved =N=4= ABBA (=P97= vs =P96=)*:
+    - =mark-push-pop-200k=: *=62.5 -> 44.0 ns/op (1.42x faster)=*, *=189.2 -> 0.0 B/op (-100.0%)=*, *=21 -> 0 GCs=*.
+    - =mark-immediate-500k=: *=40.5 -> 23.5 ns/op (1.72x faster)=*, *=0.0 B/op, 0 GCs=*.
+    - =prompt-toplevel-200k=: *=112.5 -> 108.5 ns/op (1.04x)=*, *=0.0 B/op, 0 GCs=*.
+    - =lexa-cap-tail-500k=: *=30.0 -> 25.0 ns/op (1.20x)=*, *=0.0 B/op, 0 GCs=*.
+    - All 6 SRFI-226 & effect hot-path probes now strictly satisfy *=0.0 B/op, 0 GCs=*.
+  - *Open-Loop =Q_SLO= (=N=3= Interleaved under sibling-worktree build load 18.86)*: =ht_slo_tcp_rpc_20k= =p99 4,725 -> 2,282 us (-51.7%)=, =ht_slo_tcp_rpc_50k= =p99 17,486 -> 5,405 us (-69.1%, gcs 13 -> 8)=, =ht_slo_tcp_rpc_100k= =gcs 6 -> 3, gc_ms 5 -> 3=.
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =ddb7c5fae9705d63cd4d2586a02bed73adb0bfa1= (=17 files changed, +1072/-245, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
