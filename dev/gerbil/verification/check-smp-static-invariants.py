@@ -3094,6 +3094,82 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/expander/stx.ss: [Rule 3co] missing direct identifier-wrap mark-folding construct `{req}`"
                 )
 
+    # Rule 3cp: enforce Per-Session phi=0 syntax-quote ID Cache (`symbol-table-id-cache`),
+    # Thread-Private `compile-context-stack` Pass-State Slots (`with-compile-local-env` /
+    # `with-compile-path-type`), Direct-Dispatch Expression-Type Evaluators, Fast Predicate
+    # Classification, Empty-Mutator Pass-6 Bypass, and Empty-Deferred Demand-Load Short-Circuit (Model 58).
+    cmp_base_cp = src_root / "gerbil" / "compiler" / "base.ss"
+    cmp_comp_cp = src_root / "gerbil" / "compiler" / "compile.ss"
+    cmp_meth_cp = src_root / "gerbil" / "compiler" / "method.ss"
+    cmp_otop_cp = src_root / "gerbil" / "compiler" / "optimize-top.ss"
+    cmp_ocall_cp = src_root / "gerbil" / "compiler" / "optimize-call.ss"
+    cmp_opt_cp = src_root / "gerbil" / "compiler" / "optimize.ss"
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defstruct symbol-table (gensyms bindings id-cache)",
+            "(def (symbol-table-invalidate-id-cache!",
+            "(def (identifier-symbol+local? id)",
+            "(def (compile-local-env-ref)",
+            "(def (compile-path-type-ref)",
+            "(defrule (with-compile-local-env",
+            "(defrule (with-compile-path-type",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cp] missing id-cache / pass-state construct `{req}`"
+                )
+    if cmp_comp_cp.is_file():
+        cc_txt = strip_scheme_comments(cmp_comp_cp.read_text(encoding="utf-8", errors="replace"))
+        if "(symbol-table-invalidate-id-cache! st)" not in cc_txt:
+            errors.append(
+                "src/gerbil/compiler/compile.ss: [Rule 3cp] missing `(symbol-table-invalidate-id-cache! st)` in `add-module-binding!`"
+            )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (xform-let-locals-push! node locals)",
+            "(##vector-set! stk 4 #t)",
+            "(##vector-set! stk 4 saved-act)",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cp] missing pass-state / single-pass locals construct `{req}`"
+                )
+    if cmp_otop_cp.is_file():
+        ot_txt = strip_scheme_comments(cmp_otop_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (basic-expression-type-eval stx raw?)",
+            "(def (apply-basic-expression-type stx)",
+            "(def (apply-raw-expression-type stx)",
+            "(def (apply-extract-lambda-signature stx)",
+            "(identifier-symbol+local? id)",
+        ):
+            if req not in ot_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-top.ss: [Rule 3cp] missing direct expr-type / id-cache construct `{req}`"
+                )
+    if cmp_ocall_cp.is_file():
+        oc_txt = strip_scheme_comments(cmp_ocall_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (predicate-classify-expr object orig-expr klass)",
+            "(def (incompatible-type-from-expr-type? expr-type type)",
+        ):
+            if req not in oc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-call.ss: [Rule 3cp] missing fast predicate classification construct `{req}`"
+                )
+    if cmp_opt_cp.is_file():
+        op_txt = strip_scheme_comments(cmp_opt_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(when (fx> (hash-length (current-compile-mutators)) 0)",
+            "(and (fx> (hash-length def-tbl) 0)",
+        ):
+            if req not in op_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize.ss: [Rule 3cp] missing empty-mutator bypass / empty-deferred short-circuit `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

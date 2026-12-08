@@ -2906,6 +2906,27 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Compiler Per-Session phi=0 ID Cache, Thread-Private Pass-State Stack,
+    # Direct-Dispatch Expression-Type & Fast Predicate Fold (Model 58)
+    cidpsfp_qnt = MODELS_DIR / "compiler_id_cache_direct_expr_type_pass_state_and_fast_pred.qnt"
+    ok &= run_tlc(
+        cidpsfp_qnt,
+        "compiler_id_cache_direct_expr_type_pass_state_and_fast_pred[tlc]",
+        "init",
+        "inv_All",
+        main="compiler_id_cache_direct_expr_type_pass_state_and_fast_pred",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            cidpsfp_qnt,
+            f"compiler_id_cache_direct_expr_type_pass_state_and_fast_pred_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="compiler_id_cache_direct_expr_type_pass_state_and_fast_pred",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3456,6 +3477,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "compiler_id_cache_direct_expr_type_pass_state_and_fast_pred.qnt",
+        f"compiler_id_cache_direct_expr_type_pass_state_and_fast_pred[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="compiler_id_cache_direct_expr_type_pass_state_and_fast_pred",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -3552,8 +3583,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 32 * max(1000000, args.samples)) // 1000
-            print(f"ALL_57_BUILD_TEST_MODELS_438_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 33 * max(1000000, args.samples)) // 1000
+            print(f"ALL_58_BUILD_TEST_MODELS_448_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
