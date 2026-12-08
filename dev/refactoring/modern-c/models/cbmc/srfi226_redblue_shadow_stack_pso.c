@@ -323,5 +323,70 @@ int main(void) {
   if (container_gray && slot_child == 777) child_shaded = 1;
   assert(child_shaded == 1);
 #endif
+
+#if PROOF == 11
+  /* =========================================================================
+   * PROOF 11 (P96 C-Exact): Card-Stepping Suspend-Dirtying Across CAP=16,
+   * STRIDE=9 (144 Words, 64-Word Cards) With Arbitrary Card Alignment.
+   * Red-Team Mutant 11 omits the final tail word `nwords - 1` when `nwords`
+   * straddles a card boundary -> misses the last young object in the window!
+   * ========================================================================= */
+  int sp = nondet_int();
+  __CPROVER_assume(sp >= 1 && sp <= 16);
+  int base_off = nondet_int(); /* arbitrary word offset inside mature msection */
+  __CPROVER_assume(base_off >= 0 && base_off < 64);
+  int nwords = sp * 9;
+  int card_dirty[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int step = 64; /* 1 << ___GC_CARD_SHIFT_WORDS (512B = 64 words) */
+  for (int off = 0; off < nwords; off += step) {
+    int c = (base_off + off) >> 6;
+    assert(c >= 0 && c < 8);
+    card_dirty[c] = 1;
+  }
+#if MUTANT != 11
+  {
+    int c_last = (base_off + nwords - 1) >> 6;
+    assert(c_last >= 0 && c_last < 8);
+    card_dirty[c_last] = 1;
+  }
+#endif
+  /* Every single live word index in [0 .. nwords - 1] MUST lie on a dirty card */
+  int probe = nondet_int();
+  __CPROVER_assume(probe >= 0 && probe < nwords);
+  assert(card_dirty[(base_off + probe) >> 6] == 1);
+#endif
+
+#if PROOF == 12
+  /* =========================================================================
+   * PROOF 12 (P96 C-Exact): Window-Pop In-Place One-Shot Reclaim Soundness.
+   * Any frame still residing in the private mutable window `slots[0..sp-1]`
+   * has NEVER escaped into a captured continuation (`call/comp` freezes the
+   * entire window to `mc_tail` with `sp = 0`; `call/1cc` removes `[k..sp-1]`).
+   * Therefore reclaiming `ek` in-place on `mc_fast_pop` can NEVER destroy a
+   * live captured continuation.
+   * Red-Team Mutant 12: `call/comp` reads `slots` without freezing (`sp` stays
+   * > 0) -> subsequent `mc_fast_pop` reclaims `ek` while `cell` still aliases it!
+   * ========================================================================= */
+  int win_sp = 2;
+  int ek_aliased[2] = {0, 0};
+  int ek_reclaimed[2] = {0, 0};
+  /* Event: call/comp captures frames [0..win_sp-1] */
+  int do_comp = nondet_int();
+  if (do_comp) {
+    for (int i = 0; i < win_sp; i++) ek_aliased[i] = 1;
+#if MUTANT != 12
+    /* Blue-Team: freeze entire window to mc_tail and reset win_sp = 0 */
+    win_sp = 0;
+#endif
+  }
+  /* Event: normal prompt return via mc_fast_pop when win_sp > 0 */
+  if (win_sp > 0) {
+    int idx = win_sp - 1;
+    win_sp--;
+    ek_reclaimed[idx] = 1;
+    /* Invariant: NEVER reclaim an aliased escape-k! */
+    assert(ek_aliased[idx] == 0);
+  }
+#endif
   return 0;
 }

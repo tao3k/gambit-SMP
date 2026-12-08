@@ -4582,3 +4582,58 @@ Post-P94 per-worker histograms (=diag_wid.scm= / =diag_all_io.scm=) exposed thre
   - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1616x (WINS = 8/18)=*, *=IO(11) = 0.8917x (IO_WINS = 3/11)=*, *=NONIO(7) = 1.7599x=*, *=p50 = 0.6562x (-34.4% lower median latency)=*.
     - Beats Rust Tokio on 3 I/O workloads: =ht_async_unix_echo (1.081x, p50 0.53x)=, =ht_async_dns_resolve (1.017x, p99 0.86x)=, =ht_async_ipv6_tcp_echo (1.007x)=; achieves =0.981x= on =udp_echo=, =0.970x= on =pipe_pingpong=, =0.963x= on =bidir_copy (1.288 GB/s, p50 1.00x, p99 1.00x)=, and =0.947x= on =tcp_echo=.
+
+* 205. Program P96 (Stage M144 / Phase C197): Zero-Allocation SRFI-226 Mutable Shadow Frame-Slot Stack, Mount-Boundary Eager Blackening, Suspend-Dirtying & Zero-Thrash Raw-Mark Reclamation
+
+** Problem & Root Cause
+
+Compiled P95 allocation profiling of =(srfi 226)= exposed three root causes preventing strict =0 B= heap allocation on non-capturing prompts and mark reads:
+
+1. *Per-Prompt Metacontinuation Allocation (=520.7 B/op= nested, =464.1 B/op= top-level, 16–17 GCs per 200k ops)*: Every =call-with-continuation-prompt= allocated a 9-word =%mc-frame= (=80 B=) + =cons= node (=24 B=) on the nursery heap, and =%mc-return1= only invoked in-place one-shot stack reclamation (=%mc-try-reclaim-return!=) for =handler == #f= underflow frames, leaving normal prompt escape continuations to ratchet the stack section and trigger repeated minor collections.
+2. *Read-Only Mark Freeze & Missing Effect Window Interop*: Any read-only =continuation-mark-set-first= / =current-continuation-marks= call that went through =%st-mc= would eagerly freeze a live mutable shadow window into heap frames, while =(gambit effect)= inline =%st-mc= / =%st-mc-set!= macros read slot 1 directly without checking =win_sp > 0=.
+3. *16 KiB =RAW_STACK_MAP_BYTES= =memset= Thrash on Single-Span Reclaim*: Whenever =raw_stack_reclaim_span_locked= (and the bonus active-section reset in =___try_return_oneshot_fiber_cont=) dropped =claim->raw_live_spans= from =1 -> 0=, it cleared =claim->raw_marks = 0= even though both start/end bits were already symmetrically cleared — forcing the very next =___publish_raw_stack_span= to =memset= the entire 16,384-byte bitmap (~280 ns per prompt push/pop!).
+
+** Architecture & Implementation (Core VM + =(srfi 226)= + =(gambit effect)= + =(gambit fiber)=)
+
+- *Core VM GC & Thread Boundaries (11 files under =include/_gambit/=, =lib/_setup/=, =lib/_mem/=)*:
+  - =global_state.h.in=, =runtime_protocols.h.in=, =program-setup.inc=: appended =___tc_mount_barrier_slow= and =___tc_suspend_dirty= at the tail of =___global_state_struct=.
+  - =gvm_operations.h.in=: defined =___TC_WIN_SLOTS_FIELD=13=, =___TC_WIN_SP_FIELD=14=, =___TC_SHADED_EPOCH_FIELD=15=, =___TC_WIN_FRAME_STRIDE=9=, =___TC_WIN_FRAME_CAP=16=, inline =___TC_MOUNT_BARRIER= & =___TC_SUSPEND_DIRTY=, wired into =___THREAD_SAVE=, =___THREAD_PARK=, and =___THREAD_RESTORE= across all Gambit green threads.
+  - =root-origins.inc=: added =mark_mounted_tc_window(work, source)= inside =mark_processor_scmobj= (covering both read-only census and Minor/Full copying GC forwarding of =thr->control_state=, =tc->win_slots=, and live prefix =slots[0 .. win_sp*9 - 1]=).
+  - =concurrent-major.inc= & =collection-round.inc=: added STW Mark-Start =major_initial_mark_seed_mounted_tc(vm)= (Eager Child Shading of =[0 .. win_sp*9)= + =shaded_epoch = major_epoch_=) and =___tc_mount_barrier_slow= (using =___gc_satb_barrier_range=).
+  - =generational.inc=: added =___tc_suspend_dirty= (card-stepping =1 << ___GC_CARD_SHIFT_WORDS= over =[0 .. nwords - 1]= plus explicit tail word =nwords - 1=).
+  - =section-claim.inc=, =heap-sections.inc=, =continuation-roots.inc=: added =raw_marks_zeroed= flag on =section_claim= (preserved when =raw_live_spans= reaches =0= via symmetric bit clears; defensively reset on fallback or full section-claim zeroing), eliminating the 16 KiB =memset= per single-span reclaim (=4.3x–6.0x= compiled prompt latency reduction).
+- *=(srfi 226)= Two-Tier Mutable Shadow Window (7 source files + 2 test files)*:
+  - =state.scm=, =_internal#.scm=, =226#.scm=: extended =%tc-state= to 15 slots (=13=win-slots [144 words]=, =14=win-sp [0..16]=, =15=shaded-epoch=); implemented barrier-free L1-contiguous =%mc-win-push-prompt!=, =%mc-win-push-guard!=, =%mc-win-pop-top-guard!=, fused =%mc-win-pop-or-return1!= (raw =___FAL= slot clear + unconditional in-place =___try_return_oneshot_fiber_cont= reclaim on unfrozen unaliased frames), =%mc-win-pop-vals-raw!=, Half-Window Hysteresis spill (=%mc-win-spill-half!=, =CAP=16 -> HALF=8=), destructive window-slice abort (=%mc-win-abort-at-idx!=), full-window freeze (=%tc-freeze-window!=) for =call/comp=, and abstraction-preserving =%st-mc= / =%st-mc-set!=.
+  - =prompt.scm=, =marks.scm=, =unwind.scm=: wired single-value and multi-value prompt returns, =abort-current-continuation=, =continuation-prompt-available?=, =call-with-continuation-barrier=, and zero-freeze read-only =continuation-mark-set-first= / =current-continuation-marks= directly onto the shadow window.
+  - =test/shadow-stack-gc.scm= (NEW, included from =test/test.scm= & =makefile=): dedicated S1–S6 verification suite covering strict =0 B= / =0 GC= / zero-zombie slots (S1), depth-64 Half-Window Hysteresis + 500 boundary oscillations (S2), mature mounted window holding 12 young handler closures across Minor Copying GC (S3), destructive window-slice abort vs non-destructive =call/comp= full-window freeze (S4), 8-thread SMP Suspend-Dirtying + Mount-Boundary Eager Blackening under concurrent GC (S5), and zero-freeze read-only mark inspection + multi-value window pop (S6).
+- *=(gambit effect)= & =(gambit fiber)= Integration (4 files)*:
+  - =lib/gambit/effect/_internal#.scm=: guarded inline =%st-mc= / =%st-mc-set!= with single-cycle =win_sp > 0= window freeze/clear for full mixed SRFI-226/effect interoperability.
+  - =lib/gambit/fiber/_internal-io#.scm= & =context.scm=: wired =___TC_SUSPEND_DIRTY= (on fiber detach) and =___TC_MOUNT_BARRIER= (on fiber mount) directly into C =%set-tc!=, and updated =%release-tc!= to verify =win_sp == 0 && mc_tail == ()=.
+  - =lib/gambit/fiber/test/oneshot-stack.scm=: added dedicated 12-core SMP cross-carrier migration test (=14k=: live mature shadow windows at depth =19 > CAP=16=, young handlers, channel parks, aborts, concurrent GC, and zero-zombie =%wctx-tc-cache= recycling).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:../models/lean/Srfi226RedBlueShadowStackAuditProof.lean][Srfi226RedBlueShadowStackAuditProof.lean]]): *=LEAN_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (unbounded inductive =BlueStep=/=Reachable= transition system, =absStack=/=absFrameIds= stuttering-bisimulation refinement, SATB mount-boundary & suspend-dirtying safety, Half-Window Hysteresis, and 3 reachability-based =RedStep= refutations).
+  - *Quint* ([[file:../models/quint/srfi226_redblue_shadow_stack_audit.qnt][srfi226_redblue_shadow_stack_audit.qnt]]): *Apalache 0.62.1 SMT (=max-steps=4=): =NoError= (14s)* + *10-seed Rust Monte Carlo: 60,000,000 transitions (=10 x 60,000 x 100=), =PASS=10/10, FAIL=0=* + *3/3 Red-Team mutants falsified (=RC=1=)*.
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/srfi226_redblue_shadow_stack_pso.c][srfi226_redblue_shadow_stack_pso.c]], =--mm pso=): *12/12 Blue proofs PASS (=RC=0=, including P11 bit-exact =CAP=16, STRIDE=9= 64-word card-stepping tail-word dirtying & P12 window-pop in-place one-shot reclaim non-aliasing after =call/comp= freeze)* + *12/12 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Full core VM (=libgambit.a=, =gsi=, =gsc=) + all 8 dependent modules (=_test=, =gambit/list=, =gambit/parallel=, =srfi/230=, =srfi/226=, =gambit/effect=, =gambit/concurrent=, =gambit/fiber=, C + JS with Apple =/usr/bin/ld=): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =SCM_HITS=0=.
+  - All 5 UUIDs strictly distinct (=gsi= =DE0B2802= vs =F2A6C9B1=, =226= =3B88DE01= vs =CF573BC1=, =effect= =2556A4C0= vs =765B0D67=, =fiber= =60A49BC0= vs =EE1DD56B=, =bench= =736EA45E= vs =085C51A0=).
+- *Gate G5 (Full 24-Run SMP Regression Matrix — 24/24 PASS, SRFI_DIRTY=0)*:
+  - =(srfi 226)= =p=1, 4, 8, 12 x 5= (*1,100–1,108 tests each*, including S1–S6 =shadow-stack-gc.scm=), =(gambit fiber)= =p=1, 4, 8, 12 x 5= (*3,999–4,001 tests each*, including =14k= & =12e=), =(gambit effect)= =p=1, 12= (*718 tests*), =(gambit concurrent)= =p=12= (*79 tests*), =(srfi 230)= =p=12= (*121 tests*), and all 4 =.data/srfi-oneshot-continuations/test-*.scm= suites (=41 + 49 + 16 + 15 = 121 tests=, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Compiled Microbenchmarks + Full 20-Workload Suite, =w=12=, Apple M2 Pro)*:
+  - *Compiled SRFI-226 Prompt & Mark Microbenchmarks (=N=4= Interleaved ABBA, =P96= vs =P95=)*:
+    - =prompt-nested-200k=: *=109.0 -> 73.0 ns/op (1.49x faster)=*, *=520.7 B/op -> 0.0 B/op (-100.0%)=*, *=17 GCs -> 0 GCs=*.
+    - =prompt-toplevel-200k=: *=115.5 -> 78.0 ns/op (1.48x faster)=*, *=464.1 B/op -> 0.0 B/op (-100.0%)=*, *=16 GCs -> 0 GCs=*.
+    - =mark-first-f-500k= (inside prompt): *=21.5 -> 20.0 ns/op (1.07x faster, 50.0 M/s)=*, *=0.0 B/op, 0 GCs=*.
+    - =compiled_prompt_multival=: *=57.0 ns/op=* (=0 B= prompt-frame allocation).
+  - *Clean =N=4= Interleaved ABBA (=P96= vs =P95=, 20 Workloads, Load 5.75–6.84)*:
+    - *=IO(11) = 1.0189x (+1.9%)=*, *=p99 = 0.9798x (-2.0%)=*, *=ALL(20) = 0.9927x=* (=1.028x= excluding 3 ms =spawn_blocking_4k= jitter; isolated NON-IO ABBA: =lexa_cap_tail 1.000x=, =ht_sem_fast 1.004x=, =ht_effect_pingpong 1.040x=, =ht_generator_stream 1.125x=).
+    - Headline gains: =ht_async_tcp_select_mux 1.373x (p50 -50.6%, p99 -48.6%)=, =ht_generator_stream_batch16 1.307x (158.2 M/s)=, =ht_select_4ch_fanin 1.155x=, =ht_effect_pingpong 1.067x (p99 -50.5%)=, =ht_async_tcp_echo 1.059x (161.3k/s)=, =ht_fiber_fanout_100k 1.046x=.
+  - *Open-Loop =Q_SLO= (=N=5= Interleaved vs =P95= & =Rust Tokio=)*:
+    - =ht_slo_tcp_rpc_20k=: *=p50 84 -> 60 us (-28.6%), p99 7,741 -> 2,143 us (-72.3%)=* — beats Rust Tokio on both p50 (=60 vs 955 us=, *15.9x*) and p99 (=2,143 vs 2,254 us=).
+    - =ht_slo_tcp_rpc_50k=: *=p50 524 -> 214 us (-59.2%), p99 22,671 -> 9,899 us (-56.3%)=*.
+    - =ht_slo_tcp_rpc_100k= (clean): *=p50 622 -> 411 us (-33.9%), p99 38,068 -> 15,487 us (-59.3%)=* — beats Rust Tokio on both p50 (=411 vs 1,493 us=, *3.6x*) and p99 (=15,487 vs 26,299 us=, *-41.1%*).
+  - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1007x (WINS = 7/18)=*, *=NONIO(7) = 1.5641x=*, *=p50 = 0.7868x=*; beats Rust on =ht_async_tcp_echo (1.151x, p50 0.86x, p99 0.87x)=, =ht_async_tcp_select_mux (1.052x, p50 0.61x, p99 0.70x)=, =ht_fiber_fanout_100k (1.247x)=, =ht_generator_stream (1.088x)=, =ht_select_4ch_fanin (1.506x)=, =ht_spawn_blocking_4k (3.868x)=, and =ht_abort_cancel_sleep (5.865x)=.
