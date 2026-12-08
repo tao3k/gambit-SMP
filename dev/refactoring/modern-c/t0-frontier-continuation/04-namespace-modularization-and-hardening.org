@@ -1,0 +1,789 @@
+#+TITLE: T0 Frontier Continuation Architecture — Part 4: Namespace Modularization & Hardening (Phases C26–C38)
+#+INDEX: [[file:../t0-frontier-continuation-architecture.org][T0 Frontier Continuation Architecture Index]]
+#+STARTUP: overview
+
+* 32. Phase C26: Namespace Modularization of =(gambit fiber)= (10 Submodules), Zero-=swtch_pri= Parker, Global-Queue Cascade Wakeup & Lock-Free Per-Carrier TLS
+
+** 32.1 Namespace-Based Modularization of =(gambit fiber)= (Zero Performance Regression)
+Split the 3,291-line monolith =vendor/gambit/lib/gambit/fiber/fiber.scm= into 10 focused,
+namespace-isolated submodules (142--485 lines each) plus a shared internal namespace contract
+(=_internal#.scm=) and a 55-line public facade (=fiber.scm=), compiled inside a single =(block)=
+unit for both =C= and =js= targets with zero cross-module dispatch overhead:
+- =atomics.scm= (=gambit/fiber/atomics#=, 433 lines): C23 atomics, P-core topology probe, OS
+  futex/ulock adaptive parker, CPU pause backoff, and bounded spinlocks.
+- =deque.scm= (=gambit/fiber/deque#=, 215 lines): 128B-padded 4096-slot Chase-Lev work-stealing deque.
+- =context.scm= (=gambit/fiber/context#=, 257 lines): =%scheduler=, =%worker-ctx=, lock-free
+  =carrier-tls= slot (=fiber-carrier-wid=, =fiber-carrier-tls=, =fiber-carrier-tls-set!=), and
+  per-carrier =%fiber-k= freelist.
+- =nursery.scm= (=gambit/fiber/nursery#=, 142 lines): Structured concurrency nursery and batched
+  completion credit.
+- =spawn.scm= (=gambit/fiber/spawn#=, 382 lines): =with-finally=, direct O(1) =fiber-spawn=, fused
+  zero-hop =fiber-yield=, and one-shot continuation return.
+- =channel-ring.scm= (=gambit/fiber/channel/ring#=, 367 lines): Intrusive =%wait-q=, Vyukov bounded
+  MPMC ring, and symmetric =tx-fast=/=rx-fast= slot claims.
+- =channel-send.scm= (=gambit/fiber/channel/send#=, 440 lines): Fused direct-handoff & slow-path
+  buffered send parkers.
+- =channel-recv.scm= (=gambit/fiber/channel/recv#=, 485 lines): Fused direct-handoff & slow-path
+  buffered recv parkers plus unbuffered rendezvous continuations.
+- =channel.scm= (=gambit/fiber/channel#=, 318 lines): Fast-path send/recv dispatch and public
+  =fiber-send!= / =fiber-recv!=.
+- =scheduler.scm= (=gambit/fiber/scheduler#=, 325 lines): Multi-core M:N work-stealing trampoline,
+  steal & global-queue cascade wakeup, zero-=swtch_pri= adaptive parking, and =run-fibers=.
+
+** 32.2 Downstream Bug Audit Closure (Sections 26, 29, 31)
+1. *Section 26 (Work-Stealing & Global-Queue Cascade Wakeup)*:
+   - Verified unconditional steal-cascade wakeup in =%worker-try-steal= and added matching
+     global-queue dequeue cascade wakeup in =%worker-poll-task= whenever =global-pending > 0=.
+2. *Section 31 Root Cause A (Zero-=swtch_pri= Idle Parker)*:
+   - Eliminated the 96x =(%os-sched-yield!)= (=swtch_pri=) spin storm before OS park in
+     =%worker-dispatch= (=scheduler.scm=), transitioning directly from bounded user-space pause
+     backoff (8 on E-cores, 48 on P-cores) through 1 cooperative =(thread-yield!)= into Dekker-checked
+     =__ulock_wait= / =futex=.
+3. *Section 31 Root Cause C (Lock-Free Per-Carrier TLS Slot)*:
+   - Added GC-traced =carrier-tls= directly on =%worker-ctx= (=context.scm=), exposing O(1) zero-lock
+     =fiber-carrier-tls=, =fiber-carrier-tls-set!=, and =fiber-carrier-wid= in =(gambit fiber)= so
+     downstream actor/runtime layers resolve per-carrier peer state in 1 pointer load with 0 global
+     mutex acquisitions (=109.70M/s= at =p=12=, =sys=2 ms=, =0= GCs).
+
+** 32.3 3-Layer Formal Proofs, CPU-Adaptive Tests (14k--14n) & Controlled A/B Scaling
+- *3-Layer Formal Verification*:
+  - *Quint* (=fiber_steal_cascade_wakeup_smp.qnt=): =5/5= tests passing (=226 ms=), =10,000= traces
+    0 violations (=seed=0x173f65cdf2120430=).
+  - *Lean 4* (=FiberCascadeWakeupAndCarrierTlsRefinement.lean=): 4 theorems, *0 =sorry=*, 0 warnings
+    (=steal_cascade_preserves_work_conservation=, =global_pop_cascade_preserves_work_conservation=,
+    =carrier_tls_strict_owner_isolation=, =bounded_spin_reaches_dekker_park=).
+  - *CBMC =--mm pso=* (=fiber-cascade-wakeup-tls-smp/harness.c=): =0 of 15 failed= + *3/3 negative
+    mutants caught* (=INJECT_BUG_DROP_STEAL_CASCADE=, =INJECT_BUG_DROP_GLOBAL_POP_CASCADE=,
+    =INJECT_BUG_SHARED_CARRIER_TLS_SLOT=).
+- *CPU-Adaptive Tests Added* (=vendor/gambit/lib/gambit/fiber/test/test.scm= *14k--14n*, 58/58):
+  - *14k*: Post-serial-phase 30ms park -> single-worker local-deque burst steal-cascade wakeup test.
+  - *14l*: Post-serial-phase 30ms park -> channel/global-queue burst cascade wakeup test.
+  - *14m*: Lock-free =fiber-carrier-tls= / =fiber-carrier-wid= strict owner isolation across
+    cross-carrier fiber migrations (=0= clobbers, =#f= outside =run-fibers=).
+  - *14n*: Adaptive-P multi-fiber allocation churn + explicit =(##gc)= packed-ulock STW barrier &
+    contraction regression.
+- *Full Gates*:
+  - Official Gambit =build-module= (=C= + =js=, =(warnings)= enabled) for =srfi/226=, =gambit/effect=,
+    and modular =gambit/fiber=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - *80 / 80* full SMP matrix (=p1/p4/p8/p12= x 5 suites x 4 rounds, 0 warnings, 0 errors).
+  - *20 / 20* =p=12= enhanced fiber stress runs (0 hangs, 0 crashes).
+- *Controlled A/B Scaling (=cow_fibers_400k= & =carrier_tls_4M=, ZERO =-:m= flags)*:
+  | Workload | Config | =p=1= | =p=4= | =p=8= | =p=12= |
+  |---|---|---:|---:|---:|---:|
+  | =cow_fibers_400k= | default heap | =238k/s= (=gc=292ms=) | *=4.265M/s=* (=gc=9ms=) | *=1.648M/s=* (=gc=7ms=) | *=1.494M/s=* (=gc=18ms=, *+2.06x* vs C25) |
+  | =cow_fibers_400k= | =-:h2048000= | =295k/s= (=gc=397ms=) | *=3.542M/s=* (=gc=13ms=) | *=2.900M/s=* (=gc=9ms=) | *=1.455M/s=* (=gc=28ms=, *4.6x* lower GC) |
+  | =carrier_tls_4M= | default heap | =14.80M/s= (=sys=3ms=) | *=40.14M/s=* (=sys=2ms=) | *=93.23M/s=* (=sys=2ms=) | *=109.70M/s=* (=sys=2ms=, *7.41x* scaling) |
+
+* 33. Phase C27: Zero-Mutex-Poll 128B-Padded =(gambit parallel)= Work-Stealing Pool, Single-Allocation Futures & Structured Fork-Join Exception Quiescence
+
+** 33.1 Root Causes Eliminated in =vendor/gambit/lib/gambit/parallel/parallel.scm=
+1. *Global =inject-mut= Lock Convoy & Global =pending-count= Contention*:
+   - Previously, =pool-try-get-task= locked/unlocked the single global =inject-mut= mutex on EVERY
+     empty-local-deque poll across all 12 cores (including tight =future-force= helping spins),
+     while =pool-submit!= hammered a single shared =pending-count= atomic + =inject-mut= on every
+     recursive =future= spawn and lacked steal-cascade / inject-cascade wakeups.
+   - Replaced with 128B-padded =inject-count= (zero-mutex fast skip when empty) and 128B-padded
+     =sleepers= with Dekker =seq_cst= fenced parking, unconditional steal-cascade wakeup on
+     =pool-try-steal=, and inject-cascade wakeup when =inject-count > 0=.
+2. *128B Cache-Line Padded Chase-Lev Deque & Single-Allocation Futures*:
+   - Padded Chase-Lev =top= and =bottom= onto separate 128B cache lines with inline C23 atomics on
+     the =C= target (and portable =(srfi 230)= fallback on =js=), eliminating owner-vs-thief false
+     sharing and cross-module atomic calls.
+   - Inlined =ws-future= atomic state CAS directly on struct field 3 and pushed =ws-future= objects
+     directly onto deques (dispatching via =pool-run-task!=), cutting =make-future= from 3 heap
+     allocations (=ws-future= + =atomic-box= + wrapper closure) to *1 single allocation*.
+3. *Structured Fork-Join Exception Quiescence*:
+   - Fixed =parallel-vector-map=, =parallel-for-each=, and =parallel-reduce= so that when the left
+     branch raises an exception, the spawned =right= future is ALWAYS joined before re-raising,
+     guaranteeing zero orphaned background tasks mutating output buffers after unwind.
+   - Cleaned pre-existing internal verification anchor comments from upstream =parallel.scm=.
+
+** 33.2 3-Layer Formal Verification, CPU-Adaptive Tests & Benchmarks
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=parallel_workstealing_forkjoin_smp.qnt=): =10,000= traces, 0 violations (=471 ms=,
+    =seed=0xee05a72d01ec6d32=).
+  - *Lean 4* (=ParallelWorkStealingForkJoinRefinement.lean=): 4 theorems, *0 =sorry=*, 0 warnings
+    (=push_wakes_if_sleeping=, =empty_inject_zero_mutex=, =future_claim_at_most_once=,
+    =structured_forkjoin_always_joins_right=).
+  - *CBMC =--mm pso=* (=parallel-workstealing-forkjoin-smp/harness.c=): =0 of 9 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_SKIP_DEKKER_FENCE=, =INJECT_BUG_DROP_STEAL_CASCADE=,
+    =INJECT_BUG_ORPHAN_RIGHT_ON_LEFT_THROW=, =INJECT_BUG_DOUBLE_FUTURE_RUN=).
+- *CPU-Adaptive Adversarial Test Suite* (=vendor/gambit/lib/gambit/parallel/test/test.scm=, expanded
+  from 70 lines to 278 lines, *131 / 131 assertions*):
+  - Concurrent Chase-Lev owner push/pop vs. thieves + dynamic grow linearizability (12k items,
+    exact sum conservation), post-idle 30ms park steal-cascade wakeup (=pfib 24=), adaptive-P
+    concurrent =future-force= single-run & exception-broadcast race (25 + 15 rounds), structured
+    fork-join exception quiescence across all 3 combinators (=parallel-vector-map=,
+    =parallel-for-each=, =parallel-reduce=), and heavy fork-join + concurrent GC + repeated pool
+    create/shutdown cycles.
+- *Full Gates*:
+  - Official Gambit =build-module= (=C= + =js=, =(warnings)= enabled): *0 errors, 0 warnings*;
+    upstream hygiene *0 forbidden matches*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 warnings, 0 errors).
+  - *20 / 20* =p=12= parallel stress runs (0 hangs, 0 crashes).
+- *Compiled Benchmarks (Apple M2 Pro 12c, Before vs. Phase C27)*:
+  | Workload | Base =p=1= | C27 =p=1= | Base =p=4= | C27 =p=4= | Base =p=8= | C27 =p=8= | Base =p=12= | C27 =p=12= |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | =par_pfib_32= | =91ms= (=23.8M/s=) | *=34ms=* (*+2.69x*) | =32ms= (=67.3M/s=) | *=12ms=* (*182.1M/s*) | =33ms= (=65.4M/s=) | *=13ms=* (*+2.52x*) | =37ms= (=58.5M/s=) | *=13ms=* (*169.2M/s*, *+2.89x*) |
+  | =par_vmap_400k_g256= | =190ms= (=2.1M/s=) | *=6ms=* (*+30.9x*) | =100ms= (=4.0M/s=) | *=5ms=* (*87.5M/s*, *+22.0x*) | =30ms= (=13.1M/s=) | *=5ms=* (*+6.10x*) | =29ms= (=13.6M/s=) | *=6ms=* (*+5.10x*) |
+  | =par_reduce_400k_g256= | =176ms= (=2.3M/s=) | *=6ms=* (*+30.0x*) | =117ms= (=3.4M/s=) | *=5ms=* (*73.5M/s*, *+21.5x*) | =42ms= (=9.5M/s=) | *=12ms=* (*+3.64x*) | =34ms= (=11.8M/s=) | *=8ms=* (*+4.21x*) |
+
+* 34. Phase C28: Exception-Unwind Metacontinuation Coherency, Generator Cross-Call Fault Propagation & =(gambit effect)= Namespace Modularization
+
+** 34.1 Four Production Bugs Diagnosed & Eliminated
+1. *Silent Time-Travel / Double-Execution Corruption on Exception Unwind* (=srfi/226= + =gambit/effect=):
+   - Raising an exception inside =call-with-continuation-prompt=, suspending =with-handler=,
+     =with-capability-handler=, =make-generator=, =resume=, or composable continuation replay and
+     catching it in an outer =with-exception-catcher= unwound Gambit's C/Scheme stack without
+     popping the heap-allocated thread-local metacontinuation (=st.mc=, =st.marks=, =st.handlers=).
+   - Returning through an enclosing prompt popped the stale inner =pframe= and jumped back to its
+     dead =escape-k=, re-executing all post-catcher code a second time (reproduced live:
+     =after-count=2=, =(normal-result (normal-result caught-inner))=) and leaving
+     =continuation-prompt-available?= = =#t= plus leaked effect handlers.
+   - *Fix*: Added a lock-free scope-bound =%mc-eh-trampoline= (identified via unforgeable
+     =##closure-code= with a per-thread =(eh-outer-denv, eh-outer-proc, eh-tramp-denv, eh-tramp-proc)=
+     cache on =%tc-state=) installed *outside* =##continuation-capture= once per outer
+     exception-handler scope. Nested prompts/effects/yields incur a single =eq?= check with zero
+     =denv= allocation. On uncaught exception, =%mc-unwind-and-raise!= walks =st.mc= to the owning
+     scope boundary (distinguishing foreign outer trampolines when a handler clause throws after
+     =perform= already popped its prompt), runs generator unwind hooks, restores =st.mc/marks/barriers/handlers=,
+     and delivers to the exact outer catcher (and cleanly restores state if a continuable
+     =with-exception-handler= returns).
+2. *Generator Permanent Poisoning & Cross-Call Exception Bypass* (=gambit/effect/generator.scm=):
+   - Throwing on Call #1 left =gen.state= permanently stuck in =%GEN-RUNNING= (subsequent calls
+     failed with ="generator already running"= forever) and leaked =init-pf=/=gen.frame=.
+   - Throwing on Call #2..N (post-=yield=) inside a caller's =with-exception-catcher= bypassed Call
+     #2's catcher and crashed the process (exit 70) because resuming =sub-k= restored Call #1's
+     stale =denv=.
+   - *Fix*: Generator prompt frames carry =(eh-scope = caller-eh, unwind-hook = unwind-fn)=
+     (allocated once per generator in =make-generator=, zero alloc per yield/resume) updated on
+     every entry. Uncaught exceptions on Call #1..N (even across OS threads) pop the generator
+     frame, atomically release-store =gen.state := %GEN-DONE= (clearing =sub-k=), and deliver to
+     Call #N's exact catcher. Upgraded =%return-oneshot-same-denv!= and =%mc-try-reclaim-return!=
+     to perform a same-=dynwind=/=local=/=interrupt-mask= fast =denv= switch with
+     =___GC_WRITE_BARRIER= + =___WORD_STORE_RELAXED=, preserving *10,000 / 10,000 (100%)* in-place
+     one-shot stack rewinds across 5,000 yields even at top level.
+3. *Leaked =with-continuation-mark= Frames on Exception Unwind* (=srfi/226/226.scm=):
+   - Raising an exception inside =with-continuation-mark= outside any prompt skipped =%mark-pop-frame=
+     and permanently leaked marks on =st.marks=. Fixed by guarding unguarded non-tail
+     =%mark-dispatch= around a =(not inline)= =%mark-push-and-run!= so O(1) tail-recursive
+     =%mark-pop-ra= matching (100,000 tail iterations) is 100% preserved.
+4. *Two Subtle SMP Continuation Safety Races* (=gambit/effect/resume.scm=):
+   - Non-tail one-shot =%resume-nontail-oneshot-cont!= now allocates a frozen replay =pframe=
+     (=handler = #t=) so =caller-k= is never reclaimed in-place if =%return-oneshot-same-denv!=
+     falls back to =##continuation-return= under =denv= mismatch or active SATB marking.
+   - Concurrent =resume= vs. =resume-multishot= on the same =ONE_SHOT_LIVE= =effect-continuation=
+     now both call idempotent =%freeze-ec!= before entering =%resume-checked= whenever
+     =prev == %EC-MULTISHOT-COW=.
+5. *Subsystem Namespace Modularization of =(gambit effect)=*:
+   - Split the 901-line monolith =vendor/gambit/lib/gambit/effect/effect.scm= into 5 focused
+     submodules compiled inside a single =(block)= unit (zero dispatch overhead, =C= + =js= dual-target):
+     =types.scm= (=gambit/effect/types#=, 202 lines), =handler.scm= (=gambit/effect/handler#=, 286 lines),
+     =resume.scm= (=gambit/effect/resume#=, 233 lines), =capability.scm= (=gambit/effect/capability#=, 95 lines),
+     =generator.scm= (=gambit/effect/generator#=, 206 lines), plus =_internal#.scm= (132 lines),
+     thin 55-line =effect.scm= façade, and updated =makefile=. Added =macro-if-c-compiled= dual-target
+     support to =srfi/226/226.scm= as well.
+
+** 34.2 3-Layer Formal Verification, CPU-Adaptive Tests & Benchmarks
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=effect_unwind_and_multishot_freeze_smp.qnt=): 4/4 unit tests passed (=97 ms=,
+    including live =buggyUnwindReproTest=) + *=10,000= traces, 0 violations* (=576 ms=,
+    =seed=0xaa0d565027624805=).
+  - *Lean 4* (=EffectUnwindAndMultishotFreezeRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings
+    (=unwind_clears_inner_preserves_outer=, =unwind_terminates_traversed_generator=,
+    =generator_call2_delivers_to_caller_catcher=, =multishot_race_freezes_before_replay=,
+    =oneshot_win_rejects_promote_and_second_resume=).
+  - *CBMC =--mm pso=* (=effect-unwind-multishot-freeze-smp/harness.c=): =0 of 11 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_NO_UNWIND_ON_THROW=, =INJECT_BUG_GEN_CALL2_STALE_EH=,
+    =INJECT_BUG_RESUME_NO_FREEZE_ON_MULTISHOT=, =INJECT_BUG_NONTAIL_UNFROZEN_PFRAME=).
+- *CPU-Adaptive Adversarial Test Suites*:
+  - =vendor/gambit/lib/srfi/226/test/test.scm=: expanded from 134 to *147 / 147 assertions*
+    (Tests *10a--10d*: nested prompt + mark exception unwind with zero time-travel, top-level &
+    nested mark unwind, cross-catcher composable continuation replay fault, adaptive-P SMP
+    exception-unwind + continuable handler torture).
+  - =vendor/gambit/lib/gambit/effect/test/test.scm=: expanded from 401 to *453 / 453 assertions*
+    (Tests *11a--11f*: suspending handler body/clause & capability throws, generator Call #1 &
+    Call #2 post-yield throws with =dynamic-wind= cleanup, cross-thread generator fault propagation,
+    non-tail one-shot frozen anchor under =denv= mismatch + GC, adaptive-P SMP =resume= vs.
+    =resume-multishot= race on shared =ONE_SHOT_LIVE= continuation, adaptive-P SMP generator &
+    handler fault torture).
+- *Full Gates & Performance Verification*:
+  - Official Gambit =##build-module= (=C= + =js=, =(warnings)= enabled) for both =srfi/226= and
+    modularized =gambit/effect=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures).
+  - *40 / 40* =p=12= stress runs (20/20 pairs of =srfi/226= + =gambit/effect=).
+  - Generator one-shot stack rewinds: *10,000 / 10,000 (100%)* across 5,000 yields/resumes;
+    =effect_tail_resumptive= =w=4= *9.77M/s* (=P50=372us=), =effect_oneshot_suspend= =w=1= *1.50M/s*
+    (=P50=60us=) & =w=12= *9.15M/s*, =effect_generator_yield= =w=1= *1.02M/s* (=P50=96us=) &
+    =w=8= *4.44M/s*, =effect_multishot_cow= =w=1= *235k/s* (=P50=81us=).
+
+* 35. Phase C29: Transactional Post-=dynamic-wind= Metacontinuation Commit, Captured-Continuation Marks Inspection, Zero-Leak One-Shot Slot Clearing & =(srfi 226)= Namespace Modularization
+
+** 35.1 Three Production Bugs Diagnosed & Eliminated + Subsystem Modularization
+1. *Premature Metacontinuation Wipe Before =dynamic-wind= Unwinding* (=srfi/226/prompt.scm=,
+   =srfi/226/cont.scm=, =gambit/effect/handler.scm=, =gambit/effect/generator.scm=):
+   - =abort-current-continuation=, suspending =perform=, non-composable continuation invocation,
+     and generator =yield= mutated =st.mc=, =st.marks=, =st.barriers=, =st.handlers= (and
+     =gen.state := %GEN-SUSPENDED=) *before* =##continuation-graft= / =##continuation-return=
+     executed =dynamic-wind= =after= thunks.
+   - Live reproduction confirmed: an =after= thunk inside =abort-current-continuation= saw empty
+     marks =()= and =continuation-prompt-available? = #f=, and an =after= thunk raising an
+     exception caught inside the prompt left the enclosing prompt permanently destroyed
+     (=(caught #f)= instead of =(caught #t)=).
+   - *Fix*: Added an inline 2-load fast-path guard checking =(eq? (macro-denv-dynwind cur-denv)
+     (macro-denv-dynwind (##continuation-denv target-k)))= (zero overhead when no =dynamic-wind=
+     separates the jump). When =dynwind= differs, state updates are deferred into a post-unwind
+     =##continuation-graft= landing callback so =after= thunks observe intact prompts, marks, and
+     handlers, and raising inside an =after= thunk leaves enclosing prompts, handlers, and
+     generator unwind semantics 100% uncorrupted.
+2. *Captured-Continuation Marks Ignored by =(continuation-marks cont [tag])=* (=srfi/226/cont.scm=,
+   =srfi/226/marks.scm=):
+   - =(continuation-marks saved-k tag)= previously ignored =saved-k= and returned the *caller's*
+     =(current-continuation-marks tag)= (live repro: returned =(caller-wrong-val)= instead of
+     =(captured-val)=).
+   - *Fix*: Captured all three unforgeable closure-code sentinels (=%one-shot-closure-code=,
+     =%composable-closure-code=, =%noncomp-closure-code=) via non-inlined factories so
+     =%extract-any-cont-cell= extracts the underlying =%one-shot-cell= in O(1) (zero locks, zero
+     tables) and =(continuation-marks cont)= returns its exact captured mark frames across
+     composable, non-composable, =call/1cc= (including raw =call/1cc=), and one-shot continuations.
+3. *One-Shot Continuation GC Space Leak & Direct Stack Reclaim* (=srfi/226/state.scm=,
+   =srfi/226/cont.scm=):
+   - Exclusively winning =LIVE -> CONSUMED= CAS in =%invoke-one-shot-cell= now extracts locals
+     and immediately clears =cell= slots (=sub-k=, =prefix=, =marks=, =barriers=, =handlers=) so
+     retaining a consumed =call/1cc= / =call-with-one-shot-composable-continuation= closure pins
+     zero stack frames or heap graphs (while promoted =MULTISHOT_COW= cells strictly preserve all
+     slots for concurrent readers). One-shot composable & raw returns also use SATB-safe
+     =%return-oneshot-same-dynwind!= for O(1) stack reclamation.
+4. *Subsystem Namespace Modularization of =(srfi 226)=*:
+   - Split the 1,174-line monolith =vendor/gambit/lib/srfi/226/226.scm= into 5 focused submodules
+     compiled inside a single =(block)= unit (zero dispatch overhead, =C= + =js= dual-target):
+     =state.scm= (=srfi/226/state#=, 293 lines), =unwind.scm= (=srfi/226/unwind#=, 110 lines),
+     =prompt.scm= (=srfi/226/prompt#=, 270 lines), =cont.scm= (=srfi/226/cont#=, 561 lines),
+     =marks.scm= (=srfi/226/marks#=, 158 lines), plus =_internal#.scm= (151 lines), thin 52-line
+     =226.scm= façade, and updated =makefile=.
+
+** 35.2 3-Layer Formal Verification, CPU-Adaptive Tests & Benchmarks
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=srfi226_transactional_wind_and_oneshot_clear_smp.qnt=): 5/5 unit tests passed
+    (=63 ms=, including live =buggyEagerWipeReproTest=) + *=10,000= traces, 0 violations*
+    (=75 ms=, =seed=0x5ced9ec5581b5731=).
+  - *Lean 4* (=Srfi226TransactionalWindAndOneshotClearRefinement.lean=): 4 theorems, *0 =sorry=*,
+    0 warnings (=transactional_unwind_normal_commit=,
+    =transactional_unwind_after_throw_preserves_prompt=,
+    =oneshot_consume_clears_slots_and_blocks_promote=,
+    =multishot_promotion_preserves_subk_and_marks=).
+  - *CBMC =--mm pso=* (=srfi226-transactional-wind-oneshot-clear-smp/harness.c=): =0 of 13 failed=
+    + *4/4 negative mutants caught* (=INJECT_BUG_EAGER_WIPE_BEFORE_AFTER_THUNK=,
+    =INJECT_BUG_CLEAR_ON_MULTISHOT=, =INJECT_BUG_SKIP_ONESHOT_CLEAR=,
+    =INJECT_BUG_IGNORE_CONT_MARKS=).
+- *CPU-Adaptive Adversarial Test Suites*:
+  - =vendor/gambit/lib/srfi/226/test/test.scm=: expanded from 147 to *163 / 163 assertions*
+    (Tests *11a--11d*: transactional =dynamic-wind= abort completing & throwing, exact
+    =(continuation-marks k)= across all 4 continuation types + consumed clear vs. promoted
+    preservation, transactional non-composable =after=-thunk throw, adaptive-P SMP torture).
+  - =vendor/gambit/lib/gambit/effect/test/test.scm=: expanded from 453 to *459 / 459 assertions*
+    (Tests *12a--12c*: transactional =dynamic-wind= =perform= completing & throwing with live outer
+    handler check, generator =yield= =after=-thunk throw -> =DONE=, adaptive-P SMP torture).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module= (=C= + =js=, =(warnings)= enabled) for both modularized
+    =srfi/226= and =gambit/effect=: *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures).
+  - *40 / 40* =p=12= stress runs (20/20 pairs of =srfi/226= + =gambit/effect=).
+  - SRFI-226 throughput (Apple M2 Pro 12c): =s226_prompt_noop= =w=1= *1.06M/s* (=w=8= *7.19M/s*),
+    =s226_call_1cc= =w=1= *0.99M/s* (=w=12= *5.07M/s*), =s226_1shot_comp= =w=1= *752k/s* (=w=12=
+    *3.68M/s*).
+
+* 36. Phase C30: =(gambit fiber)= Cross-Thread/Cross-Scheduler =%fk-sched= Ownership, Non-Blocking =try-send/recv= & Single-Word Packed-Tail Linearizable =fiber-channel-close!=
+** 36.1 Root Causes Fixed & Packed-Tail Linearizability Protocol
+1. *External OS-Thread Crash (=SIGSEGV=) & Cross-Scheduler Steal on Channel Wakeups*:
+   - Previously, =fiber-send!= and =fiber-recv!= assumed every channel waker ran on the same
+     =run-fibers= carrier as the parked waiter and dereferenced =(%carrier-wctx)= under
+     =(declare (not safe))=. Calling =(fiber-send! ch val)= from an external OS thread crashed
+     with =SIGSEGV (exit 139)=; calling across two independent =run-fibers= pools stole the
+     parked =%fiber-k= onto the wrong scheduler, corrupting sharded quiescence counters.
+   - *Fix*: Added immutable field 5 =(%fk-sched)= to =%fiber-k= (initialized once at allocation
+     in =%make-fiber-k=) and =%wake-fk!= routing (same-scheduler carrier -> fast local LIFO;
+     external OS thread or foreign scheduler -> target scheduler's lock-free =global-q= + OS
+     parker wake). Added safe non-carrier OS-thread fallback in =fiber-send!= / =fiber-recv!=.
+2. *Non-Blocking Channel API & Single-Word Packed-Tail Linearizable Close*:
+   - Added =fiber-try-send!=, =fiber-try-recv!=, =fiber-channel-close!=, and
+     =fiber-channel-closed?= (exported in both =fiber#.scm= and =fiber.sld=).
+   - *Split-Flag Close Race Caught Under =p=12= Stress & Fixed*: An initial split =ch.closed=
+     flag allowed (a) a pre-close sender that won =tail= CAS to be preempted before writing
+     =seq[idx]= while a receiver saw =closed=1= + =seq[idx] < 2*pos+1= and returned premature
+     =#!eof=, and (b) a preempted sender to claim a ring slot after =close!=.
+   - *Fix*: Eliminated the separate =closed= field and packed =ch.tail= as a single atomic word
+     =(pos << 1) | closed_bit= (zero extra cache-line loads on the send hot path). Senders
+     atomically verify =(raw_t & 1) == 0= inside the =CAS(tail, raw_t, (pos + 1) << 1)= slot
+     claim; =fiber-channel-close!= atomically seals bit 0 via =%ch-seal-tail-seq!= (=seq_cst=
+     CAS loop), permanently freezing =final_tail = raw_t >> 1=, then drains =rx-fast=, =tx-fast=,
+     =rwq=, and =swq= with Dekker re-checks. Closed receivers call =%ch-drain-closed-or-eof!=,
+     returning =#!eof= *only* once =head >= final_tail= so every pre-close claimed item is
+     linearizably drained with exact conservation (=sent_cnt == recv_cnt=).
+   - Also cleared =ctx.lifo-n= (=___ctx_f[15]=) defensively on E-core straggler LIFO spills.
+
+** 36.2 3-Layer Formal Verification, CPU-Adaptive Tests & Benchmarks
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=fiber_channel_close_and_cross_sched_wake_smp.qnt=): 5/5 unit tests passed +
+    *=10,000= traces, 0 violations* (=seed=0x9b33b23e322afc86=).
+  - *Lean 4* (=FiberChannelCloseAndCrossSchedWakeRefinement.lean=): 4 theorems, *0 =sorry=*,
+    0 warnings.
+  - *CBMC =--mm pso=* (=fiber-channel-close-cross-sched-smp/harness.c=): =0 of 12 failed= across
+    all 3 models (cross-scheduler wake routing, 2-thread PSO Dekker close vs =rx-fast= park, and
+    3-thread PSO packed-tail =(pos << 1) | closed_bit= Sender/Closer/Receiver conservation) +
+    *5/5 negative mutants caught* (=INJECT_BUG_BLIND_CALLER_LIFO=, =INJECT_BUG_CLOSE_NO_FENCE=,
+    =INJECT_BUG_PARK_SKIP_CLOSED_RECHECK=, =INJECT_BUG_CLOSE_SKIP_WAKE_DRAIN=,
+    =INJECT_BUG_SPLIT_CLOSED_FROM_TAIL=).
+- *CPU-Adaptive Adversarial Test Suite*:
+  - =vendor/gambit/lib/gambit/fiber/test/test.scm=: expanded to *77 / 77 assertions* covering
+    external OS-thread <-> fiber bidirectional bridges (=cap=4, 0=), cross-scheduler
+    (=sched-A <-> sched-B=) bridges (=cap=4, 0=), =fiber-try-send!= / =fiber-try-recv!= /
+    idempotent =fiber-channel-close!= drain ordering, and adaptive-P concurrent close-vs-send/recv
+    linearizability stress (=cap in {0, 1, 2, 4, 8}= with GC).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "fiber"= (=C= + =js=, =((module-ref gambit/fiber) (warnings))=):
+    *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*; standalone =(import (gambit fiber))=
+    verified cleanly without pre-importing =(gambit concurrent)=.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x ={fiber, effect, srfi/226, concurrent,
+    srfi/230, parallel}= x 4 rounds, 0 failures).
+  - *20 / 20* =p=12= =(gambit fiber)= stress runs (400/400 concurrent close-race rounds, 0 failures).
+  - MPMC =fiber-channel= (=cap=64=, 100k msgs, Apple M2 Pro 12c): =w=1= *1.03M ops/s*,
+    =w=4= *2.03M ops/s*, =w=8= *2.96M ops/s* (SPSC: =w=1= *1.49M ops/s*, =w=8= *1.66M ops/s*).
+
+* 37. Phase C31: =(gambit parallel)= SATB-Safe Futures, Zero-Leak Thunk Clearing, Idempotent Shutdown, Type Safety & 5-Subsystem Namespace Modularization
+** 37.1 Bugs Fixed & Subsystem Modularization
+1. *SATB Pre-Write Barrier Race on =ws-future= State Transitions*:
+   - Previously, =%future-state-cas-acqrel!= and =%future-state-store-rel!= ran non-atomic
+     =___GC_WRITE_BARRIER= followed by raw =___atomic_word_cas= / =___atomic_word_store=.
+   - *Fix*: Upgraded =%future-state-cas-acqrel!= to =___gc_atomic_slot_cas= and
+     =%future-state-store-rel!= / =%future-thunk-clear!= to =___gc_atomic_slot_exchange= so
+     concurrent SATB marking shades the exact overwritten heap referent atomically with zero
+     load-then-store race.
+2. *Post-Completion Closure Retention Leak in =ws-future=*:
+   - Previously, =ws-future.thunk= was =read-only:= and retained its entire captured closure
+     graph for the lifetime of the future even after completion.
+   - *Fix*: Made =ws-future.thunk= mutable and eagerly clear it to =#f= via =%future-thunk-clear!=
+     (SATB-barriered release exchange) immediately after the single =CAS(pending -> running)=
+     winner loads the thunk and before releasing =('ok . val)= / =('err . exc)= into =state=.
+3. *Concurrent Idempotent =work-stealing-pool-shutdown!= & Post-Shutdown Submission Guard*:
+   - Upgraded =shutdown-flag= to a 3-state atomic protocol (=0=running -> 1=shutting-down ->
+     2=shutdown-done=) via =CAS(0 -> 1)=. Strictly one caller broadcasts and joins worker threads;
+     concurrent or repeat callers block on =inject-cv= until state reaches =2=, guaranteeing zero
+     duplicate =thread-join!= and quiescence before return. Non-worker =pool-submit!= skips
+     enqueuing to =inject-queue= once shutdown begins (post-shutdown futures execute cleanly on
+     the forcing thread via =future-run-once!=).
+4. *Public API Argument Validation Under =(declare (not safe))=*:
+   - Added explicit type checks across all public deque, pool, future, and fork-join combinator
+     APIs, eliminating live =SIGSEGV= crashes (e.g., =(future-force 123)=) in favor of clean
+     Scheme errors.
+5. *5-Subsystem Namespace Modularization*:
+   - Split the monolithic 792-line =parallel.scm= into 5 dedicated internal namespaces inside a
+     single =(block)= compilation unit (=_internal#.scm=, thin 52-line =parallel.scm=, updated
+     =makefile=): =atomics.scm= (=gambit/parallel/atomics#=), =deque.scm=
+     (=gambit/parallel/deque#=), =pool.scm= (=gambit/parallel/pool#=), =future.scm=
+     (=gambit/parallel/future#=), and =combinators.scm= (=gambit/parallel/combinators#=).
+
+** 37.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=parallel_future_satb_and_pool_shutdown_smp.qnt=): 5/5 unit tests passed (=75 ms=,
+    including =buggyThunkLeakDetectedTest= and =buggyDuplicateJoinDetectedTest=) + *=10,000=
+    traces, 0 violations* (=630 ms=, =seed=0x5bbb7ba446d38339=).
+  - *Lean 4* (=ParallelFutureSatbAndPoolShutdownRefinement.lean=): 4 theorems, *0 =sorry=*,
+    0 warnings (=future_run_once_unique_winner_clears_thunk=,
+    =future_done_implies_thunk_cleared_and_satb_shaded=, =shutdown_cas_unique_joiner=,
+    =shutdown_return_implies_workers_joined=).
+  - *CBMC =--mm pso=* (=parallel-future-satb-shutdown-smp/harness.c=): =0 of 15 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_SKIP_THUNK_CLEAR=,
+    =INJECT_BUG_RELEASE_BEFORE_THUNK_CLEAR=, =INJECT_BUG_SKIP_SATB_SHADE=,
+    =INJECT_BUG_NONATOMIC_SHUTDOWN=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "parallel"= (=C= + =js=, =((module-ref gambit/parallel)
+    (warnings))=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/gambit/parallel/test/test.scm=: expanded from 37 to *158 / 158 assertions*
+    passing at =p=1=, =p=4=, and =p=12=.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x ={fiber, effect, srfi/226, concurrent,
+    srfi/230, parallel}= x 4 rounds, 0 failures) + *20 / 20* =p=12= =(gambit parallel)= stress.
+  - Apple M2 Pro throughput: =vmap w=1= *6.06 Melems/s* (vs. 5.95 before), =pfib(32) w=1=
+    *0.406 s* (vs. 0.677 s before, benefiting from eager thunk clearing).
+
+* 38. Phase C32: =(gambit fiber)= Structured Nursery Cancellation, LIFO-Closure Livelock Fix, Outside-=run-fibers= Crash Guard & Cross-Scheduler Nursery Validation
+** 38.1 Bugs Fixed & Cooperative Structured Cancellation
+1. *Live =SIGSEGV= on =(fiber-yield)= Outside =run-fibers=*:
+   - Previously, =(fiber-yield)= unconditionally called =(##continuation-capture %yield-cont!)=,
+     dereferencing =(%carrier-wctx)= (=#f=) inside =%yield-push-and-pop-c!= under
+     =(declare (not safe))= and crashing with =SIGSEGV (exit 139)=.
+   - *Fix*: Validate =(%worker-ctx? (%carrier-wctx))= at entry to =fiber-yield= and raise
+     =(%outside-run-fibers-error!)= cleanly.
+2. *Private =ctx.lifo= Closure Starvation Livelock (=spawn.scm= & =scheduler.scm=)*:
+   - Caught live under =p=1= error-cancellation testing: =fiber-spawn= places newly-spawned thunk
+     closures into the worker's private =ctx.lifo= slot (unreachable by work-stealers), but both
+     =%yield-push-and-pop-c!= and =%sched-switch-next!= gated =ctx.lifo= dispatch on
+     =%fiber-k?= (=___STRUCTUREP(___lifo)=). Whenever yielding fibers kept =ctx.dq= non-empty,
+     the newly-spawned closure in =ctx.lifo= starved permanently (infinite livelock).
+   - *Fix*: Removed the =%fiber-k?= / =___STRUCTUREP= gate on =ctx.lifo= in both
+     =%yield-push-and-pop-c!= and =%sched-switch-next!=, copying =ctx.lifo-n= into =ctx.picked-n=,
+     clearing both =ctx.lifo= and =ctx.lifo-n= (fixing the stale nursery GC retention leak too),
+     and grafting non-=%fiber-k= closures to =%worker-run-task=. Even when =streak == 8=, one
+     =dq= pop resets =streak = 0= so =ctx.lifo= is guaranteed to run within <= 2 yields.
+3. *Cross-Scheduler Nursery Spawn Guard*:
+   - =(fiber-spawn thunk n)= now verifies =(eq? (%nursery-sched n) (%wctx-sched ctx))= before
+     touching batched nursery credits, rejecting cross-scheduler nursery misuse cleanly.
+4. *Lock-Free Structured Nursery Cooperative Cancellation (=nursery-cancel!=, =nursery-cancelled?=)*:
+   - Added a 128B-padded =cancelled= fxatom field to =nursery= and exported =nursery-cancel!=
+     and =nursery-cancelled?= in both =fiber#.scm= and =fiber.sld= (safe from both fibers and
+     external OS threads).
+   - =%nursery-record-error!= automatically sets =cancelled = 1= with =seq_cst= before publishing
+     =has-err?= so all sibling fibers observe cancellation immediately, while =with-nursery=
+     still strictly waits for =active == 0= (all =with-finally= cleanups complete) before
+     returning or re-raising =first-err=.
+
+** 38.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=fiber_nursery_cancel_and_guards_smp.qnt=): 5/5 unit tests passed (=66 ms=,
+    including =buggyErrorWithoutCancelDetectedTest= and =buggyEarlyExitOnCancelDetectedTest=) +
+    *=10,000= traces, 0 violations* (=230 ms=, =seed=0xc1f2ac6c70dbce86=).
+  - *Lean 4* (=FiberNurseryCancelAndGuardsRefinement.lean=): 4 theorems, *0 =sorry=*, 0 warnings
+    (=record_error_implies_cancelled_and_preserves_first=,
+    =cancel_is_idempotent_and_preserves_error=, =exit_requires_zero_active=,
+    =spawn_guard_rejects_outside_and_foreign=).
+  - *CBMC =--mm pso=* (=fiber-nursery-cancel-guards-smp/harness.c=): =0 of 16 failed= + *5/5
+    negative mutants caught* (=INJECT_BUG_ERROR_SKIPS_CANCEL=, =INJECT_BUG_CANCEL_NO_FENCE=,
+    =INJECT_BUG_UNCHECKED_YIELD_OUTSIDE=, =INJECT_BUG_UNCHECKED_FOREIGN_NURSERY=,
+    =INJECT_BUG_SKIP_LIFO_CLOSURE=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "fiber"= (=C= + =js=, =((module-ref gambit/fiber) (warnings))=):
+    *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/gambit/fiber/test/test.scm=: expanded from 77 to *88 / 88 assertions*
+    passing at =p=1=, =p=4=, and =p=12=.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x ={fiber, effect, srfi/226, concurrent,
+    srfi/230, parallel}= x 4 rounds, 0 failures) + *25 / 25* fiber stress runs (=20x p=12= +
+    =5x p=1=, 0 failures).
+  - MPMC =fiber-channel= (=cap=64=, 100k msgs, Apple M2 Pro): =w=1= *1.04M ops/s*, =w=4=
+    *2.08M ops/s*, =w=8= *3.20M ops/s* (+8.2% vs. 2.96M/s prior).
+
+* 39. Phase C33: =(srfi 230)= Bounds Safety, Load/Store Memory-Order Conformance, 128B-Padded =atomic-pair= & Lazy-Alloc =atomic-pair-compare-and-swap!=
+** 39.1 Bugs Fixed & Conformance Hardening
+1. *Out-of-Bounds =SIGSEGV= / Heap Corruption in =vector-atomic-*=*:
+   - Previously, =vector-atomic-ref=, =vector-atomic-set!=, =vector-atomic-swap!=, and
+     =vector-atomic-cas!= indexed directly into raw vector bodies under =(declare (not safe))=
+     with zero vector or range validation, causing immediate =SIGSEGV (exit 139)= or arbitrary
+     out-of-bounds heap writes on bad indices.
+   - *Fix*: Added =macro-check-vector-index= validating =(##vector? vec)=, =(##fixnum? idx)=,
+     and =0 <= idx < (##vector-length vec)=, raising standard Gambit type/range exceptions.
+2. *SRFI-230 Load/Store Memory-Order Lattice Enforcement*:
+   - Added =macro-load-order->code= (rejecting ='release= and ='acquire-release= on
+     =atomic-box-ref=, =atomic-fxbox-ref=, =atomic-pair-ref=, =vector-atomic-ref=) and
+     =macro-store-order->code= (rejecting ='acquire= and ='acquire-release= on
+     =atomic-flag-clear!=, =atomic-box-set!=, =atomic-fxbox-set!=, =atomic-pair-set!=,
+     =vector-atomic-set!=), while preserving all 5 memory orders on RMW ops and =atomic-fence=.
+3. *128B Cache-Line Padding on =atomic-pair= & Lazy-Alloc / Valid-Load-Order =atomic-pair-compare-and-swap!=*:
+   - Upgraded =make-atomic-pair= from a 1-word vector to a 16-word (128B) cache-line-padded cell
+     matching =atomic-flag=, =atomic-box=, and =atomic-fxbox= to eliminate cross-core L2 false
+     sharing on Apple Silicon.
+   - Fixed =atomic-pair-compare-and-swap!= so the speculative read before CAS maps RMW
+     ='release= -> ='relaxed= and ='acquire-release= -> ='acquire= (avoiding spurious =seq_cst=
+     hardware barriers on ='release= / ='acquire-release= calls), and deferred =(##cons des-car
+     des-cdr)= lazily inside the match branch (0 heap allocations on fast-fail mismatch).
+
+** 39.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=srfi230_atomic_pair_cas_and_order_smp.qnt=): 5/5 unit tests passed (=69 ms=,
+    including =buggyRawLoadOrderDetectedTest= and =buggyEagerAllocDetectedTest=) + *=10,000=
+    traces, 0 violations* (=278 ms=, =seed=0x42011ee5557c6be1=).
+  - *Lean 4* (=Srfi230AtomicPairCasAndOrderRefinement.lean=): 4 theorems, *0 =sorry=*, 0
+    warnings (=pair_cas_mismatch_zero_alloc=, =pair_cas_match_linearizable_and_satb_shaded=,
+    =load_store_order_guards_exact=, =vector_atomic_bounds_guard_safe=).
+  - *CBMC =--mm pso=* (=srfi230-atomic-pair-cas-order-smp/harness.c=): =0 of 11 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_EAGER_ALLOC_ON_MISMATCH=,
+    =INJECT_BUG_RELEASE_LOAD_ORDER=, =INJECT_BUG_SKIP_SATB_SHADE_ON_PAIR_CAS=,
+    =INJECT_BUG_UNCHECKED_VEC_OOB=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "230"= (=C= + =js=, =((module-ref srfi/230) (warnings))=):
+    *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/srfi/230/test/test.scm=: expanded from 68 to *121 / 121 assertions*
+    covering load/store order rejection, =vector-atomic-*= bounds checks, modular fixnum
+    wraparound, all-5-order =atomic-pair-compare-and-swap!=, and adaptive-P lock-free Treiber
+    stack + stamped =atomic-pair= CAS conservation with concurrent =##gc=.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *20 / 20* =p=12= =(srfi 230)= stress runs.
+  - =atomic-pair-compare-and-swap!= mismatch fast path: *1.35 Mops/s* (0 cons allocations).
+
+* 40. Phase C34: =(gambit effect)= Zero-Leak Continuation & Generator Detachment + Public API Validation
+** 40.1 Bugs Fixed
+1. *Live =SIGSEGV= on Invalid =(gambit effect)= Public API Arguments*:
+   - Previously, =(perform 123)=, =(perform-cap 123)=, and =(effect-name 123)= dereferenced
+     unvalidated structures under =(declare (not safe))= and crashed with =SIGSEGV (exit 139)=
+     (or read garbage words out of symbols like =(perform 'not-an-effect)=).
+   - *Fix*: Added explicit argument validation to =effect-name=, =perform=, =perform-cap=,
+     =call-with-tail-capability=, =call-with-suspend-capability=, and
+     =call-with-effect-handler=.
+2. *Consumed One-Shot =effect-continuation= Memory Leak on Slow Paths*:
+   - Previously, only the 1-arg empty-prefix/marks/handlers fast path of =resume= cleared
+     captured slots on a consumed one-shot continuation. Any 0-arg, multi-arg, or
+     nested-prompt/marked one-shot =effect-continuation= permanently retained its captured
+     =sub-k=, =pframe=, =prefix=, =marks=, =handlers=, and =frame=.
+   - *Fix*: Made =prefix=, =marks=, and =handlers= mutable on =effect-continuation=, added
+     =%clear-consumed-ec!= clearing all 6 slots, and invoke it strictly after extracting local
+     copies whenever =resume= wins =CAS(LIVE -> CONSUMED)= (and strictly never on
+     =MULTISHOT_COW= or =resume-multishot=).
+3. *Generator Caller Metacontinuation & Handler-Stack Pinning Leak*:
+   - Previously, a generator's reusable =mc-cell= and =h-cell= retained their =cdr= pointing to
+     the previous caller's entire metacontinuation and handler chain while suspended between
+     yields and permanently after completion (=DONE=).
+   - *Fix*: Detach =mc-cell= / =h-cell= =cdr= to ='()= and clear unfrozen =pframe= fields on
+     every yield (before release-storing =SUSPENDED=), clear all reusable cells on =%generator=
+     in =%gen-finish!= (before release-storing =DONE=), and detach unfrozen =mc-cell= / =h-cell=
+     =cdr= on exception unwind. Preserves 100% (=199,999 / 199,999=) in-place one-shot stack
+     rewinds.
+
+** 40.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=effect_ec_and_gen_zero_leak_smp.qnt=): 5/5 unit tests passed (=197 ms=, including
+    =buggySlowEcLeakDetectedTest= and =buggyGenCallerMcLeakDetectedTest=) + *=10,000= traces,
+    0 violations* (=275 ms=, =seed=0xded8b401259a74e0=).
+  - *Lean 4* (=EffectEcAndGenZeroLeakRefinement.lean=): 4 theorems, *0 =sorry=*, 0 warnings
+    (=oneshot_resume_clears_all_slots_and_blocks_reuse=,
+    =multishot_promote_preserves_slots_across_replays=, =gen_yield_and_finish_detach_caller_mc=,
+    =public_api_guards_reject_bad_args=).
+  - *CBMC =--mm pso=* (=effect-ec-gen-zero-leak-smp/harness.c=): =0 of 11 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_SKIP_SLOW_EC_CLEAR=,
+    =INJECT_BUG_CLEAR_MULTISHOT_EC=, =INJECT_BUG_RETAIN_GEN_CALLER_MC=,
+    =INJECT_BUG_UNCHECKED_PERFORM_ARG=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "effect"= (=C= + =js=, =((module-ref gambit/effect)
+    (warnings))=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/gambit/effect/test/test.scm=: expanded from 459 to *499 / 499 assertions*
+    passing at =p=1=, =p=4=, and =p=12=.
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *20 / 20* =p=12= =(gambit effect)= stress runs.
+  - =gen_yield_100k= (Apple M2 Pro): *0.66M/s* (vs. 0.45M/s before), *199,999 / 199,999* (100%)
+    in-place one-shot stack rewinds preserved.
+
+* 41. Phase C35: =(srfi 226)= Raw =call/1cc= Transactional Control-State Restore + Public API Validation
+** 41.1 Bugs Fixed
+1. *Fatal VM Crash & Zombie Prompts/Marks/Handlers on Raw =call/1cc= Escape*:
+   - Previously, the ='raw= branch of =call/1cc= (taken when the requested prompt tag is not
+     active) stored ='()= for =prefix= and =handlers= without freezing active outer =mc= frames,
+     =%capture-1cc-raw!= dropped =prefix= and =handlers=, and =%invoke-raw-parts= never restored
+     =st.mc=, =st.marks=, =st.barriers=, or =st.handlers=. Escaping an inner
+     =call-with-continuation-prompt= + =with-continuation-mark= + =with-handler= via raw
+     =call/1cc= left zombie prompts/marks/effect handlers behind; a subsequent =(perform ...)=
+     crashed the VM with =*** FATAL ERROR -- Break restore source frame is outside its stack grant=.
+   - *Fix*:
+     - Freeze non-empty =mc= via =%freeze-mc-prefix!= and capture full =(mc, marks, barriers,
+       handlers)= in =call/1cc='s ='raw= branch and =%capture-1cc-raw!=.
+     - Updated =%invoke-raw-parts= (and callers =%invoke-raw-cell= and =%invoke-one-shot-cell=)
+       to transactionally restore =(st.mc, st.marks, st.barriers, st.handlers)=: directly before
+       jump when =(%mc-same-dynwind? sub-k)= holds (preserving =%return-oneshot-same-dynwind!=
+       O(1) stack reclaim), or inside a post-unwind landing thunk via =##continuation-graft=
+       when =dynamic-wind= frames separate caller and target so =after=-thunks observe intact
+       inner prompts/marks/handlers and raising inside an =after=-thunk rolls back cleanly.
+2. *Live =SIGSEGV= on Invalid =(srfi 226)= Public API Arguments*:
+   - Under =(declare (not safe))=, calling =(call-with-continuation-prompt 123)= or passing
+     non-procedures, non-prompt-tags, or a non-list =key-list= to =continuation-mark-set->list*=
+     crashed with =SIGSEGV (exit 139)=.
+   - *Fix*: Added explicit fast inline validation (=procedure?=, fast =eq? tag %default-prompt-tag=
+     or =continuation-prompt-tag?=, =list?=) across =prompt.scm=, =cont.scm=, and =marks.scm=.
+
+** 41.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=srfi226_raw_call1cc_transactional_restore_smp.qnt=): 5/5 unit tests passed
+    (=61 ms=) + *=10,000= traces, 0 violations* (=438 ms=, =seed=0xe520db11e2c913bd=).
+  - *Lean 4* (=Srfi226RawCall1ccTransactionalRestoreRefinement.lean=): 4 theorems, *0 =sorry=*,
+    0 warnings (=raw_fast_restore_eliminates_zombies=,
+    =raw_dynwind_complete_preserves_after_and_restores_cap=,
+    =raw_dynwind_throw_preserves_inner_scope=, =prompt_args_guard_rejects_invalid=).
+  - *CBMC =--mm pso=* (=srfi226-raw-call1cc-restore-smp/harness.c=): =0 of 16 failed= + *4/4
+    negative mutants caught* (=INJECT_BUG_SKIP_RAW_MC_RESTORE=,
+    =INJECT_BUG_EAGER_RAW_WIPE_BEFORE_AFTER=, =INJECT_BUG_SKIP_RAW_BARRIER_CHECK=,
+    =INJECT_BUG_UNCHECKED_PROMPT_PROC=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"= (=C= + =js=, =((module-ref srfi/226) (warnings))=):
+    *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - Live cross-module reproducer (=raw call/1cc= escaping prompt + mark + =with-handler=,
+    followed by =perform=): returns =(escaped-ok #f () clean-unhandled)= with 0 crashes.
+  - =vendor/gambit/lib/srfi/226/test/test.scm=: expanded to *202 / 202 assertions* passing at
+    =p=1=, =p=4=, and =p=12= (raw escape, nested outer prompt preservation, =dynamic-wind=
+    normal/throwing =after=-thunk, promoted multi-shot replay, 22 API validation checks, and
+    adaptive-P SMP torture with concurrent =##gc=).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *20 / 20* =p=12= =(srfi 226)= stress runs.
+  - Microbenchmarks (Apple M2 Pro, =p=12=): prompted =call/1cc= *0.164 Mops/s*, raw =call/1cc=
+    escaping inner prompt *0.221 Mops/s*.
+
+* 42. Phase C36: Transactional Post-=dynamic-wind= Composition, Continuation-Barrier Enforcement & Aliased One-Shot Stack-Span Safety (=(srfi 226)= + =(gambit effect)=)
+** 42.1 Bugs Fixed
+1. *Caller =dynamic-wind= =after=-Thunk Control-State Pollution & Foreign Effect-Handler Hijack*:
+   - Previously, =(srfi 226)= composable continuation replay (=%composable-replay-1!=,
+     =%composable-oneshot-replay-1!=, =%invoke-composable-parts=, =%invoke-composable-cell=),
+     =(gambit effect)= resumption (=%resume-nontail-oneshot-cont!=, =%resume-checked-1!=,
+     =%resume-checked=), and generator resumption (=%gen-resume-swap-cont!=) eagerly mutated
+     =st.mc=, =st.marks=, =st.barriers=, and =st.handlers= *before* calling
+     =##continuation-return sub-k=.
+   - When crossing =dynamic-wind= frames, the caller's =after=-thunk observed the target's
+     not-yet-entered prompts, marks, and effect handlers. Performing an effect inside the
+     caller's =after=-thunk was hijacked by the suspended body's inner handler (returning
+     =(ZOMBIE-INNER-HANDLER 77)= instead of =42=).
+   - *Fix*: Added fast inline =same-dynwind= checks across all 7 replay/resume entry points:
+     when =dynwind= matches, commit directly with zero extra allocation; when crossing
+     =dynamic-wind=, defer =st= commit to a post-unwind landing thunk via
+     =##continuation-graft= so =after=-thunks observe pure caller state and throwing inside
+     an =after=-thunk rolls back cleanly.
+2. *Complete =call-with-continuation-barrier= Bypass via Composable Continuations, =resume=, & Generators*:
+   - Because =call-with-continuation-barrier= maintains =st.barriers= via =dynamic-wind=,
+     unwinding the barrier's =after=-thunk after an eager commit wiped the active barrier
+     token before entering =sub-k=, allowing both =(srfi 226)= composable continuations and
+     =(gambit effect)= =resume= / =resume-multishot= / generators to capture or suspend
+     straight past an enclosing continuation barrier.
+   - *Fix*: Committing =caller-barriers= inside the post-unwind =##continuation-graft=
+     landing thunk restores the active barrier token immediately after the barrier's
+     =after=-thunk unwinds, strictly enforcing barriers across composable replay, one-shot
+     and multi-shot =resume=, and generator resumption.
+3. *Live =SIGSEGV= / Stack-Grant UAF on Aliased One-Shot Continuations in =(srfi 226)=*:
+   - Destructively reclaiming =sub-k='s raw stack span via =___try_return_oneshot_fiber_cont=
+     (Fast Path B) in =%composable-oneshot-replay-1!= and =%invoke-raw-parts= erased =sub-k='s
+     stack-grant marks even when another live continuation's break chain still referenced
+     =sub-k= (e.g. =caller-k= captured directly above =sub-k= without aborting first in
+     =call-with-one-shot-composable-continuation=, or a nested =k2= captured inside =call/1cc='s
+     receiver). Both patterns crashed with =SIGSEGV (exit 139)= / =Break restore source frame
+     is outside its stack grant=.
+   - *Fix*: Switched =%composable-oneshot-replay-1!= and =%invoke-raw-parts= to
+     non-destructive =##continuation-return= so aliased break chains remain valid across
+     arbitrary capture/invocation orders.
+
+** 42.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=composable_and_effect_resume_dynwind_barrier_smp.qnt=): 5/5 unit tests passed
+    (=594 ms=, including =buggyEagerCommitDetectedTest=) + *=10,000= traces, 0 violations*
+    (=2829 ms=, =seed=0xfa696991fc6b918e=).
+  - *Lean 4* (=ComposableAndEffectResumeDynwindBarrierRefinement.lean=): 4 theorems,
+    *0 =sorry=*, 0 warnings (=fast_same_dynwind_commits_directly_with_barrier=,
+    =winding_after_thunk_sees_pure_caller_state=,
+    =winding_landing_restores_barrier_and_blocks_bypass=,
+    =winding_after_throw_preserves_caller_state=).
+  - *CBMC =--mm pso=* (=composable-effect-resume-dynwind-barrier-smp/harness.c=):
+    =0 of 206 failed= + *4/4 negative mutants caught* (=INJECT_BUG_EAGER_COMMIT_BEFORE_AFTER=,
+    =INJECT_BUG_BARRIER_WIPED_BY_AFTER_THUNK=, =INJECT_BUG_STALE_UFRAME_ON_AFTER_THROW=,
+    =INJECT_BUG_CLEAR_MULTISHOT_SLOTS=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "226"= and =##build-module "effect"= (=C= + =js=,
+    =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/srfi/226/test/test.scm=: expanded from 202 to *211 / 211 assertions*
+    passing at =p=1=, =p=4=, and =p=12= (including 5,000-iteration regression tests for both
+    aliased one-shot stack-span crashes and adaptive-P SMP barrier/winding torture).
+  - =vendor/gambit/lib/gambit/effect/test/test.scm=: expanded from 499 to *507 / 507 assertions*
+    passing at =p=1=, =p=4=, and =p=12= (caller =after=-thunk isolation, throwing =after=-thunk
+    rollback, barrier enforcement across one-shot =resume=, =resume-multishot=, and generators,
+    and adaptive-P SMP torture).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *40 / 40* =p=12= stress runs (=20x srfi/226 + 20x effect=).
+  - 200,000-iteration direct =call-with-one-shot-composable-continuation= stress benchmark
+    (previously crashed at ~1,500 iterations): *0.322 Mops/s* (=acc=600000=, 0 crashes).
+
+* 43. Phase C37: =(gambit fiber)= Detached-Fiber Fault Isolation & Guaranteed Parker Cleanup + =(gambit parallel)= Proper-List & Overflow-Safe =next-pow2= Guards
+** 43.1 Bugs Fixed
+1. *Permanent Multi-Worker Deadlock & Parker Leak on Detached-Fiber Uncaught Exception*:
+   - Previously, detached fiber thunks in =%worker-run-task= (=vendor/gambit/lib/gambit/fiber/scheduler.scm=)
+     ran bare =(task)= with no exception handler. Any uncaught exception killed the carrier OS
+     worker thread without incrementing =%wctx-completed=, permanently preventing
+     =%sched-quiescent?= (=completed == spawned=) from converging, deadlocking =run-fibers= on
+     multi-worker pools, and leaking both parked OS worker threads and the off-heap C =parker=.
+   - *Fix*: Added zero-capture =%detached-fiber-abort!= and =%detached-err-handler= and wrapped
+     detached =(task)= execution with =(##with-exception-handler %detached-err-handler task)=.
+     On uncaught error, =##continuation-graft= unwinds =dynamic-wind= / =with-finally= cleanups
+     onto =%wctx-sched-k=, flushes any buffered nursery credits, clears per-carrier =tc= to =#f=
+     (preventing cross-fiber mark/prompt/handler leaks), increments =%wctx-completed=, and
+     returns the carrier OS worker alive to =%worker-dispatch=. Also wrapped =(for-each
+     thread-join! threads)= in =run-fibers= so =%destroy-parker!= always executes.
+2. *Silent Improper-List Truncation in =(gambit parallel)= Combinators*:
+   - Previously, =parallel-map=, =parallel-for-each=, and =parallel-reduce= checked =(##pair? lst)=
+     instead of =(list? lst)= before calling =(##list->vector lst)= under =(declare (not safe))=,
+     silently truncating improper lists such as ='(1 . 2)= to ='(1)=.
+   - *Fix*: Replaced pair checks with proper =(list? ...)= validation across =combinators.scm=.
+3. *Fixnum-Shift Overflow Infinite Loop in =(gambit parallel)= =next-pow2=*:
+   - Previously, =next-pow2= in =deque.scm= looped =(##fxarithmetic-shift-left p 1)= without
+     checking for signed fixnum wraparound, hanging at 100% CPU when given a capacity exceeding
+     the largest positive power-of-2 fixnum.
+   - *Fix*: Added portable wrap detection =(if (##fx<= nxt p) (error ...))= that works across
+     32-bit, 64-bit, and JS targets with zero platform-specific constants.
+
+** 43.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=fiber_detached_fault_isolation_and_parallel_guards_smp.qnt=): 4/4 unit tests
+    passed (=62 ms=, including =buggyDetachedKillDetectedTest=) + *=10,000= traces, 0 violations*
+    (=434 ms=, =seed=0x289e21c915b43b31=).
+  - *Lean 4* (=FiberDetachedFaultIsolationAndParallelGuardsRefinement.lean=): 4 theorems,
+    *0 =sorry=*, 0 warnings (=detached_abort_preserves_quiescence_and_clears_tc=,
+    =all_workers_survive_detached_faults=, =next_pow2_guard_prevents_overflow=,
+    =proper_list_guard_rejects_improper=).
+  - *CBMC =--mm pso=* (=fiber-detached-fault-isolation-smp/harness.c=): =0 of 27 failed= +
+    *4/4 negative mutants caught* (=INJECT_BUG_DETACHED_KILLS_WORKER=,
+    =INJECT_BUG_DETACHED_LEAKS_TC=, =INJECT_BUG_LEAK_PARKER_ON_EXIT=,
+    =INJECT_BUG_NEXT_POW2_OVERFLOW=).
+- *Full Gates*:
+  - Official Gambit =##build-module "fiber"= and =##build-module "parallel"= (=C= + =js=,
+    =(warnings)=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches* in all new code.
+  - =vendor/gambit/lib/gambit/fiber/test/test.scm=: expanded from 88 to *93 / 93 assertions*
+    passing at =p=1=, =p=4=, and =p=12= (including multi-worker detached fault isolation with
+    =dynamic-wind= / =with-finally= cleanup and zero continuation-mark leakage).
+  - =vendor/gambit/lib/gambit/parallel/test/test.scm=: expanded from 158 to *165 / 165
+    assertions* passing at =p=1=, =p=4=, and =p=12= (improper-list rejection across all 3
+    combinators + portable max-pow2 overflow guard).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *40 / 40* =p=12= stress runs (=20x fiber + 20x parallel=).
+
+* 44. Phase C38: =(gambit concurrent)= Lock-Free =lf-queue= Progress, Dekker-Safe =ws-deque= Slot Clearing, Overflow-Safe =%next-pow2= & =concurrent-table= Hardening
+** 44.1 Bugs Fixed
+1. *Signed Fixnum Overflow Infinite Loop in =%next-pow2=*:
+   - Previously, =%next-pow2= in =vendor/gambit/lib/gambit/concurrent/concurrent.scm= doubled =p=
+     via =(##fx* p 2)= without checking for signed fixnum wraparound, hanging at 100% CPU
+     when =make-ws-deque= or =make-concurrent-table= received a capacity exceeding the largest
+     positive power-of-2 fixnum.
+   - *Fix*: Replaced with portable shift-wrap detection =(if (##fx<= nxt p) (error ...))=.
+2. *Lock-Freedom Violation in =lf-queue-try-dequeue!= Across Unlinked Segment Boundaries*:
+   - Previously, when =h >= 256= and =svec[2] == ___FAL= while a stalled producer had
+     incremented =tail_ctr > 256= before linking the successor segment, =%lfq-deq-fast!=
+     returned =___DELETED= (retry) after 32 spins, causing =lf-queue-try-dequeue!= to spin
+     indefinitely waiting on the stalled producer.
+   - *Fix*: Return =___UNB2= (empty) immediately whenever =h >= 256= and =svec[2] == ___FAL=,
+     preserving strict linearizability (no item can exist in an unlinked successor segment) and
+     non-blocking lock-free progress.
+3. *Chase-Lev =ws-deque-try-pop!= GC Slot Pinning*:
+   - Previously, =%ws-pop-raw!= retained popped heap pointers in =slots[b & mask]= until ring
+     wraparound.
+   - *Fix*: Clear =slots[b & mask]= to =#f= with =___GC_WRITE_BARRIER= strictly on the Dekker-exclusive
+     =t < b= branch (never on =t == b=, where a racing thief may speculatively load the slot).
+4. *=concurrent-table= Negative Size Race, Release Ordering, & Custom Hash/API Validation*:
+   - Upgraded =%ctr-add-rel!= / =%ctr-sub-rel!= to release ordering (=2=) pairing with acquire
+     load in =concurrent-table-size=, and clamped =concurrent-table-size= to =max(0, raw)= so
+     transient concurrent insert/delete reorderings never return =-1=.
+   - Validated =eq-fn=, =hash-fn= in =make-concurrent-table= and =updater= in
+     =concurrent-table-update!=; hardened =%ct-bucket-idx= to handle exact =bignum= hashes
+     deterministically via =(##modulo h (##fx+ mask 1))= and reject non-integer hash values
+     instead of bitwise-ANDing heap pointer tags under =(declare (not safe))=.
+
+** 44.2 3-Layer Formal Verification, Tests & Gates
+- *3-Layer Formal Proof Receipts*:
+  - *Quint* (=concurrent_lfq_wsdeque_table_smp.qnt=): 4/4 unit tests passed (=296 ms=,
+    including =buggyLfqLivelockDetectedTest=) + *=10,000= traces, 0 violations*
+    (=1333 ms=, =seed=0xc4c76b8e3c98fe24=).
+  - *Lean 4* (=ConcurrentLfqWsdequeTableRefinement.lean=): 5 theorems, *0 =sorry=*, 0 warnings
+    (=lfq_unlinked_next_returns_empty_lockfree=, =ws_pop_t_lt_b_disjoint_from_thief_steal=,
+    =concurrent_table_size_always_nonnegative=, =concurrent_table_size_exact_at_quiescence=,
+    =next_pow2_wrap_guard_terminates_cleanly=).
+  - *CBMC =--mm pso=* (=concurrent-lfq-wsdeque-table-smp/harness.c=): =0 of 18 failed= +
+    *4/4 negative mutants caught* (=INJECT_BUG_LFQ_SPIN_ON_UNLINKED_NEXT=,
+    =INJECT_BUG_WS_CLEAR_SLOT_WHEN_T_EQ_B=, =INJECT_BUG_TABLE_SIZE_NEGATIVE=,
+    =INJECT_BUG_CONCURRENT_POW2_OVERFLOW=).
+- *Full Gates & Benchmarks*:
+  - Official Gambit =##build-module "concurrent"= (=C= + =js=, =((module-ref gambit/concurrent)
+    (warnings))=): *0 errors, 0 warnings*; upstream hygiene *0 forbidden matches*.
+  - =vendor/gambit/lib/gambit/concurrent/test/test.scm=: expanded to *79 / 79 assertions*
+    passing at =p=1=, =p=4=, and =p=12= (overflow-safe =%next-pow2=, API & bignum/bad-hash
+    guards, =ws-deque= slot clearing, 4-segment =lf-queue= boundary conservation, and
+    adaptive-P concurrent insert/delete size non-negativity with =##gc=).
+  - *96 / 96* full 6-suite SMP matrix (=p1/p4/p8/p12= x 6 suites x 4 rounds, 0 failures) +
+    *20 / 20* =p=12= =(gambit concurrent)= stress runs.
+  - Microbenchmarks (Apple M2 Pro, =p=12=): =lf-queue= enq+deq *1.715 Mops/s*, =ws-deque=
+    push+pop *2.056 Mops/s*.
+

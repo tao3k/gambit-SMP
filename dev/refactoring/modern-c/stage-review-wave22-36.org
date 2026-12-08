@@ -1,0 +1,62 @@
+#+TITLE: Modern GC & SMP Runtime Stage Review (Waves 22-36)
+#+SUBTITLE: Architectural Synthesis, Adversarial Self-Critique, and 5-Pillar Engineering Audit
+#+DATE: 2026-12-01
+
+* 1. Executive Summary (Waves 22-36 Cumulative State at =vendor/gambit= =2f4c7629= / outer =cc055ec8=)
+
+Across 15 consecutive zero-hardcode waves (Wave 22 through Wave 36), the Gambit SMP runtime and C23 modern GC layer evolved under a unified 5-pillar discipline:
+
+- *Formal Verification Scale*: *18* Modern-GC Lean 4 proof files totaling *369 theorems* with *0 =sorry=* (=lean -DwarningAsError=true=), *35* CBMC =--mm pso= weak-memory C models (all Waves 22-36 dynamically swept across =N ∈ {4, HOST_CPUS=12, 16}= with =12/12 SAFE + 5/5 KILLED MUTANTS= per wave), *300* Quint specs, =sysml -strict -validate dev= zero errors, and *82* live SHA-256 artifact digests in =evidence/modern-gc-amplification-verification-receipt.json=.
+- *Native 4-Track Qualification Scale*:
+  - Track A (Release, GCC 16.2): *228/228* (=100/100= multicore + =128/128= adversarial =amp4..wave36= x4) + *100/100* stress + *8/8* official stdlib (=srfi/230= =121/121= x4, =gambit/concurrent= =79/79= x4).
+  - Track B (Full 14-module C RTS + =_thread/_std/_repl/concurrent.o1= ASan+UBSan): *62/62 + 4/4* with *0 ASan / 0 UBSan* (after fixing upstream =os_io.c:14139= C23 pointer-overflow UB).
+  - Track C (Full RTS + =.o1= TSan): *62/62 + 4/4 + c8[p4]* with *0 TSan warnings*.
+  - Track D (Gerbil v0.19 =1cfb032c=, zero =./configure=): *185/185* =stage0= =.o1= bootstrap + =boot-gxi -:p4/p12= PASS + =GERBIL_AUDIT_DIRTY=0=.
+- *Lossless Runtime Modularization*: *41,625 lines* across the four largest C-runtime monoliths in =vendor/gambit/lib/= cleanly decomposed with mathematically verified *0-byte C diff* on both SMP and non-SMP targets:
+  - =lib/_io.scm= (15,953 -> 19-line manifest + 9 modules, Wave 34),
+  - =lib/_num.scm= (13,706 -> 31-line manifest + 17 modules, Wave 32),
+  - =lib/_eval.scm= (6,519 -> 18-line manifest + 8 modules, Wave 35),
+  - =lib/_repl.scm= (5,447 -> 17-line manifest + 7 modules, Wave 36).
+- *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean Gerbil tree passing full recursive =gxtest ./...= with =OK=.
+
+* 2. Architectural Assessment & Macro Rust-vs-Gambit Gap Taxonomy
+
+Comparing Wave 36 Gambit SMP against paired Rust (Tokio + Rayon, =w12=, =r5=) exposes a sharp architectural split between *solved/Rust-competitive domains* and *structural gaps*:
+
+1. *Domains Where Gambit Matches or Beats Rust*:
+   - =ht_graph_bfs_churn [p12]=: *0.93x* of Rust (=112.4M ops/s=, =3.23x= scaling; =1.0x= at =p4=).
+   - =par_gc_pause_live_heap [p12]=: *0.99x* of Rust (=22.1 vs 22.4ms=).
+   - =par_sync_mailbox_cas [p4/p8]=: *0.5x / 0.9x* of Rust (=2x= faster at =p4=).
+   - =par_alloc_gc_m65536 [p12]= & =par_rest_alloc_m65536 [p12]=: *1.5x* of Rust (=4.58x= scaling).
+   - =par_compute_fib [p8/p12]=: *1.4x-1.6x* of Rust (*11.58x* parallel scaling on 12 cores).
+   - =ht_concurrent_kv_ycsb [p4/p12]=: *1.4x-1.6x* of Rust (=15.6M ops/s=).
+2. *Remaining Structural Gaps (Not Solvable by 2-Instruction Micro-Tuning)*:
+   - =ht_mpmc_pipeline [p12]= (*11.2x* vs Rust): dominated by =43.5%= GC overhead + single-queue 12-core =ldadd= coherence (=742= samples in =lf-queue-try-dequeue! +0x1ec=, =527= in =lf-queue-enqueue! +0x1f8=) + =13,980= =__ulock_wait2= samples. Closing this requires batched/bounded ring channels or zero-allocation transport rather than local instruction tuning.
+   - =ht_workstealing_dag [p12]= (*6.8x* vs Rust): =8,229= samples (>50% of active CPU) sit at ONE PC (=##thread-yield! +0x354 -> ___gc_yield_os_hint -> swtch_pri=) because 11 thieves poll an empty Chase-Lev deque in a tight Scheme loop. Wave 33 v1 proved blindly raising spin thresholds regresses =ht_mpmc_pipeline= and =par_oldgen_churn_live=; the right architectural lever is cooperative futex thief parking aligned with native =(gambit fiber)= wakeup (planned for Wave 38+).
+   - =par_oldgen_churn_live [p12]= (*3.6x* vs Rust): still spends =47.8%= of wall time in parallel GC, dominated by two newly isolated hardware bottlenecks below.
+
+* 3. PC-Level X-Ray Discoveries (High-Leverage Wave 37 Multipliers)
+
+Disassembling the exact hot PCs from Wave 36's 3s =sample= traces exposed four high-leverage, zero-ABI-break systemic bottlenecks:
+
+1. *VM-Wide =___W_ALL= / =___END_COD= Repeated =___ps->context= Reloads (=include/_gambit/stack_operations.h.in=, =gvm_registers.h.in=)*:
+   - At =____H___num +0x4b00..0x4b30= (*532* samples on =ht_concurrent_kv_ycsb=), =lf-queue-try-dequeue! +0x474..0x49c= (*135* samples on =ht_mpmc_pipeline=), and every host exit across =_kernel.o=, =_std.o=, =concurrent.o1=, =230.o1=, =fiber/*.o1=, and Gerbil, Gambit's mandatory =-fno-strict-aliasing= prevents GCC from proving that =___ps->context->r[k] = ___rk= does not alias =___ps->context=.
+   - Result: GCC reloads =ldr x0, [x_ps, #0x8]= *7-9 consecutive times* per host exit and disables ARM64 128-bit =stp= store-pair coalescing!
+   - *Architectural fix*: cache =___execution_context *const ___wctx = ___ps->context;= once inside =___END_COD=, =___W_ALL=, and =___ST_ARG_REGS= so =___wctx->pc= and =___wctx->r[0..24]= coalesce into =stp= store pairs with zero redundant =[x_ps, #0x8]= reloads and 100% compatibility for standalone =___W_HEAP=/=___W_FP= callers.
+2. *12-Core =end_heap_chunk= MESI Cache-Line Storm + =mark_array= Inline =___PERM=/=___FORW= Fast-Skip (=lib/collector.h=, =lib/_mem/heap-sections.inc=, =lib/_mem/copy-reservations.inc=)*:
+   - =_mark_array_slow +0x624= (=bl _end_heap_chunk=) consumed *1,069* samples across all 5 GC workloads because every 4 KiB copied by any of 12 workers unconditionally executed =__atomic_fetch_add(&g->scan_state[tw], 1u<<12)= + =dmb ish= on a single global cache line even when all 12 workers were active (=active == worker_count=, zero idle sleepers!) and even during single-worker GC (=round_single_worker_ != 0=).
+   - Because each active producer always drains its own FIFO before exiting and the final active worker (=active: 1 -> 0=) unconditionally wakes all =scan_waiters=, guarding the shared =scan_state= bump behind =(load_relaxed(&g->scan_state[tw]) & 0xFFFu) < worker_count= (after =unlock_chunk_fifo='s full-barrier =___FETCH_AND_CLEAR_WORD=) eliminates 100% of 12-core MESI bounce with zero deadlock, zero lost work, and zero livelock (unlike Wave 34 v1/v2, =collection-round.inc= stays untouched!).
+   - Simultaneously, =_mark_array_slow +0x0= consumed *1,500+* samples across all 5 GC workloads entering a 272-byte stack frame for =___PERM= structure descriptors and already-forwarded =___FORW= edges; extending =mark_array='s inline pre-filter to skip =___PERM= and resolve non-in-progress =___FORW= avoids the slow frame completely on all-resolved/permanent slices.
+3. *Call-Site Immediate-Slot SATB Filter (=include/_gambit/memory_state.h.in=)*:
+   - =___gc_satb_barrier_slot= still burned *222* (=par_oldgen_churn_live [p8]=) and *215* (=par_sync_mailbox_cas [p12]=) samples—with =+0x0/+0xc= hot—because =___GC_WRITE_BARRIER= made an indirect =___GSTATE= =blr= call during concurrent marking even when the overwritten slot held an immediate (=#f=/=()/fixnum=).
+   - Filtering =___MEM_ALLOCATED(___WORD_LOAD_RELAXED(___gwb_s))= inside the cold =satb_active_ != 0= branch costs *0 instructions* when =satb_active_ == 0=, eliminates 100% of immediate-slot SATB calls, and dispatches heap pointers straight to Wave 36's zero-frame leaf =____gc_satb_barrier_val=.
+4. *Lossless Modularization of =lib/_system.scm= (4,704 lines)*:
+   - #1 largest remaining C-runtime monolith in =vendor/gambit/lib/= (followed by =_nonstd.scm= 4,112 lines; =_univlib.scm= is non-C universal backend only). Splitting into cohesive modules under =lib/_system/*.scm= with =SYSTEM_SOURCES= in =lib/makefile.in= and verified *0-byte C diff* on both SMP & non-SMP targets continues systematic technical-debt retirement.
+
+* 4. Five-Pillar Stage Audit (Waves 22-36 Lessons & Guardrails)
+
+1. *Adversarial Reflection*: Every major catch across Waves 31-36 came from inspecting *generated C/ARM64 assembly* and *full-RTS sanitizer symbols* rather than trusting source-level intuition (Wave 32 =-O3= vs =-O1= drift; Wave 33 v1 spin-inflation + =-O0= ASan stack frame; Wave 34 IVOPTS =stur= + Dekker mask livelock; Wave 35 =noreturn= codegen; Wave 36 non-tail =length= frame + upstream =os_io.c= C23 UB). Guardrail: *never ship an edit without before/after ARM64 =objdump= + full sanitizer symbol audit + 10-pair A/B spot-check on any noisy =<0.85x= cell*.
+2. *Architectural Leverage*: Pivot away from diminishing-return micro-edits in =concurrent.scm= toward global VM multipliers (=___END_COD=/=___W_ALL=), cross-core GC MESI elimination (=end_heap_chunk=), and cold-call suppression (=___GC_WRITE_BARRIER=).
+3. *Zero Hardcoding*: All Lean 4 proofs remain universally quantified over =N >= 1=, all CBMC PSO models sweep =-DMODEL_MAX_WORKERS ∈ {4, HOST_CPUS=12, 16}=, and runtime heuristics remain strictly derived from live processor/heap parameters.
+4. *Native Fiber Alignment & Sibling Isolation*: All runtime optimizations automatically accelerate native =(gambit fiber)= carriers (which execute inside Gambit hosts, share =libgambit.a= GC/SATB/WB, and run on =##btq-*/##toq-*= & =srfi/230=). Sibling-owned files remain 100% isolated; Track B/C/D continuously qualify the merged =vendor/gambit= =HEAD=.
+5. *Formal Verification Completeness*: Lean 4 + CBMC =--mm pso= with 5/5 killed mutants provides strong per-protocol safety and weak-memory soundness; going forward, prioritize modeling *cross-thread wake/termination protocols* (like Wave 37's =end_heap_chunk= active-count wakeup guard and Wave 38's futex thief parking) where weak-memory Dekker bugs actually hide.

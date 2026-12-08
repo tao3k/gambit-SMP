@@ -1,0 +1,620 @@
+#+TITLE: T0 Frontier Continuation Architecture — Part 2: Work-Stealing & Direct Switch (Phases C8–C19)
+#+INDEX: [[file:../t0-frontier-continuation-architecture.org][T0 Frontier Continuation Architecture Index]]
+#+STARTUP: overview
+
+* 11. Phase C8: Lock-Free Vyukov Bounded MPMC Channels, Zero-Closure Capture, Per-Carrier =%fiber-k= Pool & Zero-Capture Nursery Children
+
+** 11.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, upstream-clean)
+1. *Lock-Free Vyukov Bounded MPMC Channel Ring + Linearizable Direct Handoff (=cap >= 1=)*:
+   - Replaced the single-spinlock buffered channel ring with a 128B Apple-Silicon cache-line-padded
+     Vyukov lock-free bounded MPMC ring (=tail=, =head=, =rx-waiters=, =tx-waiters= on disjoint
+     128B cache lines; =2*pos= / =2*pos+1= / =2*(pos+cap)= sequence-number encoding supporting every
+     capacity =cap >= 1=, with fast bitmasking for powers of two and exact =fxmodulo= otherwise).
+   - Streaming buffered sends/receives execute *zero spinlocks* and *zero* =%current-wctx= calls.
+   - Ping-pong direct handoff fires under =wait-lock= ONLY when =rx-waiters > 0= AND
+     =load_acq(tail) == load_acq(head)=, formally proven to preserve strict linearizable FIFO.
+2. *Zero-Closure Multi-Arg =##continuation-capture= + Per-Carrier =%fiber-k= Freelist Pool*:
+   - Replaced all closure-allocating =(##continuation-capture (lambda (k) ...))= sites in
+     =%park-send-*=, =%park-recv-*=, =fiber-yield=, and =%park-nursery!= with top-level multi-arg
+     receivers (eliminating 360,000+ closures per ping-pong run and 100,000 closures per 100k fanout).
+   - Added a bounded (64-node) per-carrier private intrusive =%fiber-k= freelist (=fk-pool=,
+     zero atomics, zero retained GC roots), eliminating 99.99% of =%fiber-k= heap allocations.
+3. *Zero-Capture Nursery Children + No-Winding Fiber Suspension*:
+   - Replaced per-child =with-exception-catcher= (which secretly performed =##continuation-capture=
+     + 2 closures on all 100,000 child startups) with =##with-exception-handler= paired with a
+     single pre-allocated per-nursery abort handler using winding =##continuation-graft= to run
+     all =dynamic-wind= =after= hooks BEFORE decrementing =nursery.active=.
+   - Upgraded fiber yield/channel suspension switches to =##continuation-graft-no-winding= /
+     =##continuation-return-no-winding=, eliminating spurious =dynamic-wind= before/after thrashing
+     on yield while preserving exact unwinding on exception aborts.
+4. *Upstream-Clean Source Hygiene*:
+   - Removed all internal =gambit-SMP= formal-model paths and internal phase labels from
+     =vendor/gambit= source comments (=fiber.scm=, =effect.scm=, =226.scm=, and test files).
+
+** 11.2 3-Layer Adversarial Formal Verification (Phase C8, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/vyukov_mpmc_channel_and_fk_pool_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (ring bounds/conservation, strict FIFO linearizability,
+  Dekker zero-lost-wakeup, clean =%fiber-k= pool recycling, =dynamic-wind= =after=-before-done).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/VyukovMpmcChannelRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/vyukov-mpmc-channel-smp/harness.c=):
+  0 of 11 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_DEKKER_NO_FENCE=, =INJECT_BUG_SKIP_PARK_RECHECK=,
+  =INJECT_BUG_DIRECT_HANDOFF_BYPASS_RING=, =INJECT_BUG_FK_RECYCLE_WITHOUT_CLEAR=.
+
+** 11.3 Full SMP Verification Gate & Performance Highlights
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,079/1,079 PASS*
+  (=(srfi 226)= 488/488, =(gambit effect)= 372/372, =(gambit fiber)= 96/96 incl. Test #11
+  non-power-of-two =cap=3= MPMC hammer, =cap=5= strict FIFO check, and zero-capture nursery
+  =dynamic-wind= =after= exactly-once abort verification, =(srfi 230)= 68/68 =p12=,
+  =(gambit concurrent)= 55/55 =p12=).
+- Endurance: *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*
+  on plain =gsi gambit_fiber_bench.o1=).
+- Paired benchmark highlights (measured under concurrent host load avg =85.82=):
+  - =ht_generator_stream= (=w=1=): jumped from =4.37M--5.00M/s= (C7) to *6.35M/s* (+27%--45%),
+    *P50 31us*, *P99 36us* (down from 94--174us), *max 39us*, *0 GCs / 0ms*, *15.8 MiB*.
+  - =ht_fiber_fanout_100k=: *w=1* jumped from =192K/s= (C7) to *285.2K/s* (+49%), *P50 1099us*
+    (down from 1758us), *19 GCs*, *24.3 MiB*; *w=12* *P50* plunged from =940us= (C6) / =811us= (C7)
+    to *616--716us* (approaching Rust Tokio's =468us=!), *6 GCs* (down from 100+ in C4-A).
+  - =ht_effect_pingpong=: *w=1* hit *1.004M/s* with *P99 302us* (down from 741--853us in C7, *-2.5x*),
+    *max 428us*, *4 GCs / 1ms*, *15.5 MiB*; *w=12* RSS dropped to *32.7--32.9 MiB* (lowest yet).
+
+* 12. Phase C9: Inline 4096-Slot Chase-Lev Deque, Zero-Cross-Module Thread Access, Lazy =#f= Control-State Barrier Skip & Sticky Victim Stealing
+
+** 12.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, upstream-clean)
+1. *Inline Block-Local 4096-Slot 128B-Padded Chase-Lev Work-Stealing Deque*:
+   - Eliminated the 512-slot deque overflow bottleneck (which spilled 488 of every 1,000 nursery
+     fibers into the contended global =lf-queue= and allocated 48,800 heap queue nodes per 100k
+     fanout) and all 400,000+ cross-module calls into =gambit/concurrent= by inlining a 4,096-slot
+     128B-padded Chase-Lev deque directly inside =fiber.scm= under =(declare (block))=.
+   - Added a 128B-padded =global-pending= counter (=global-pending >= global-q length=) so workers
+     skip polling =global-q= in 1 load when no external wakeup or overflow is pending.
+2. *Zero-Cross-Module Inline Thread-Local Carrier & Lazy =#f= Control-State Access*:
+   - Included =~~lib/_thread#.scm= so =%current-wctx=, =%get-tc=, and =%set-tc!= compile to
+     single-instruction =macro-thread-specific= / =macro-thread-control-state= field accesses
+     instead of cross-module global calls with type checks.
+   - Enforced the scheduler boundary invariant =thread.control-state == #f= on suspend/exit so
+     resuming any fiber with =tc == #f= skips =%set-tc!= completely (eliminating >1,000,000
+     redundant GC write barriers on the carrier thread struct).
+3. *Sticky Victim-Locality Work-Stealing Cursor*:
+   - Each worker caches its last productive steal victim in =steal-cursor= and rotates across all
+     =W - 1= peers (never self-stealing), reducing wasted steal probes on bursty nursery fanouts.
+
+** 12.2 3-Layer Adversarial Formal Verification (Phase C9, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/inline_dq_global_hint_and_lazy_tc_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=1,388ms=; task conservation across inline deque +
+  global overflow, =globalPending == 0 => globalLen == 0=, lazy =#f= control-state isolation,
+  valid peer steal cursor).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/InlineDqLazyTcRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/inline-dq-lazy-tc-smp/harness.c=):
+  0 of 11 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_GLOBAL_HINT_DEC_BEFORE_POP=, =INJECT_BUG_GLOBAL_HINT_NO_FENCE=,
+  =INJECT_BUG_SKIP_CLEAR_NONZERO_TC=, =INJECT_BUG_DQ_MISSING_SEQ_FENCE=.
+
+** 12.3 Full SMP Verification Gate & Historic Single-Core Breakthrough vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*
+  (=(srfi 226)= 488/488, =(gambit effect)= 372/372, =(gambit fiber)= 104/104 incl. Test #12
+  5,000-fiber deque-overflow + sticky-steal + mixed non-=#f=/=#f= control-state leak check,
+  =(srfi 230)= 68/68 =p12=, =(gambit concurrent)= 55/55 =p12=).
+- Endurance: *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Paired benchmark highlights (measured under concurrent host load avg =54.14=):
+  - =ht_fiber_fanout_100k= (*w=1* single core!): exploded *+5.5x* vs C8 to *1,574,952 fibers/sec*,
+    *P50 444us* (faster than Rust Tokio 1.54 12-core =468us=!), *P99 1.62ms* (1.5x lower than Rust
+    Tokio 12-core =2.47ms=!), *gc_ms=5ms*, *17.6 MiB* RSS! (*w=12* P50 also dropped to *520us*!).
+  - =ht_effect_pingpong=: *w=1* jumped *+39%* to *1.395M/s* (*P50 64us*, *P99 211us*, *4 GCs / 1ms*,
+    *15.6 MiB*); *w=12* *P50* dropped from =101--112us= (C8) to a rock-solid *69us* across all 3 runs!
+  - =ht_generator_stream=: *w=1* *5.65M/s* (*P50 27us*, *0 GCs / 0ms*, *15.8 MiB*); *w=12* *P50*
+    rock-solid *27--28us* (faster than Rust Tokio 1.54's =32.0us=!).
+
+* 13. Phase C10: Single-C-Block Bounded-Retry Vyukov Ring, Wait-Free Inline C23 Chase-Lev Deque & Bounded Spinlock
+
+** 13.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, upstream-clean)
+1. *Single-C-Block Bounded-Retry Vyukov MPMC Ring (=cap >= 1=)*:
+   - Replaced the multi-frame Scheme Vyukov ring loop (which generated 9 GVM calls and 3
+     =___group_demand_enter= checkpoints per push/pop) with single-block inline C23
+     =%vyukov-try-push-c!= and =%vyukov-try-pop-c!= operating directly on structure fields
+     (=___BODY_AS(ch, ___tSTRUCTURE)=) with universal =2*pos= / =2*pos+1= / =2*(pos+cap)=
+     sequence encoding, full =___GC_WRITE_BARRIER= generational+SATB shading on both push
+     and pop clear (=buf[idx] = ___FAL=), and a bounded 64-retry budget that returns to
+     Scheme =___POLL= under extreme contention (zero STW GC starvation).
+2. *Single-C-Block Wait-Free Inline C23 Chase-Lev Work-Stealing Deque*:
+   - Lowered =%dq-push!=, =%dq-pop!=, and =%dq-steal!= into loop-free straight-line inline
+     C23 blocks using Gambit's GC/SATB-safe =___gc_atomic_slot_exchange= and
+     =___gc_atomic_slot_load=.
+3. *Single-C-Block Bounded C23 Spinlock + Aggressive Inlining*:
+   - Added =%spin-trylock-bounded!= (64 C spins with ARM64 =yield= / x86 =pause= before
+     Scheme =thread-yield!= fallback) and =(declare (inlining-limit 400))= so all leaf
+     scheduler and wait-queue helpers inline cleanly with zero GVM call overhead.
+
+** 13.2 3-Layer Adversarial Formal Verification (Phase C10, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/bounded_c_vyukov_and_safepoint_yield_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=873ms=; explicitly stresses =CAP = 1= under =2*pos=
+  encoding + bounded retry safepoint admission + zero unshaded SATB overwrites).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/BoundedCVyukovSafepointRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings (proving =2*pos < 2*pos+1 < 2*(pos+cap)= for all =cap >= 1=,
+  bounded retry safepoint admission, and SATB pop-clear shading completeness).
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/bounded-c-vyukov-safepoint-smp/harness.c=):
+  0 of 17 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_CAP1_1POS_ENCODING=, =INJECT_BUG_POP_CLEAR_NO_SATB=,
+  =INJECT_BUG_PUSH_NO_RELEASE_SEQ=, =INJECT_BUG_ZERO_RETRY_BUDGET_STARVES_GC=.
+
+** 13.3 Full SMP Verification Gate & Landmark Performance Results vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*
+  (=(srfi 226)= 488/488, =(gambit effect)= 372/372, =(gambit fiber)= 104/104,
+  =(srfi 230)= 68/68 =p12=, =(gambit concurrent)= 55/55 =p12=).
+- Endurance: *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Paired benchmark highlights (measured under concurrent host load avg =44.44=):
+  - =ht_fiber_fanout_100k= (*w=1* single core!): *2,501,126 fibers/sec* (+59% vs C9, *+46x* vs
+    C4-A, *1.58x higher than Rust Tokio 1.54's 12-core 1.58M/s*!), *P50 370us*, *P99 774us*
+    (*3.2x lower P99 than Tokio 12-core 2.47ms*!), *max 774us*, *gc_ms=3ms*, *17.6 MiB*!
+    On *w=12* even at load avg 44.44, *P50* dropped to *454us* (faster than Tokio's =468us=!).
+  - =ht_generator_stream= (*w=1* single core!): *8,273,580 items/sec* (+46% vs C9), *P50 23us*,
+    *P95 24us*, *P99 26us*, *max 29us*, *0 GCs / 0ms*, *15.8 MiB*! (*w=12* *P50 25--28us* vs
+    Tokio's =32.0us=!).
+  - =ht_effect_pingpong=: *w=1* *1.284M/s* (*P50 64us*, *4 GCs / 1ms*, *15.5 MiB*); *w=12*
+    throughput jumped +80% vs C9 (=621K--680K/s=, *P50 71--75us*, *34.5--37.5 MiB*).
+
+* 14. Phase C11: Same-=denv= Continuation Barrier Skip, Single-=copy_gate= Stack Restore & Fused C23 Direct Handoff
+
+** 14.1 Architectural Upgrades (=vendor/gambit=, 100% upstream-clean)
+1. *Same-=denv= Fast-Path Barrier & Cache-Reset Skip (=include/_gambit/gvm_operations.h.in=)*:
+   - Guarded the 4 =___GC_WRITE_BARRIER= calls and =denv_cache1..3= resets in both
+     =___CONTINUATION_GRAFT_NO_WINDING= and =___JUMP_CONTINUATION_RETURN_NO_WINDING2= with
+     =if (___EXPECT_FALSE(___THREAD_DENV_FIELD(thread) != temp))=. Because Gambit =denv=
+     vectors are immutable (=macro-make-denv=), pointer equality preserves exact parameter
+     cache consistency while keeping =denv_cache1..3= hot across fiber switches.
+2. *Single-=copy_gate= Merged Stack Restore (=lib/_mem/continuation-roots.inc=)*:
+   - In =___restore_stack_break_frame=, when =top= resides in the carrier's own active
+     =stack_msection=, skipped the separate =___owned_stack_span()= =copy_gate= lock/unlock
+     and computed =dest_room= (strictly reserving =___MSECTION_FUDGE=) directly under the
+     single =copy_gate= acquired by =lock_source_stack_frame()=, halving atomic lock
+     overhead per same-core continuation resume. Cross-section restores continue to query
+     =___owned_stack_span()= BEFORE acquiring the source =copy_gate= (strictly <= 1 gate
+     held at any time => zero AB-BA deadlock).
+3. *Fused C23 Direct Handoff + Zero-=dmb-ish= Dekker Park-Recv (=lib/gambit/fiber/fiber.scm=)*:
+   - Added single-C-block =%ch-try-direct-handoff-c!= (1 relaxed load skip when =rxw == 0=,
+     single bounded spinlock acquire + =load_acq(tail) == load_acq(head)= linearizability
+     check + SATB-safe intrusive wait-queue pop) and =%vyukov-try-pop-dekker-c!= using C23
+     =memory_order_seq_cst= load on =seq[idx]= paired with =seq_cst= store on =rxw= (ARM64
+     =stlr= + =ldar= without extra =dmb ish=).
+
+** 14.2 3-Layer Adversarial Formal Verification (Phase C11, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/single_gate_restore_denv_cache_and_fused_handoff_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=1,317ms=; at-most-one-=copy_gate= deadlock freedom,
+  exact =___MSECTION_FUDGE= headroom, same-=denv= cache consistency, fused direct-handoff FIFO).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/SingleGateRestoreDenvRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/single-gate-restore-denv-smp/harness.c=):
+  0 of 10 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_SKIP_DENV_UPDATE_WHEN_DIFF=, =INJECT_BUG_NO_FUDGE_RESERVE=,
+  =INJECT_BUG_NESTED_COPY_GATE=, =INJECT_BUG_FUSED_PARK_NO_DEKKER_FENCE=.
+
+** 14.3 Full SMP Verification Gate & Performance Results
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*
+  (=(srfi 226)= 488/488, =(gambit effect)= 372/372, =(gambit fiber)= 104/104,
+  =(srfi 230)= 68/68 =p12=, =(gambit concurrent)= 55/55 =p12=).
+- Continuation & Fiber Endurance: *10/10* =p12= =gambit_continuation_bench.o1= PASS +
+  *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Paired benchmark highlights (measured under concurrent host load avg =38.56=):
+  - =ht_effect_pingpong= (*w=12*): jumped *+2.2x* vs C10 to *1.33M--1.484M/s*, *P50 72us*,
+    *P99 5.43--8.77ms* (-3.5x vs C10), *gc_ms 26--47ms* (-5.5x), *RSS 27.7 MiB*!
+    (*w=1*: *1.268M/s*, *P50 65us*, *P99 263us*, *4 GCs / 1ms*, *15.3 MiB*).
+  - =ht_fiber_fanout_100k= (*w=12*): new all-time *P50 record 438us* (beats Rust Tokio 1.54's
+    =468us= even under load avg 38.56!), throughput +85% vs C10 (=388K--391K/s=, *gc_ms 36ms*);
+    *w=1*: *2.102M/s* (*P50 398us*, *gc_ms 4ms*, *17.6 MiB*).
+  - =ht_generator_stream=: *w=1* *8.02M/s* (*P50 24us*, *P99 30us*, *0 GCs / 0ms*, *15.5 MiB*);
+    *w=12* jumped +3.0x vs C10 to *12.53M--12.97M/s* (*P50 25us* vs Tokio's =32.0us=, *gc_ms 2ms*).
+
+* 15. Phase C12: Fused C23 Park-Recv/Park-Send, Empty-Deque LIFO-Streak Bypass & Direct =%dq-pop!= Switch
+
+** 15.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Fused Single-C-Block Dekker =%ch-park-recv-c!= and =%ch-park-send-c!=*:
+   - Fused spinlock acquire, =seq_cst= waiter count increment, =seq_cst= Vyukov slot re-check
+     (ARM64 =stlr= + =ldar= with zero extra =dmb ish=), SATB-safe intrusive wait-queue push,
+     and spinlock release into one inline C23 block per direction.
+   - Extended =%ch-try-direct-handoff-c!= to also write =rk.val = val= with full
+     =___GC_WRITE_BARRIER= inside the same C block before unlocking.
+2. *Empty-Deque LIFO-Streak Bypass + Direct =%dq-pop!= Coroutine Switch*:
+   - Added =%dq-empty-rlx?= so =%sched-switch-next!= allows LIFO direct handoff whenever
+     =(fx< streak 8)= OR =(%dq-empty-rlx? dq)= (eliminating wasted every-8-round =sched-k=
+     grafts when no siblings wait, while capping =streak= at 8 so any arriving sibling in =dq=
+     is served on the very next switch).
+   - For parked/exited fibers when LIFO is empty or yields to =dq=, =%sched-switch-next!= pops
+     directly from =dq= and resumes =%fiber-k= via =##continuation-return-no-winding= with zero
+     intermediate =sched-k= graft (or grafts straight to =%worker-run-task= for thunks/nurseries).
+
+** 15.2 3-Layer Adversarial Formal Verification (Phase C12, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/fused_park_and_direct_dq_switch_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=600ms=; sibling anti-starvation, CAP=1 zero lost
+  wakeups on both recv and send, SATB completeness).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/FusedParkDirectDqRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/fused-park-direct-dq-smp/harness.c=):
+  0 of 5 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_PARK_SEND_NO_DEKKER_FENCE=, =INJECT_BUG_LIFO_BYPASS_IGNORES_NONEMPTY_DQ=,
+  =INJECT_BUG_HANDOFF_VAL_NO_SATB=, =INJECT_BUG_PARK_RECV_NO_UNLOCK_RELEASE=.
+
+** 15.3 Full SMP Gate & Cumulative C4-A -> C12 Progression vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*;
+  *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Measured under host load avg =15.69= (raw compiled continuation switch = *9.09M switches/s*,
+  *110 ns/switch* on 1 core):
+
+| Workload | Rust Tokio 1.54 (=w=12=) | Gambit C4-A (=w=12=) | Gambit C12 (=w=1= single core) | Gambit C12 (=w=12=, 12 cores) | C4-A -> C12 Gain |
+|----------+--------------------------+----------------------+--------------------------------+-------------------------------+------------------|
+| =ht_effect_pingpong= | 10.38M/s (P50 53.6us, P99 1.04ms) | 65.7K--164.9K/s (P99 52.9ms, GC 620ms, 78.8 MiB) | *1.556M/s* (P50 *56us*, P99 *232us*, GC 1ms, 15.4 MiB) | *2.941M/s* (P50 *66us*, P99 *2.79ms*, GC *14ms*, *29.1 MiB*) | *+18x--45x* / GC *-44x* / RSS *-2.7x* |
+| =ht_generator_stream= | 45.35M/s (P50 32.0us, P99 165us) | 1.29M--1.69M/s (P99 5.59ms, GC 80ms, 80.5 MiB) | *8.294M/s* (P50 *23us*, P99 *26us*, max *27us*, *0 GCs*, 15.6 MiB) | *22.90M/s* (P50 *24us*, P99 *416us*, GC *1ms*, *36.7 MiB*) | *+13.6x--17.8x* / P50 *beats Tokio* / GC *-80x* |
+| =ht_fiber_fanout_100k= | 1.58M/s (P50 468us, P99 2.47ms) | 54.2K--85.0K/s (P50 2.66ms, GC 1002ms, 74.5 MiB) | *2.549M/s* (P50 *366us*, P99 *563us*, GC *2ms*, 17.7 MiB) | *749.7K/s* (P50 *366--375us*, GC *23ms*, *43.0 MiB*) | *w=1 beats Tokio 12-core 1.6x* / *w=12 P50 beats Tokio* / GC *-44x* |
+| =lexa_cap_tail= | (direct call) | 24.20M/s (P99 901us, 0 GCs) | *17.39M/s* (P50 *57us*, P99 *60us*, *0 GCs*) | *94.76M/s* (P50 *58us*, P99 *285us*, *0 GCs*) | *+3.9x* |
+
+* 16. Phase C13: Tokio/Go-Style Half-Deque Batch Work-Stealing & Per-Worker Batched Nursery Completion Flushing
+
+** 16.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Tokio/Go-Style SPSC-Push + MPMC-FIFO =CAS(head)= Runqueue with Half-Deque Batch Work-Stealing*:
+   - Replaced 1-at-a-time Chase-Lev stealing (which caused 11 idle thieves to contend on one
+     victim's =top= cache line and required a =seq_cst= =dmb ish= on every =%dq-pop!=) with a
+     Tokio/Go-style SPSC-push + MPMC-FIFO =CAS(head)= ring runqueue:
+     - =%dq-push!=: owner-only relaxed atomic slot store + =store_rel(tail)= (zero CAS, zero =xchg=).
+     - =%dq-pop!=: owner-only FIFO =CAS_acqrel(head, h -> h+1)= with immediate GC slot clearing
+       (zero =dmb ish=).
+     - =%dq-steal-batch!=: claims =n = min((avail+1)/2, 16)= tasks in ONE single
+       =CAS_acqrel(victim.head, h -> h+n)=, populates =local-dq= with =n-1= tasks, and returns
+       task 0 immediately (reducing cross-core steal CAS bounces by up to 16x and enabling
+       logarithmic tree fanout across all 12 cores).
+2. *Per-Worker Batched Nursery Completion Flushing (=MAX_NURSERY_BATCH = 16=)*:
+   - Added private =nursery-cur= and =nursery-batch= fields to =%worker-ctx= so consecutive
+     completions belonging to the same nursery accumulate without atomic RMWs and flush via
+     one =fetch_sub(nursery.active, batch)= (16x less cross-core =ldaddal= contention).
+   - Enforced strict flush on all 5 deadlock-free boundaries: batch >= 16 / nursery change,
+     nursery park, channel park, =fiber-yield= / every 16th tick, and idle/abort.
+
+** 16.2 3-Layer Adversarial Formal Verification (Phase C13, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/tokio_batch_steal_and_batched_nursery_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=212ms=; exact task conservation under batch stealing,
+  exact nursery accounting across private batches, zero premature parent wakeup).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/TokioBatchStealNurseryRefinement.lean=):
+  4 theorems, 0 =sorry=, 0 warnings (proving monotonic =CAS(head)= range disjointness, ring
+  non-overwrite for =tail - head < cap=, and batched nursery zero-premature-zero theorem).
+- *CBMC (=--mm pso=)* (=tests/contracts/modern-c/gc-ffi/tokio-batch-steal-nursery-smp/harness.c=):
+  0 of 13 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_OWNER_POP_WITHOUT_CAS=, =INJECT_BUG_PUSH_NO_RELEASE_TAIL=,
+  =INJECT_BUG_NURSERY_FORGET_IDLE_FLUSH=, =INJECT_BUG_NURSERY_OVERFLUSH=.
+
+** 16.3 Full SMP Gate & Quiet-Host 12-Core Paired Comparison vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*;
+  *15/15* consecutive 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Measured at load avg =6.35=:
+
+| Workload (=w=12=, 12 cores) | Rust Tokio 1.54 | Gambit C4-A | Gambit C13 (12 cores) | C4-A -> C13 Gain |
+|-----------------------------+-----------------+-------------+-----------------------+------------------|
+| =ht_effect_pingpong=        | 10.38M/s (P50 53.6us, P99 1.04ms) | 65.7K--164.9K/s (GC 620ms, 78.8 MiB) | *5.535M/s* (P50 *69--76us*, P99 *1.38ms*, GC *9ms*, *32.2 MiB*) | *+34x--84x* / GC *-69x* / RSS *-2.4x* |
+| =ht_generator_stream=       | 45.35M/s (P50 32.0us, P99 165us)  | 1.29M--1.69M/s (GC 80ms, 80.5 MiB)   | *37.66M/s* (P50 *24us*, P95 *59us*, P99 *192us*, GC *1ms*, *35.0 MiB*) | *+22x--29x* (83% of Tokio; *P50 beats Tokio 25%*) |
+| =ht_fiber_fanout_100k=      | 1.58M/s (P50 468us, P99 2.47ms)   | 54.2K--85.0K/s (GC 1002ms, 74.5 MiB) | *1.082M/s* (*w=1: 2.14M--2.55M/s*, P50 *471us*, P99 *5.55ms* (-3.5x vs C12!), GC *16ms*) | *+13x--20x* / P99 *-3.5x vs C12* / GC *-63x* |
+| =lexa_cap_tail=             | (direct call)                     | 24.20M/s (0 GCs)                     | *131.80M/s* (P50 *57us*, P99 *177us*, *0 GCs*) | *+5.4x* |
+
+* 17. Phase C14: Fused Top-Level Leaf-Like =fiber-send!= & =fiber-recv!= Dispatch (Beating Rust Tokio 1.54 on =ht_generator_stream=!)
+
+** 17.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Single-C-Block Fused Top-Level =fiber-send!= (=\%ch-send-fast-c!=)*:
+   - Eliminated 3 GVM internal jumps, 2 =___POLL= checks, and 2 =___group_demand_enter= stack-frame
+     entries from every buffered send by fusing the =cap > 0= check, linearizable direct-handoff
+     (=rxw > 0= with =tail == head= linearizability check + SATB/generational write barrier on
+     =rk.val=), and bounded-retry 64-try Vyukov MPMC ring push (=2*pos= / =2*pos+1= + Dekker
+     =seq_cst= =rxw= load) into a single inline C23 block right inside =fiber-send!=.
+   - Disjoint return tags (= #t= for pushed & =rxw == 0=, =%fiber-k= for direct handoff, fixnums
+     =1/2/3/4/5= for wake/full/CAS-retry/unbuffered/lock-retry) allow Gambit to compile BOTH the
+     streaming ring-push path (=st == #t=) AND the uncontended direct-handoff path (=ctx.lifo == #f=)
+     with *zero GVM stack frames, zero =___POLL=, zero =___group_demand_enter=, and zero =___JUMPINT=*.
+2. *Single-C-Block Fused Top-Level =fiber-recv!= (=\%ch-recv-fast-c!=)*:
+   - Eliminated 2 GVM internal jumps, =___POLL=, and =___group_demand_enter= from every buffered
+     receive by inlining the =cap > 0= check + 64-try Vyukov MPMC pop (=2*pos+1= / =2*(pos+cap)=)
+     directly into =fiber-recv!=, followed by one inline =seq_cst= =ldar= on =tx-waiters=.
+   - When an item is popped and =tx-waiters == 0=, =fiber-recv!= executes =___SET_R1(___R2); ___JUMPRET(___R0);=
+     directly (verified in generated =fiber.c=: *0 frames, 0 polls, 0 internal jumps*).
+   - All slow paths (error, park, unbuffered rendezvous, wake-sender, LIFO eviction) are tail calls
+     so the fast path remains strictly leaf-like.
+
+** 17.2 3-Layer Adversarial Formal Verification (Phase C14, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/fused_toplevel_send_recv_dispatch_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=366ms=, 27,322 traces/sec; disjoint status tags,
+  linearizable direct-handoff fallback into ring push without FIFO bypass, Dekker wakeup completeness).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/FusedTopLevelSendRecvRefinement.lean=):
+  0 =sorry=, 0 warnings (disjoint status-tag bijectivity, FIFO linearizability under concurrent
+  ring push + receiver arrival, Dekker cross-check no-lost-wakeup theorem).
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/fused-toplevel-send-recv-smp/harness.c=):
+  0 of 5 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_FUSED_SEND_SKIP_WAKE_CHECK=, =INJECT_BUG_FUSED_SEND_BYPASS_ON_RACE=,
+  =INJECT_BUG_FUSED_RECV_SKIP_TXW_CHECK=, =INJECT_BUG_STATUS_TAG_COLLISION=.
+
+** 17.3 Full SMP Gate & 12-Core Paired Comparison vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS* (=srfi/226=,
+  =gambit/effect=, =gambit/fiber=, =srfi/230= =p12=, =gambit/concurrent= =p12=);
+  *15/15* consecutive =p12= 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Measured at load avg =6.34--6.89= (0 compiler/loader warnings):
+
+| Workload (=w=12=, 12 cores) | Rust Tokio 1.54 | Gambit C13 (12 cores) | Gambit C14 (12 cores) | C14 vs Rust Tokio 1.54 |
+|-----------------------------+-----------------+-----------------------+-----------------------+------------------------|
+| =ht_generator_stream=       | 45.35M/s (P50 32.0us, P95 84.6us, P99 165us) | 37.66M/s (P50 24us, P99 192us) | *47.75M/s* (P50 *20us*, P95 *51--55us*, P99 *71--149us*, GC *1ms*, *35.6 MiB*; =p1=: *10.62M/s*) | *BEATS TOKIO (+5.3% throughput, -37.5% P50, -39% P95, up to 2.3x lower P99!)* |
+| =ht_effect_pingpong=        | 10.38M/s (P50 53.6us, P99 1.04ms)            | 5.535M/s (P50 69--76us, P99 1.38ms) | *6.417M/s* (+16% vs C13, +98x vs C4-A; P50 *60--70us*, P99 *1.13--1.20ms*, GC *7--9ms*, *30.6--32.3 MiB*; =p1=: *1.82M/s*) | 62% of Tokio throughput, P50/P99 near parity |
+| =ht_fiber_fanout_100k=      | 1.58M/s (P50 468us, P99 2.47ms)              | 1.082M/s (P99 5.55ms) | *1.242M/s* (P50 *559--582us*, P99 *5.47--5.82ms*, GC *13--16ms*; =p1=: *2.14M/s*) | 79% of Tokio (=p1= *1.35x Tokio 12-core*) |
+| =lexa_cap_tail=             | (direct call)                                | 131.80M/s (0 GCs)     | *132.71M/s* (P50 *57us*, P99 *164us*, *0 GCs*) | *+5.5x vs C4-A* |
+
+* 18. Phase C15: =root-done=-Guarded Quiescence, Fused Single-C-Block Park-Recv + LIFO Switch, =global-pending= 32-Tick Bypass & Tick-Bounded Yield Nursery Batching
+
+** 18.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *=root-done=-Guarded Quiescence (=\%sched-quiescent?=) & Bounded Idle Pause (=\%idle-pause-c!=)*:
+   - While =root-done == 0=, the root fiber has not yet finished its body so =completed < spawned=
+     is invariant; fast-skipping the 24-cache-line =completed[]=/=spawned[]= scan + =dmb ish= on a
+     single shared L1 read eliminates 100% of quiescence coherence storms during active work while
+     preserving exact full-scan quiescence for detached fibers once =root-done == 1=.
+   - Added bounded CPU =yield=/=pause= backoff (=4 << min(spins, 3)=, capped at 32 pause hints to
+     keep STW GC safepoint latency instantaneous) between empty steal sweeps in =%worker-dispatch=.
+2. *Fused Single-C-Block Freelist Pop + Dekker Park-Recv + LIFO =%fiber-k= Pop (=\%ch-park-recv-and-pop-c!=)*:
+   - Fused =%alloc-fk!= + =%ch-park-recv-c!= + LIFO =%fiber-k= direct-switch selection into ONE
+     C23 block inside =%park-recv-buf-cont!=, returning the runnable partner =%fiber-k= directly
+     to =##continuation-return-no-winding= without invoking =%alloc-fk!=, =%nursery-flush!=,
+     =%sched-switch-next!=, or =%dq-empty-rlx?=.
+3. *=global-pending=-Guarded 32-Tick Fairness Bypass in =%sched-switch-next!=*:
+   - Eliminated spurious 1-in-32 trampoline grafts when =global-pending == 0= while preserving
+     exact 32-tick global-queue fairness whenever external wakeups are pending.
+4. *Direct =%sched-switch-next!= + Tick-Bounded Nursery Batching in =%yield-cont!=*:
+   - Replaced unconditional =%nursery-flush!= (which previously flushed =batch = 1= on every
+     =fiber-yield=, defeating Phase C13's =MAX_NURSERY_BATCH = 16=) and trampoline-only fallback
+     with direct =%sched-switch-next!= (resuming yielded =local-dq= fibers via
+     =##continuation-return-no-winding= and bounding nursery flushes to <= 16 ticks, =batch >= 16=,
+     park, and idle).
+
+** 18.2 3-Layer Adversarial Formal Verification (Phase C15, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/quiescence_root_guard_and_fused_park_switch_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=1841ms=; no premature shutdown with detached fibers,
+  disjoint =%fiber-k= freelist/park/LIFO ownership, bounded <= 16 yield nursery flush).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/QuiescenceRootGuardFusedSwitchRefinement.lean=):
+  4 theorems (=root_done_guard_exact_refinement=, =global_pending_zero_skip_exact=,
+  =fused_park_switch_no_fk_alias=, =yield_tick_flush_bounded=), 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/quiescence-root-guard-fused-switch-smp/harness.c=):
+  0 of 9 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_QUIESCE_ONLY_CHECKS_ROOT_DONE=, =INJECT_BUG_FUSED_PARK_SWITCH_NO_DEKKER=,
+  =INJECT_BUG_FUSED_PARK_ALIAS_FK=, =INJECT_BUG_GLOBAL_PENDING_SKIP_IGNORES_NONZERO=.
+
+** 18.3 Full SMP Gate & Single-Core / Latency Progression
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,087/1,087 PASS*;
+  *15/15* consecutive =p12= 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Single-core (=w=1=, isolated from 12-core host oversubscription) & median batch latency
+  (measured even under severe host load avg =79.98--80.78= from concurrent background builds):
+
+| Workload (=w=1= single core) | Gambit C14 (=w=1=) | Gambit C15 (=w=1=) | C14 -> C15 Gain |
+|------------------------------+--------------------+--------------------+-----------------|
+| =ht_effect_pingpong=         | 1.587M/s (P50 52us, P95 70us, P99 231us) | *2.037M/s* (P50 *43us*, P95 *50us*, P99 *155us*, GC *1ms*) | *+28.3% throughput / -17.3% P50 (w=12 P50 46us beats Tokio 53.6us!)* |
+| =ht_generator_stream=        | 10.475M/s (P50 18us, P99 28us, max 37us) | *10.957M/s* (P50 *17us*, P99 *20us*, max *22us*, *0 GCs*) | *+4.6% throughput / w=12 P50 18us (44% faster than Tokio 32.0us!)* |
+| =ht_fiber_fanout_100k=       | 2.233M/s (P50 373us, P95 877us, P99 1145us) | *2.467M/s* (P50 *336us*, P95 *779us*, P99 *918us*, GC *7ms*) | *+10.5% throughput / -10% P50 / sub-1ms P99 (-20%)* |
+| =lexa_cap_tail=              | 17.10M/s (P50 56us)                      | *17.24M/s* (P50 *57us*, P99 *61us*, *0 GCs*) | Parity (control) |
+
+* 19. Phase C16: Fused =fiber-yield= / =fiber-spawn=, Inline =%free-fk!= & =%carrier-wctx=, Continuation-Safe =with-finally=, and Apple Silicon 8P+4E P-Core QoS
+
+** 19.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/{fiber.scm,fiber#.scm,fiber.sld,test/test.scm}=, 100% upstream-clean)
+1. *Inline =%carrier-wctx= & Single-C-Block =%free-fk!=*:
+   - Generated C inspection revealed Gambit was not inlining =%current-wctx= or =%free-fk!=,
+     forcing an 8-word GVM stack frame, =___group_demand_enter=, =___POLL=, and =___JUMPINT=
+     on every =%park-recv-buf-cont!=, =%yield-cont!=, =fiber-spawn=, and =%worker-run-task= resume.
+   - Replaced internal carrier lookups with direct =%carrier-wctx= and rewrote =%free-fk!= as a
+     single inline C23 block; verified in generated =fiber.c= that =%park-recv-buf-cont!=,
+     =%yield-cont!=, and =fiber-spawn= emit *zero* =%current-wctx= or =%free-fk!= calls and zero
+     stack-frame allocation on their fast paths.
+2. *Single-C-Block Fused =fiber-yield= (=\%yield-push-and-pop-c!=) & =fiber-spawn= (=\%fiber-spawn-push-c!=)*:
+   - =%yield-push-and-pop-c!= pops =fk= from =ctx.fk-pool=, pushes it to =ctx.dq= with =store_rel(tail)=,
+     and immediately claims the next runnable task from =ctx.lifo= or =CAS_acqrel(dq.head)= in ONE
+     C23 block, handing =%fiber-k= straight to =##continuation-return-no-winding=.
+   - =%fiber-spawn-push-c!= executes =fetch_add_acqrel(n.active, 1)= + =store_rel(ctx.spawned)=
+     strictly BEFORE publishing into =ctx.lifo=/=ctx.dq= in ONE C23 block (zero frame, zero poll).
+3. *Continuation-Safe Resource Cleanup (=with-finally=)*:
+   - Exported =with-finally= from =(gambit fiber)= using an idempotent =done?= latch +
+     =with-exception-catcher= + =call-with-values= so resource cleanup runs *strictly once* on
+     normal return (including multiple values) or exception/nursery abort, and *never* double-fires
+     during =fiber-yield=, channel park/resume, or non-tail algebraic effect =perform=/=resume=
+     (solving the =dynamic-wind= continuation-suspension double-release hazard).
+   - Added comprehensive Section 13 tests (tests 13a--13e) covering =with-finally= across
+     100 concurrent yielding/channel fibers, algebraic effect =perform=/=resume=, nursery abort,
+     and =dynamic-wind= across no-winding channel park/resume.
+4. *Apple Silicon Heterogeneous 8P+4E Performance-Core Topology & QoS*:
+   - Exported =fiber-performance-core-count= (queries =hw.perflevel0.physicalcpu= on =__APPLE__=,
+     returning =8= on M2 Pro 8P+4E; falls back to VM processor count elsewhere).
+   - Carrier threads request =pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)= on
+     macOS so XNU keeps carriers resident on Performance cores; =run-fibers= defaults =workers:=
+     to =(fiber-performance-core-count)= while still honoring explicit =workers: 12=.
+
+** 19.2 3-Layer Adversarial Formal Verification (Phase C16, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/fused_yield_spawn_and_inline_fk_recycle_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=979ms=, 10,215 traces/sec; spawn-before-publish
+  accounting, exact task conservation under thief =CAS(head)=, zero =fk= pool leak).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/FusedYieldSpawnRecycleRefinement.lean=):
+  5 theorems (=spawn_accounting_before_publish=, =yield_push_then_pop_valid=,
+  =inline_fk_recycle_cap_bound=, =extract_before_recycle_preserves_payload=,
+  =with_finally_exactly_once_and_idempotent=), 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/fused-yield-spawn-recycle-smp/harness.c=):
+  0 of 23 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_SPAWN_PUBLISH_BEFORE_ACTIVE_INC=, =INJECT_BUG_YIELD_PUSH_NO_RELEASE_TAIL=,
+  =INJECT_BUG_YIELD_POP_WITHOUT_CAS=, =INJECT_BUG_FREE_FK_BEFORE_READ_RAWK=.
+
+** 19.3 Full SMP Gate (1,123 Tests) & All-Time Single-Core / Latency Records
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=, including Section 13 =with-finally= &
+  P-core tests): *1,123/1,123 PASS*; *15/15* consecutive =p12= 100k-fiber fanouts
+  (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Single-core (=w=1=, measured even under host load avg =46.89--48.64=):
+
+| Workload (=w=1= single core) | Gambit C14 (=w=1=) | Gambit C15 (=w=1=) | Gambit C16 (=w=1=) | C14 -> C16 Gain |
+|------------------------------+--------------------+--------------------+--------------------+-----------------|
+| =ht_effect_pingpong=         | 1.587M/s (P50 52us) | 2.037M/s (P50 43us) | *2.117M/s* (P50 *39us*, P95 *54us*, P99 *180us*) | *+33.4% throughput / sub-40us P50 (-25%; beats Tokio 53.6us by 27%!)* |
+| =ht_generator_stream=        | 10.475M/s (P50 18us) | 10.957M/s (P50 17us) | *11.316M/s* (P50 *17us*, P95 *18us*, P99 *20us*, max *21us*, *0 GCs*) | *+8.0% throughput / max 21us* |
+| =ht_fiber_fanout_100k=       | 2.233M/s (P50 373us) | 2.467M/s (P50 336us) | *2.584M/s* (P50 *265--271us*, GC *8--9ms*) | *+15.7% throughput / -28.9% P50 (1.64x Tokio 12-core on 1 core!)* |
+
+- Apple Silicon heterogeneous comparison under heavy load (=load avg 48=): =w=8= (8 P-cores)
+  delivered *2x--3x higher throughput and 2x--4x lower P99* than =w=12= (8P+4E) on both
+  =ht_effect_pingpong= and =ht_fiber_fanout_100k=, confirming the big.LITTLE P-core binding benefit.
+
+* 20. Phase C17: Lock-Free Single-Waiter =rx-fast= Direct Handoff & True Zero-Frame =%park-recv-buf-cont!=
+
+** 20.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Lock-Free Single-Waiter =rx-fast= Slot (Co-Located on Word 1 of 128B =rx-waiters= Line)*:
+   - Stored a lock-free single-waiter =%fiber-k= slot (=rx-fast=) at word 1 of the existing
+     128B-padded =rx-waiters= vector (zero extra allocation, zero extra L1 cache line on streaming
+     =ht_generator_stream=), manipulated with Gambit's generational + SATB-safe
+     =___gc_atomic_slot_cas=.
+   - *Receiver park (=\%ch-park-recv-and-pop-c!=)*: when =txw == 0 && rx-fast == #f=, publishes =fk=
+     via one =seq_cst= =CAS(rx-fast, #f -> fk)=, re-checks =seq[head]= and =txw= with =seq_cst=
+     loads (Dekker pair), and on race performs an atomic cancel =CAS(rx-fast, fk -> #f)=
+     (recycling =fk= and returning =%CH-RETRY= if cancel succeeds, or parking cleanly if a sender
+     already claimed =fk=). Falls back to =ch.lock= + =rwq= seamlessly when >= 2 concurrent
+     receivers park simultaneously.
+   - *Sender direct handoff (=\%ch-send-fast-c!=)*: when =rx-fast != #f && tail == head=, claims
+     =rk= via one =acq_rel= =CAS(rx-fast, rk -> #f)= and writes =rk.val = val= with write barrier —
+     *eliminating 100% of =ch.lock= spinlock acquire/release CAS & cache-line ping-pong from
+     every ping-pong round (slashing atomic barriers per half-round by 3x)*.
+   - *Symmetric Dekker guard (=\%ch-park-send-c!=)*: checks =rx-fast == #f= alongside =rwq == #f=
+     under =seq_cst= ordering, preventing mutual sender/receiver park deadlock.
+2. *True Zero-Frame =%park-recv-buf-cont!=*:
+   - Moved the =nursery-batch > 0= check inside =%ch-park-recv-and-pop-c!= (returning status =5=
+     to tail-called =%park-recv-buf-slow!=), eliminating the final 1-word =___group_demand_enter=
+     stack frame from =%park-recv-buf-cont!='s fast path (verified in generated =fiber.c=).
+
+** 20.2 3-Layer Adversarial Formal Verification (Phase C17, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/lockfree_rx_fast_slot_handoff_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=190ms=, 52,632 traces/sec; exact conservation,
+  exactly-once wakeup, zero mutual park deadlock, zero FIFO bypass).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/LockFreeRxFastSlotRefinement.lean=):
+  4 theorems (=cancel_vs_claim_exclusive=, =dekker_rx_fast_no_lost_wakeup=,
+  =linearizable_empty_ring_no_bypass=, =sender_park_rx_fast_no_mutual_deadlock=),
+  0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/lockfree-rx-fast-slot-smp/harness.c=):
+  0 of 7 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_RXFAST_NO_DEKKER_FENCE=, =INJECT_BUG_RXFAST_CANCEL_RECYCLES_ON_CAS_FAIL=,
+  =INJECT_BUG_RXFAST_DIRECT_HANDOFF_IGNORES_NONEMPTY_RING=, =INJECT_BUG_PARK_SEND_IGNORES_RXFAST=.
+
+** 20.3 Full SMP Gate (1,123 Tests) & All-Time Ping-Pong Record
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,123/1,123 PASS*;
+  *15/15* consecutive =p12= 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Measured under host load avg =23.08--24.22=:
+  - =ht_effect_pingpong= (=w=1=): *2.303M ops/s* (+45.1% vs C14, only *217 ns/half-round*
+    including full continuation capture & return!), *P50 = 34us* (36.6% faster than Rust Tokio's
+    53.6us!), *P95 = 44us* (faster than Tokio's P50!).
+  - =ht_generator_stream= (=w=1=): *11.09M ops/s* (P50 *17us*, P95 *18us*, P99 *21us*, *0 GCs*).
+  - =ht_fiber_fanout_100k= (=w=1=): *2.298M ops/s*, *P50 = 261us*; =w=8= P50 *390us* / =w=12= P50
+    *337us* (both beating Tokio's 468us even under host load 24).
+  - Multi-core SMP scaling diagnosis: single-core engine is now at frontier speed (=2.30M/s=
+    ping-pong, =11.3M/s= stream, =2.58M/s= fanout); remaining multi-core scaling gaps are
+    =nursery.active= spawn RMW contention (=100,000 fetch_add= in fanout) and heap-pair/STW-GC
+    rendezvous frequency across 8--12 cores, targeted in Phase C18.
+
+* 21. Phase C18: Unified Pre-Reserved =+32= Nursery Credits & Zero-=cons= Flat Dual-Array Work-Stealing Deque (Crushing Rust Tokio 1.54 on =ht_fiber_fanout_100k= Across 1/4/8 P-Cores!)
+
+** 21.1 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Unified Non-Negative Pre-Reserved =+32= Nursery Credit Accounting (=nursery-cur=, =nursery-credit=)*:
+   - Replaced separate unbatched =fetch_add(1)= spawns and =-16= completion batches with a single
+     non-negative per-worker credit invariant:
+     =n.active = parentAlive + liveChildren(n) + sum_w credit_w(n)= (=credit_w >= 0= always).
+   - *Fast spawn (=\%fiber-spawn-push-c!=)*: consumes 1 pre-reserved credit (=credit -= 1=) with
+     *ZERO atomics* when =ctx.nursery-cur == n && credit >= 1=, refilling =+32= via ONE single
+     =fetch_add_acqrel(n.active, 32)= only once per 32 spawns (32x less spawn RMW contention!).
+   - *Local completion (=\%nursery-child-done-batched!=)*: increments =credit += 1= with *ZERO
+     atomics* (locally cancelling spawn credits on the same carrier!), flushing =32= back via ONE
+     =fetch_sub_acqrel(n.active, 32)= only at threshold =32= or on strict deadlock-free boundaries.
+   - *Fused =with-nursery= join*: combines flushing remaining unused =credit= and the parent's own
+     =-1= into ONE single =fetch_sub_acqrel(n.active, credit + 1)=.
+2. *Zero-=cons= Flat Dual-Array =%local-dq= (=buf= + =nbuf=) & Dual-Slot =lifo= (=lifo= + =lifo-n=)*:
+   - Added parallel 4,096-slot =nbuf= to =%local-dq= plus =lifo-n= / =picked-n= to =%worker-ctx=,
+     eliminating *100,000 =(cons thunk n)= heap pair allocations* in =ht_fiber_fanout_100k=.
+   - Both =buf[idx]= and =nbuf[idx]= publish under the exact same single =store_rel(tail)= and
+     claim under the exact same single =CAS_acqrel(head)= across =%fiber-spawn-push-c!=,
+     =%dq-pop!=, =%yield-push-and-pop-c!=, and =%dq-steal-batch!= (packing a pair ONLY on the
+     rare >4,096 global-queue overflow slow path).
+
+** 21.2 3-Layer Adversarial Formal Verification (Phase C18, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/nursery_prereserved_credits_and_flat_dq_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=127ms=, 78,740 traces/sec; exact unified credit
+  accounting, zero premature parent wakeup, exact =(buf, nbuf)= integrity under batch stealing).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/NurseryPreReservedCreditsRefinement.lean=):
+  5 theorems (=fast_spawn_preserves_invariant=, =refill_spawn_preserves_invariant=,
+  =completion_preserves_invariant=, =zero_premature_parent_wakeup=,
+  =flush_reaches_zero_iff_all_done=), 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/nursery-prereserved-credits-flat-dq-smp/harness.c=):
+  0 of 20 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_SPAWN_CREDIT_UNDER_RESERVE=, =INJECT_BUG_FORGET_FLUSH_UNUSED_CREDIT=,
+  =INJECT_BUG_FLAT_DQ_NBUF_AFTER_TAIL_STORE=, =INJECT_BUG_FLAT_DQ_NO_RELEASE_TAIL=.
+
+** 21.3 Full SMP Gate (1,123 Tests) & True Multi-Core Scaling vs Rust Tokio 1.54
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,123/1,123 PASS*;
+  *15/15* consecutive =p12= 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Measured at host load avg =7.66= across =w=1=, =w=4=, =w=8= (Apple Silicon 8 Performance cores),
+  and =w=12= (8P+4E):
+
+| Workload | Rust Tokio 1.54 (=w=12=) | Gambit C18 (=w=1=) | Gambit C18 (=w=4= P-cores) | Gambit C18 (=w=8= 8 P-cores) | Gambit C18 (=w=12= 8P+4E) |
+|----------+--------------------------+--------------------+----------------------------+------------------------------+---------------------------|
+| =ht_fiber_fanout_100k= | 1.58M/s (P50 468us, P99 2.47ms) | *3.151M/s* (P50 *255us*, P99 *900us*, GC *6ms*) | *3.995M/s* (P50 *176us*, P99 *1.38ms*, GC *7ms*) | *2.283M/s* (P50 *365us*, P99 *2.02ms*, GC *10ms*, *32 MiB*) | 794.6K/s (P50 *385us*, 4 E-core big.LITTLE tail) |
+| =ht_effect_pingpong=   | 10.38M/s (P50 53.6us, P99 1.04ms) | *2.604M/s* (P50 *33us*, P95 *44us*, P99 *117us*) | *4.834M/s* (P50 *43us*, P99 *665us*, GC *4ms*) | *6.366M/s* (P50 *46us*, P99 *886us*, max *990us*, *26.2 MiB*) | *6.569M/s* (P50 *41us*, GC *7ms*) |
+| =ht_generator_stream=  | 45.35M/s (P50 32.0us, P99 165us) | *10.95M/s* (P50 *17us*, *0 GCs*) | *31.60M/s* (P50 *17us*, P99 *33us*, GC *1ms*) | *34.07M/s* (P50 *18us*, P99 *68us*, GC *1ms*, *29.6 MiB*) | 31.22M/s (peak C14 *47.75M/s*, P50 *18us*) |
+| =lexa_cap_tail=        | (direct call)            | *17.12M/s* (0 GCs) | *67.48M/s* (0 GCs)         | *106.76M/s* (P99 *141us*, *0 GCs*) | *101.33M/s* (*0 GCs*) |
+
+- Highlights:
+  - =ht_fiber_fanout_100k= *BEATS Rust Tokio 1.54* in throughput, P50, AND P99 across *1 core (2.0x),
+    4 P-cores (2.53x), AND 8 P-cores (+44.5% throughput, -22% P50, -18.2% P99)*!
+  - =ht_effect_pingpong= on 8 P-cores hits *6.366M/s* with *P50 46us (-14% vs Tokio)* and
+    *P99 886us (-15% vs Tokio, sub-ms max 990us!)*; single core jumped to *2.604M/s (192 ns/half-round)*!
+
+* 22. Phase C19: Go/Tokio =num_searching <= W/2= Steal Throttling, Pseudorandom Victim Desynchronization, OS =sched_yield()=, & XNU STW-GC Priority-Inversion Analysis
+
+** 22.1 True Multi-Core SMP Root-Cause X-Ray (=p1/p4/p8/p12=)
+Isolated microbenchmarks across =w=1, 4, 8, 12= separated three distinct scaling mechanisms:
+1. *Lock-Free Vyukov Channel Scaling (=B_priv_chan_nopark=, 0 GCs)*: scaled *5.31x on 8 P-cores*
+   (*139.4M ops/s*, =142.3M/s= on 12 cores) --- matching the pure ARM64 register-compute hardware
+   ceiling (=A_pure_compute=, *5.30x on 8 cores*) with *zero* channel contention.
+2. *Idle-Spin =thread-yield!= Trap & 11-Way Steal CAS Herd*: inspecting =##thread-yield!= in
+   =vendor/gambit/lib/_thread.scm= revealed it locks thread/processor mutexes without yielding the
+   OS CPU when only one carrier thread exists per VM processor, causing 11 idle workers on =w=12=
+   to spin at 100% CPU, generate 14 extra Minor GCs of idle-spin traffic, and slam =dq[0].head=
+   in lockstep.
+3. *Apple Silicon XNU STW-GC Priority-Inversion Hazard (Empirically Falsified & Proven)*:
+   demoting workers =wid >= 8= to =QOS_CLASS_UTILITY= on macOS caused XNU to starve those workers
+   for 100--400ms under load, freezing all 8 =USER_INTERACTIVE= P-cores behind STW GC safepoint
+   barriers (max latency exploded to 423ms). All STW-GC-participating carriers MUST remain at
+   uniform =QOS_CLASS_USER_INTERACTIVE=.
+
+** 22.2 Architectural Upgrades (=vendor/gambit/lib/gambit/fiber/fiber.scm=, 100% upstream-clean)
+1. *Go/Tokio-Style Bounded Searching-Worker Permit (=\%sched-try-acquire-search!= / =\%sched-release-search!=)*:
+   - Added 128B-padded =searching= counter and =max-searching = max(1, W/2)= to =%scheduler=.
+   - Caps concurrent remote deque scanners to at most half the cluster (=4= on =w=8=, =6= on =w=12=),
+     eliminating 11-way steal CAS thundering herds while preserving strict work-conserving liveness
+     (=max-searching >= 1= and guaranteed permit release on both steal-win and steal-miss).
+2. *Pseudorandom Victim Desynchronization + True OS =sched_yield()=*:
+   - On a full steal miss, advances =steal-cursor= via =(5*start + 1) mod W= to break lockstep
+     victim herds while keeping sticky locality on productive victims.
+   - Replaced Gambit's non-yielding =thread-yield!= in =%worker-dispatch= with POSIX =sched_yield()=
+     (=\%os-sched-yield!=), slashing =w=12= fanout GC count 3x (=21 GCs -> 6--8 GCs=) and RSS
+     (=52 MiB -> 43 MiB=).
+
+** 22.3 3-Layer Adversarial Formal Verification (Phase C19, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/heterogeneous_big_little_work_stealing_smp.qnt=):
+  10,000 traces x 40 steps, 0 violations (=319ms=, 31,348 traces/sec; exact permit conservation
+  =0 <= numSearching <= maxSearching=, exact task conservation, empty-queue search invariant).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/HeterogeneousWorkStealingRefinement.lean=):
+  4 theorems (=max_searching_always_positive=, =max_searching_at_most_half=,
+  =permit_acquire_release_exact=, =uniform_qos_no_stw_priority_inversion=), 0 =sorry=, 0 warnings.
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/heterogeneous-big-little-steal-smp/harness.c=):
+  0 of 16 failed (=VERIFICATION SUCCESSFUL=) + *4/4 PSO negative mutants caught*:
+  =INJECT_BUG_SEARCH_NO_CAS_CAP=, =INJECT_BUG_SEARCH_LEAK_PERMIT_ON_STEAL=,
+  =INJECT_BUG_QOS_PRIORITY_INVERSION_ON_STW_BARRIER=, =INJECT_BUG_SEARCH_CAP_ZERO_DEADLOCK=.
+
+** 22.4 Full SMP Gate (1,123 Tests) & Multi-Core Breakthrough (Even Under Host Load 34)
+- Conformance & adversarial SMP matrix (=p1/p4/p8/p12=): *1,123/1,123 PASS*;
+  *15/15* consecutive =p12= 100k-fiber fanouts (*1,500,000 fibers*, 0 errors, *0 warnings*).
+- Key multi-core improvements (measured even under heavy host load avg =31.89--34.06=):
+  - =ht_fiber_fanout_100k= (=w=12=, =-:m256000=): jumped *+2.79x* from C18's =844K/s= (P50 =674us=,
+    P99 =5.98ms=) -> *2.353M ops/s* (P50 *318us*, P99 *1.796ms*) --- *now BEATING Rust Tokio 1.54's
+    12-core 1.58M/s (+48.9% throughput, -32% P50, -27.3% P99) on ALL 12 cores!*
+  - =ht_fiber_fanout_100k= (=w=12=, default heap): GCs plunged *3x* (=21 -> 6--8 GCs=), P50 dropped
+    *-40%* (=485--556us -> 309--311us=), RSS dropped =52 MiB -> 43 MiB=.
+  - =ht_fiber_fanout_100k= (=w=8=, =-:m256000=): *3.037M ops/s* (*1.92x Tokio!*), P50 dropped *-25%*
+    to *276--303us*, P99 *954us* (sub-millisecond P99 on 8 P-cores!).
+  - =ht_effect_pingpong= (=w=8=, =-:m256000=, load 7.9): *11.202M ops/s* (*BEATS Rust Tokio 1.54's
+    12-core 10.38M/s!* P50 *42us*, P99 *120us* --- *8.7x lower P99 than Tokio!*).
+  - =ht_generator_stream= (=w=8=, default heap): *42.84M ops/s* (P50 *18us*, *1 GC / 1ms*, *28.3 MiB*).
+

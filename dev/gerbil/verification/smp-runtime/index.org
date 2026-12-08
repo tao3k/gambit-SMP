@@ -1,0 +1,80 @@
+#+TITLE: Gerbil SMP Runtime, Sync, FFI, IO & HTTP Formal Verification Suite (Models 1–37)
+#+SETUPFILE: ../../../modeling/org/setup.org
+#+CATEGORY: gerbil
+#+OPTIONS: toc:3 num:t
+
+* RESEARCH Gerbil SMP Runtime/Sync/FFI/HTTP Formal Verification :gerbil:smp:verification:
+:PROPERTIES:
+:CUSTOM_ID: gerbil-d7-smp-runtime-verification
+:OWNER: gerbil-smp-runtime
+:AUTHORITY: GerbilArchitectureOrganization
+:STATUS: active-m21-37-models-266-controls
+:END:
+
+Authoritative home inside =gambit-SMP/dev/gerbil/verification/= for the
+parameterized Quint/TLC models, static C/Scheme/FFI/GC invariant gates, and
+adversarial negative controls verifying the =tao3k/gerbil= =smp= runtime,
+synchronization, actor, IO/BIO, FFI, and HTTP server stack. Upstream
+=gerbil/etc/= contains zero formal verification files.
+
+** Artifacts
+- Layer 1 static C + Scheme + FFI + Gambit-GC + code-to-model gate:
+  [[file:check-smp-static-invariants.py][check-smp-static-invariants.py]] (Rules 1–3y, 106 synthetic negative self-tests)
+- Layer 2 parameterized Quint/TLC + 2x-oversubscribed simulation harness:
+  [[file:verify-smp-models.py][verify-smp-models.py]] (37 models, 266 total controls: 106 static + 160 Quint, 370,000 sim traces)
+- Parameterized Quint models (zero hardcoded host core counts):
+  [[file:models/][models/]] (37 =.qnt= modules)
+
+** Model Catalog (Models 1–37)
+| # | Quint Model | Domain / Codebase Target | Negative Controls |
+|---+-------------+--------------------------+-------------------|
+| 1 | =nursery_tgroup_teardown.qnt= | =std/sync/nursery.ss= tgroup detach & cancel | 4 |
+| 2 | =connpool_parallel_connect.qnt= | =std/db/connpool.ss= parallel connect & cap | 4 |
+| 3 | =channel_dekker_wakeup.qnt= | =std/sync/channel.ss= lazy-sync Dekker wakeup & SeqCst close | 5 |
+| 4 | =rwlock_striped_abort.qnt= | =std/sync/rwlock.ss= 3-bit striped RWLock & lazy-sync CAS install | 10 |
+| 5 | =completion_dekker_abandon.qnt= | =std/sync/completion.ss= Dekker post/wait & abandon | 2 |
+| 6 | =semaphore_dekker_relay.qnt= | =std/sync/semaphore.ss= permit relay & abort | 3 |
+| 7 | =actor_mailbox_owned.qnt= | =std/actor/interaction.ss= owned mailbox & adaptive inbox-seq spin | 5 |
+| 8 | =spinlock_stwgc_abort.qnt= | =std/sync/spinlock.ss= STW-GC safepoint & abort | 3 |
+| 9 | =runtime_with_lock_abort.qnt= | =gerbil/runtime/thread.ss= =with-lock= / =with-dynamic-lock= | 3 |
+| 10 | =runtime_loader_once.qnt= | =gerbil/runtime/loader.ss= single-flight module load | 3 |
+| 11 | =socket_close_wait_io.qnt= | =std/io/socket/basic.ss= close vs wait-io race | 4 |
+| 12 | =httpd_lifecycle_abort.qnt= | =std/net/http/server/server.ss= stop/accept/handler lifecycle | 4 |
+| 13 | =compile_executor_pool.qnt= | =gerbil/compiler/base.ss= parallel compiler executor pool | 4 |
+| 14 | =ffi_handle_lifetime.qnt= | =std/crypto/*=, =std/net/ssl/*= FFI handle close/use-after-free | 4 |
+| 15 | =statement_cache_pool.qnt= | =std/db/sqlite.ss= statement cache & close | 4 |
+| 16 | =repl_server_lifecycle.qnt= | =std/net/repl.ss= REPL server lifecycle | 4 |
+| 17 | =atomic_slot_ownership.qnt= | =std/sync/atomic.ss= MOP struct-slot ownership | 4 |
+| 18 | =unified_condvar_wait_protocol.qnt= | =std/sync/mutex-guard.ss= unified owned-mutex/condvar protocol | 4 |
+| 19 | =native_resource_upgrade_lifecycle.qnt= | =std/net/ssl/*=, =std/os/fd.ss= resource upgrade lifecycle | 4 |
+| 20 | =local_nursery_still_escape.qnt= | Gambit =lib/_mem/= local nursery still-escape monotonicity | 4 |
+| 21 | =smp_stack_parked_migration.qnt= | Gambit =lib/_mem/= =STACK_PARKED= cross-VP migration | 3 |
+| 22 | =ensemble_wait_relock_lifecycle.qnt= | =std/ensemble/*= wait/relock lifecycle | 4 |
+| 23 | =file_device_close_aba.qnt= | =std/io/file.ss= FD-reuse ABA protection | 4 |
+| 24 | =signal_selfpipe_dispatch.qnt= | =std/os/signal-handler.ss= self-pipe signal dispatch | 4 |
+| 25 | =mop_class_cache_publication.qnt= | =gerbil/runtime/mop.ss= CoW method/specializer/interface caches | 5 |
+| 26 | =buffer_shard_cache_lifecycle.qnt= | =std/io/bio/cache.ss=, =std/cache.ss= 256B padded shards | 4 |
+| 27 | =locked_hashtable_scoped_locker.qnt= | =gerbil/runtime/hash.ss= scoped =Locker= fast-path | 5 |
+| 28 | =wg_zero_rmw_parker.qnt= | =std/sync/wg.ss= zero-RMW spin & async-abort wakeup relay | 5 |
+| 29 | =runtime_globals_once_cow.qnt= | =gerbil/runtime/{init,eval,loader,util}.ss= atomic DCLP/CoW globals | 5 |
+| 30 | =atom_managed_promotion.qnt= | =std/sync/atom.ss= monotonic =%AtomManaged= CAS promotion | 5 |
+| 31 | =cow_file_cache.qnt= | =std/net/http/server/handlers/file.ss= wait-free monotonic CoW file cache | 4 |
+| 32 | =cow_interned_cache.qnt= | =std/serde/interned.ss= wait-free atomic-bucket interned symbol cache | 5 |
+| 33 | =ssl_ctx_exdata_lifetime.qnt= | =std/net/ssl/libssl.ss= OpenSSL 3 =pthread_once= & refcount-bound =SSL_CTX= =ex_data= lifetime | 5 |
+| 34 | =websocket_io_close_lifecycle.qnt= | =std/net/websocket/socket.ss= full-duplex direction-serialized I/O & two-phase socket-first close | 5 |
+| 35 | =socks_proxy_lifecycle.qnt= | =std/net/socks/{client,server}.ss= graceful socket registry, half-close proxy pump & two-phase BIND accept/close | 5 |
+| 36 | =log_rotate_lifecycle.qnt= | =std/log/rotate.ss= serialized start/stop lifecycle, crash self-clear unwind-protect & identity-compressor safety | 5 |
+| 37 | =completion_reset_lifecycle.qnt= | =std/sync/{completion,barrier}.ss= uninterruptible 2-phase publish, concurrent reset safety & monotonic barrier error CAS | 5 |
+
+** Invocation
+#+begin_src sh
+# Layer 1 (Dual-End build tree & installed prefix):
+python3 dev/gerbil/verification/smp-runtime/check-smp-static-invariants.py \
+  --build-lib .data/worktrees/gerbil-smp/build/lib \
+  --src-root  .data/worktrees/gerbil-smp/src \
+  --check-build
+
+# Layer 2 (Full 37 models, 266 controls, ci4 + host + 370,000 sim traces):
+python3 dev/gerbil/verification/smp-runtime/verify-smp-models.py \
+  --cores 12 --sim-samples 10000 --sim-shards 4
+#+end_src
