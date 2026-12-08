@@ -3512,6 +3512,78 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/compiler/compile.ss: [Rule 3ct] missing frame-threaded direct-AST runtime codegen construct `{req}`"
                 )
 
+    # Rule 3cu: enforce Fast Buffered Non-Debug .scm S-Expression Emitter & 64KB
+    # Chunked Byte Comparison (`driver.ss`), Direct-Slot `gc-table` Probe (`base.ss`),
+    # Non-Leaf Tag Ordering in `compile-e-fast/pre` (`method.ss`), and 14-Slot `stk`
+    # Codegen State (`boolean-context?` / `decls-unsafe?` across `base.ss`, `method.ss`,
+    # `compile.ss`, and `optimize-ann.ss`) (Model 63).
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrule (id-cache-gcht cache)",
+            "(##unchecked-structure-ref cache 1 #f #f)",
+            "'gerbil#__gc-table::t",
+            "(def (compile-decls-unsafe-list? decls)",
+            "(def (compile-boolean-context/stk stk)",
+            "(def (compile-decls-unsafe?/stk stk)",
+            "(def (set-compile-decls!/stk decls stk)",
+            "(defrule (with-compile-boolean-context/stk stk-expr new-val body ...)",
+            "(defrule (with-compile-decls/stk stk-expr new-decls body ...)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cu] missing direct-slot id-cache / 14-slot stk codegen state construct `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(has-cg? (##fx>= (##vector-length stk) 14))",
+            "(##vector-set! stk 12 saved-bc)",
+            "(##vector-set! stk 13 saved-du)",
+            "((##eq? tag '%#call) 3)\n               ((##eq? tag '%#ref) 1)",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cu] missing 14-slot stk[12..13] restore or non-leaf tag ordering `{req}`"
+                )
+    if cmp_comp_ct.is_file():
+        cc_txt = strip_scheme_comments(cmp_comp_ct.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(compile-decls-unsafe?/stk (current-compile-context-stack))",
+            "(with-compile-decls/stk ",
+            "(set-compile-decls!/stk ",
+            "(compile-boolean-context/stk ",
+            "(with-compile-boolean-context/stk ",
+        ):
+            if req not in cc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/compile.ss: [Rule 3cu] missing 14-slot stk codegen state wiring `{req}`"
+                )
+    cmp_oann_cu = src_root / "gerbil" / "compiler" / "optimize-ann.ss"
+    if cmp_oann_cu.is_file():
+        oa_txt = strip_scheme_comments(cmp_oann_cu.read_text(encoding="utf-8", errors="replace"))
+        if "(with-compile-boolean-context/stk " not in oa_txt:
+            errors.append(
+                "src/gerbil/compiler/optimize-ann.ss: [Rule 3cu] missing with-compile-boolean-context/stk wiring"
+            )
+    cmp_drv_cu = src_root / "gerbil" / "compiler" / "driver.ss"
+    if cmp_drv_cu.is_file():
+        dr_txt = strip_scheme_comments(cmp_drv_cu.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def +scm-sym-safe-ascii+",
+            "(def (scm-plain-symbol-string? str)",
+            "(def (scm-plain-keyword-string? str)",
+            "(def (scm-plain-string? str)",
+            "(def (emit-scm-code/fast code port)",
+            "(emit-scm-code/fast code (current-output-port))",
+            "(##equal? buf-a buf-b)",
+            "(##equal? a b)",
+        ):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cu] missing fast .scm emitter or chunked byte-eq construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

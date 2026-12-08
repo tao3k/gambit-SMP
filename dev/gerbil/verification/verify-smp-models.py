@@ -3008,6 +3008,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Fast Buffered .scm Emitter, Direct-Slot gc-table Probe & 14-Slot stk Codegen State (Model 63)
+    cfse_qnt = MODELS_DIR / "compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk.qnt"
+    ok &= run_tlc(
+        cfse_qnt,
+        "compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk[tlc]",
+        "init",
+        "safety_all",
+        main="compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            cfse_qnt,
+            f"compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk_{m_step}[tlc]",
+            "init",
+            "safety_all",
+            main="compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3608,6 +3628,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk.qnt",
+        f"compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "safety_all",
+        main="compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -3684,7 +3714,7 @@ def main() -> int:
         "--samples",
         type=int,
         default=500000,
-        help="Simulation trace budget per model for profile=m0 (default: 500000; Model 62 floor: 1000000).",
+        help="Simulation trace budget per model for profile=m0 (default: 500000; Model 63 floor: 1000000).",
     )
     args = ap.parse_args()
 
@@ -3704,8 +3734,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 37 * max(1000000, args.samples)) // 1000
-            print(f"ALL_62_BUILD_TEST_MODELS_488_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 38 * max(1000000, args.samples)) // 1000
+            print(f"ALL_63_BUILD_TEST_MODELS_498_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
