@@ -3064,6 +3064,36 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 "src/gerbil/builtin.ssxi.ss: [Rule 3cn] `write-subu8vector` return type must be `fixnum::t` (matching Gambit runtime)"
             )
 
+    # Rule 3co: enforce Frozen-Origin phi-context (`mut-ver = -1`), Nested Source Submodule
+    # `core-source-path?` Classification, Non-Evicting Direct-Mapped Negative Eligibility
+    # Sentinel, and Direct `identifier-wrap` Mark Folding (Model 57).
+    if exp_core_ch.is_file():
+        ec_txt8 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (core-phi-origin-frozen? ctx)",
+            "(def (core-context-chain-status ctx)",
+            "(def (core-expander-dm-install-neg! cache ctx)",
+            "(fx= (&phi-context-mut-ver c) -1)",
+            "(fx= prev-ver -1)",
+            "(symbol? leaf)",
+        ):
+            if req not in ec_txt8:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3co] missing frozen-origin phi-context / negative-sentinel / nested-source construct `{req}`"
+                )
+    exp_stx_co = src_root / "gerbil" / "expander" / "stx.ss"
+    if exp_stx_co.is_file():
+        es_txt = strip_scheme_comments(exp_stx_co.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compose-outer-marks-list outer-ms inner-ms)",
+            "(compose-outer-marks-list outer-wm (&identifier-wrap-marks stx))",
+            "(apply-mark mark (&identifier-wrap-marks stx))",
+        ):
+            if req not in es_txt:
+                errors.append(
+                    f"src/gerbil/expander/stx.ss: [Rule 3co] missing direct identifier-wrap mark-folding construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
