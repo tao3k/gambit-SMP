@@ -2963,6 +2963,53 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/core/sugar.ss: [Rule 3cl] missing single-step core sugar collapse construct `{req}`"
                 )
 
+    # Rule 3cm: enforce Zero-##eval Closed Thunk Fast-Eval, Contract Using/With-Class/Dispatch
+    # Fusion, Inline Nullable Checks, and Right-Sized Expander Hash Tables (Model 55).
+    if exp_core_ch.is_file():
+        ec_txt6 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (core-fast-eval-compile-thunk stx)",
+            "(eq? hd '%#lambda)",
+            "(def (core-expander-make-chain-ctab ctx source?)",
+            "1023",
+            "511",
+        ):
+            if req not in ec_txt6:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cm] missing closed-thunk fast-eval / right-sized table construct `{req}`"
+                )
+    exp_mod_cm = src_root / "gerbil" / "expander" / "module.ss"
+    if exp_mod_cm.is_file():
+        em_txt = strip_scheme_comments(exp_mod_cm.read_text(encoding="utf-8", errors="replace"))
+        if "(make-hash-table-symbolic size: 127)" not in em_txt:
+            errors.append(
+                "src/gerbil/expander/module.ss: [Rule 3cm] missing right-sized source module-context table `(make-hash-table-symbolic size: 127)`"
+            )
+    using_ss_cm = src_root / "gerbil" / "core" / "contract" / "using.ss"
+    if using_ss_cm.is_file():
+        us_txt = strip_scheme_comments(using_ss_cm.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (wrap-using-class-check var klass maybe? inner)",
+            "(def (expand-using-class-batch specs body)",
+            "(def (expand-using-interface type var iface-id body checked? checked-methods? maybe?)",
+            "(def (try-parse-class-spec stx spec)",
+        ):
+            if req not in us_txt:
+                errors.append(
+                    f"src/gerbil/core/contract/using.ss: [Rule 3cm] missing single-step using / batch fusion / inline nullable construct `{req}`"
+                )
+        if "`(? (or not ,instance?))" in us_txt:
+            errors.append(
+                "src/gerbil/core/contract/using.ss: [Rule 3cm] legacy match-expanding `(? (or not ,instance?))` predicate still present"
+            )
+    iface_ss_cm = src_root / "gerbil" / "core" / "contract" / "interface.ss"
+    if iface_ss_cm.is_file():
+        if_txt = strip_scheme_comments(iface_ss_cm.read_text(encoding="utf-8", errors="replace"))
+        if "(def (try-positional-fast sig args body)" not in if_txt:
+            errors.append(
+                "src/gerbil/core/contract/interface.ss: [Rule 3cm] missing pure-positional parallel fast path `try-positional-fast` in `with-dispatch-arguments`"
+            )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():

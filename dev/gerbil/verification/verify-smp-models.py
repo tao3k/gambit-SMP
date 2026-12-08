@@ -2845,6 +2845,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Zero-##eval Closed Thunk Fast-Eval, Contract Using/Dispatch Fusion & Right-Sized Tables (Model 55)
+    fetcfts_qnt = MODELS_DIR / "fast_eval_thunk_contract_fusion_and_table_sizing.qnt"
+    ok &= run_tlc(
+        fetcfts_qnt,
+        "fast_eval_thunk_contract_fusion_and_table_sizing[tlc]",
+        "init",
+        "inv_All",
+        main="fast_eval_thunk_contract_fusion_and_table_sizing",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            fetcfts_qnt,
+            f"fast_eval_thunk_contract_fusion_and_table_sizing_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="fast_eval_thunk_contract_fusion_and_table_sizing",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3365,6 +3385,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         steps=40,
         shards=min(8, os.cpu_count() or 4),
     )
+    ok &= run_quint_sim(
+        MODELS_DIR / "fast_eval_thunk_contract_fusion_and_table_sizing.qnt",
+        f"fast_eval_thunk_contract_fusion_and_table_sizing[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="fast_eval_thunk_contract_fusion_and_table_sizing",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
     return ok
 
 
@@ -3461,8 +3491,8 @@ def main() -> int:
             sim = params_for_oversub_sim(cores)
             ok &= verify_m0_build_test_models(tmp_dir, ci4, sim, m0_samples=args.samples)
         if ok:
-            total_k = (25 * args.samples + 29 * max(1000000, args.samples)) // 1000
-            print(f"ALL_54_BUILD_TEST_MODELS_408_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
+            total_k = (25 * args.samples + 30 * max(1000000, args.samples)) // 1000
+            print(f"ALL_55_BUILD_TEST_MODELS_418_REDTEAM_CONTROLS_AND_{total_k}K_TRACES_PASSED (cores={cores})", flush=True)
             return 0
         return 1
 
