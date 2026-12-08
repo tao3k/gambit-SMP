@@ -3301,7 +3301,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     if cmp_obase_cq.is_file():
         ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
         for req in (
-            "(defstruct optimizer-overlay (snapshot type classes class-names methods prim-classes)",
+            "(defstruct optimizer-overlay (snapshot type classes class-names methods prim-classes",
             "(def (make-optimizer-prim-class-cache)",
             "(def (optimizer-prim-class-index sym)",
             "(def (optimizer-overlay-clear-prim-classes! ov)",
@@ -3345,6 +3345,95 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in oc_txt:
                 errors.append(
                     f"src/gerbil/compiler/optimize-call.ss: [Rule 3cr] missing direct AST call/if optimization construct `{req}`"
+                )
+
+    # Rule 3cs: enforce Pre-Resolved 17-Slot Tag-Cache Mode Dispatch & Lock-Free CAS
+    # Frame-Handler Registry, Inline `compile-ast-e*`/`compile-ast-head-e` Macros,
+    # Thread-Private RCU-Guarded Negative Demand-Load Cache, `eq?` Fixpoint Write
+    # Elision in `optimizer-declare-type!/stk`, Pigeonhole-Proven Special-Table Direct
+    # Lookups, and Pass 4 `lift-top-lambdas` Direct RHS Tag Guard (Model 61).
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-symtab-find-slot tab key)",
+            "(def (symbol-in-local-scope?/stk sym stk)",
+            "(def (runtime-identifier=?/stk id1 id2 stk)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cs] missing M14 fast helper `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrule (compile-ast-e* stx)",
+            "(defrule (compile-ast-head-e hd)",
+            "(def +compile-frame-handlers-box+",
+            "(def (register-compile-frame-handler! fn handler)",
+            "(def (compile-tag-cache-resolve-mode method)",
+            "(##vector-set! frame 6 saved-cid)",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cs] missing pre-resolved frame dispatch / ctx-id restore construct `{req}`"
+                )
+    if cmp_obase_cq.is_file():
+        ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defstruct optimizer-overlay (snapshot type classes class-names methods prim-classes demand-cache)",
+            "(def (make-optimizer-demand-cache)",
+            "(def (optimizer-overlay-demand-load-sym! ov sym)",
+            "(if (##eq? ov-prev type)",
+            "(if (and local? (##eq? prev type))",
+        ):
+            if req not in ob_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-base.ss: [Rule 3cs] missing RCU negative demand cache or eq? fixpoint construct `{req}`"
+                )
+    if cmp_opt_cp.is_file():
+        op_txt = strip_scheme_comments(cmp_opt_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(make-optimizer-demand-cache)",
+            "(__set-optimizer-deferred-table-ref!",
+        ):
+            if req not in op_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize.ss: [Rule 3cs] missing demand-cache init or deferred-table hook `{req}`"
+                )
+    if cmp_otop_cp.is_file():
+        ot_txt = strip_scheme_comments(cmp_otop_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (basic-expression-type-special-lookup sym)",
+            "(def (lift-top-lambda-rhs-candidate? expr)",
+            "(def (lift-top-lambda-let-values/frame self stx e frame)",
+            "(register-compile-frame-handler! refine-type-let-values% refine-type-let-values/frame)",
+        ):
+            if req not in ot_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-top.ss: [Rule 3cs] missing Pigeonhole lookup, lift tag guard, or frame handler registration `{req}`"
+                )
+    if cmp_ocall_cp.is_file():
+        oc_txt = strip_scheme_comments(cmp_ocall_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (special-procedure-optimizer-lookup sym)",
+            "(def (optimize-call/frame self stx e frame)",
+            "(def (optimize-if/frame self stx e frame)",
+            "(register-compile-frame-handler! optimize-call% optimize-call/frame)",
+        ):
+            if req not in oc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-call.ss: [Rule 3cs] missing Pigeonhole lookup or frame handler registration `{req}`"
+                )
+    cmp_oann_cs = src_root / "gerbil" / "compiler" / "optimize-ann.ss"
+    if cmp_oann_cs.is_file():
+        oa_txt = strip_scheme_comments(cmp_oann_cs.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (optimize-annotation/frame self stx e frame)",
+            "(register-compile-frame-handler! optimize-annotation% optimize-annotation/frame)",
+        ):
+            if req not in oa_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-ann.ss: [Rule 3cs] missing frame-threaded annotation dispatch `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
