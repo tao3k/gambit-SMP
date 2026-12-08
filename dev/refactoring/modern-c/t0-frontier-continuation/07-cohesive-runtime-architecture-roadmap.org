@@ -4319,3 +4319,60 @@ Profiling the pushed P89 runtime (=libroot_p89_ref=, =UUID 4FF82458-5A5D-3E69-9D
     - Headline ABBA gains: =ht_effect_pingpong 1.268x (p99 744 -> 303 us -59.3%)=, =ht_abort_cancel_sleep 1.226x=, =ht_fiber_fanout_100k 1.223x (p50 374 -> 302 us)=, =ht_async_tcp_echo 1.100x (p99 628 -> 420 us -33.1%)=, =ht_select_4ch_fanin 1.076x (37.95M/s, p99 54 -> 38 us -29.6%)=, =ht_async_tcp_select_mux 1.074x (p50 2,776 -> 1,840 us -33.7%)=, =ht_generator_stream_batch16 1.042x (130.7M/s)=, =lexa_cap_tail 1.034x (217.7M/s)=, =ht_async_ipv6_tcp_echo p99 813 -> 580 us (-28.7%)=, =ht_async_udp_echo 1.009x=, =ht_async_bidir_copy 1.005x (1.216 GB/s)=, =ht_async_tcp_stream 1.006x= (8-stream warm diagnostic peaked at =4.58 GB/s=, up =+36%= from P89's =3.36 GB/s=).
   - *Open-Loop =Q_SLO=*: =ht_slo_tcp_rpc_20k= p99 beat P89 in 3/3 interleaved runs (=4,956 / 501 / 711 us= vs P89 =8,216 / 20,597 / 988 us=) and =N=5= median (=11,666 vs 16,069 us, -27.4%=); =ht_slo_tcp_rpc_100k= cut =p50 1,844 -> 1,153 us (-37.5%)= and =p99 82,484 -> 65,715 us (-20.3%)= under host contention (=9,228 us= vs Rust =42,243 us= at moderate load in v1).
   - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*: at moderate load (=14.5=, v1): *=ALL(18) = 1.1647x=, =WINS = 9/18=, =IO(11) = 0.9076x=, =NONIO(7) = 1.7237x=, =p50 = 0.7416x=, =p99 = 0.9210x=*; during heavy sibling host load (=26–36=, v2): *=ALL(18) = 1.0457x=, =NONIO(7) = 1.7376x=, =p50 = 0.8159x=, =p99 = 0.9854x=*.
+
+* Section 200: Program P91 (Stage M139 / Phase C192) — Unified Single-Pass Cluster-Pinned I/O Poller, Exact Target-Shard Cover Handoff & Live-Armed E-Core Quiescence
+
+** Motivation & Diagnostic Findings
+
+Steady-state 12-thread macOS =sample= profiling and per-worker execution histograms on the pushed P90 runtime (=libroot_p90_ref=, =UUID 7C48861D-B278-37B8-89A8-E25A7D80350A=) versus Rust Tokio exposed three coupled reactor/scheduling inefficiencies across I/O workloads:
+1. *Driver-Handoff =kevent= (=5.5x=) & =__ulock_wake= (=3.2x=) Churn*:
+   - On =ht_async_buf_lines=, Gambit recorded =770= =kevent= samples and =178= =__ulock_wake= samples versus Rust Tokio's =139= =kevent= and =56= =__psynch_cvsignal= samples; on warm =ht_async_tcp_stream=, =kevent= accounted for =51%= of =read+write= time versus Tokio's =16.5%=.
+   - =fiber_io_reactor_acquire_or_poll= issued two non-blocking =kevent(0)= syscalls (with a =yield= loop) prior to every blocking =kevent(timeout)= (3 syscalls per park), two kqueue shards halved =kevent= batch coalescing and doubled driver handoffs, and =%io-driver-dispatch-fast-c!= unconditionally called =fiber_io_ensure_all_shards_covered_ex= even when the driver core could route micro-RPC events to Cluster-0 and re-enter =kevent()= itself.
+   - In addition, =scheduler.scm= discarded the exact shard index returned in =cov= from =%parker-finish-wait!= / =%parker-abort-wait!=, allowing a worker woken specifically to cover shard =s= to probe =wid % ns= first and miss its target shard.
+2. *Slow E-Core Contamination on Active I/O & Premature Cross-Cluster P-Core Widening*:
+   - On =ht_async_buf_lines=, worker histograms showed all 4 efficiency cores (=wid 8..11=) executing ~30% of all =read=/=write= syscalls (inflating per-syscall cost by ~1.5x), leaked via =spawn.scm= batch wakes spilling into =e_bits=, E-core stealing in =%worker-try-steal= / =fiber_io_sched_empty_harvest=, and =%worker-dispatch= E-core driver promotion.
+   - Widening =target_p = eff_pc= at =nev >= 4= spilled 16-connection micro-RPCs across both Apple Silicon P-core L2 clusters while =driver_finish_batch= skipped E-core coverage when =p_bits == 0= during saturated bulk streaming (=has_bulk=).
+3. *Loopback Bulk-Streaming Ramp Calibration*:
+   - Cross-checking isolated vs repeated runs proved that both Rust Tokio and Gambit experience the same macOS =lo0=/DVFS ramp (=2.2–2.4 GB/s= cold -> =5.5–6.12 GB/s= warm after ~30–40 ms of bulk TCP traffic, with Gambit hitting =6.12 GB/s= on run 6).
+
+** Architecture & Implementation (6 Files Strictly Inside =lib/gambit/fiber/=)
+
+1. *Pillar 1 — Unified Single-Pass Kqueue Poller & Exact Target-Shard Cover Handoff (=io/c-driver.scm=, =io/ffi-driver.scm=, =io/reactor.scm=, =scheduler.scm=)*:
+   - Consolidated kqueue polling to a single unified shard (=ns = 1=, doubling =kevent= batch coalescing and cutting driver/cover churn in half) while wiring exact =target_shard = cov - 1= propagation through =%worker-dispatch= -> =%io-park-and-poll-driver!= -> =%io-c-acquire-or-poll-driver!= -> =fiber_io_reactor_acquire_or_poll= (guaranteeing zero wrong-shard hijack for any =ns >= 1=).
+   - Simplified =fiber_io_reactor_acquire_or_poll= to a single non-blocking =kevent(0)= probe before blocking =kevent(timeout)= (eliminating the redundant 2nd =kevent(0)= spin).
+   - Added Cluster-1 poller zero-bounce re-entry in =fiber_io_dispatch_batch_inline= & =%io-park-and-poll-driver!=: when =!has_bulk && nev < 16 && wid >= half_p && eff_pc > half_p=, the poller routes all ready micro-RPC events directly into Cluster-0 (=0..half_p-1=) lock-free inboxes, suppresses redundant replacement-driver wakes when =direct_fk == #f=, and immediately loops back into =%io-park-and-poll-driver!= on the same core.
+   - Raised =target_p= widening to =has_bulk || nev >= 16= and enabled bulk E-core coverage (=allow_ecore = has_bulk=) in =%io-driver-dispatch-fast-c!= when all P-cores are busy (=p_bits == 0=).
+2. *Pillar 2 — Live-Armed E-Core I/O Quiescence with Deadlock-Free Fallback (=atomics.scm=, =spawn.scm=, =io/c-driver.scm=, =io/reactor.scm=, =scheduler.scm=)*:
+   - Added =fiber_parker_io_armed(pp)= (checking live =armed_count > 0=, NOT static =ior != NULL=, preserving 100% 12-core scaling on post-I/O non-I/O workloads on persistent runtimes) and =fiber_parker_wake_p_only_n_ptr(pp, n)= in =atomics.scm=.
+   - Gated =spawn.scm= batch wakes (=qlen < 64=) and single-spawn wakes to =p_bits= only while I/O is live-armed.
+   - Added =fiber_ecore_io_steal_skip(pp, pc, avail)= in =io/c-driver.scm= (used in both =fiber_io_sched_empty_harvest= and =%worker-try-steal=): while I/O is live-armed, E-cores abstain from stealing small (=< 8=) I/O tasks when any P-core is idle (waking 1 idle P-core instead) or active, while unconditionally falling back to stealing if =active_p == 0= or =avail >= 8= (zero deadlock even on =1P+1E=).
+   - Gated E-core driver promotion in =%worker-dispatch= to =io-st == 2 && !tier0-waiters?= (all P-cores busy).
+3. *Ablation Evidence (P91 v1 vs v2 vs v3)*:
+   - *P91 v1 (=ns=1= + Cluster-1 poller zero-bounce re-entry)* swept every Gate G6 metric (=ALL(20)=1.0215x=, =IO(11)=1.0301x=, =p50=0.9619x=, =p99=0.9358x=, =Q_SLO 20k p99 -31.8%=, =100k p99 -17.4%=).
+   - *P91 v2 (removing poller zero-bounce re-entry)* regressed ABBA =ALL(20)=0.9478x=, =IO(11)=0.9762x=, and =Q_SLO 50k= (=1,717 -> 3,556 us=).
+   - *P91 v3 (=ns=2= + poller re-entry)* achieved strong H2H (=ALL(18)=1.2204x=, =10/18= wins) but regressed =ht_async_bidir_copy= (=0.656–0.695x=), =ht_async_udp_echo= (=0.793–0.878x=), and =Q_SLO 20k/50k= due to two Cluster-1 pollers splitting batches across shards. Converged cleanly on *P91 v1 (=UUID D0806EEC-757B-3A8A-A3FF-2005E18ABDED=)*.
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Scaled-Up Formal Verification — Quint + Lean 4 + CBMC 6.11 PSO)*:
+  - *Quint* ([[file:../models/quint/fiber_p91_cluster_io_poller_ecore_guard.qnt][fiber_p91_cluster_io_poller_ecore_guard.qnt]]): *100,000 samples*, =--max-steps=140 --invariant=InvAll= (6 workers = 2P0 + 2P1 + 2E, 2 shards, micro-RPC / bulk / non-I/O regimes, 8 coupled invariants: =InvDriverExcl=, =InvCoverWakingSound=, =InvTargetShardMatch=, =InvNoLostIoLiveness=, =InvNoAllParkedUncovered=, =InvECoreIoQuiescence=, =InvTaskConservation=, =InvWorkerConsistency=) -> *[ok] No violation found* (60.6s, 1,651 traces/s, seed =0x6f004251fa70b948=).
+  - *Lean 4* ([[file:../models/lean/FiberP91ClusterIoPollerProof.lean][FiberP91ClusterIoPollerProof.lean]]): *=LEAN_RC=0=*, *0 errors, 0 warnings, 0 =sorry=* (12 theorems covering =target_shard_selected_exact=, =default_shard_in_bounds=, =poller_zero_local_reenters_kevent=, =bulk_always_widens_to_full_pcores=, =high_batch_widens_to_full_pcores=, =micro_rpc_stays_in_half_cluster=, =non_io_ecore_always_participates=, =io_armed_idle_pcore_blocks_ecore=, =ecore_guard_deadlock_free=, =saturated_deep_backlog_recruits_ecores=, =bulk_covers_even_when_all_pcores_busy=, and =micro_rpc_never_wakes_ecore_on_driver_finish=).
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p91_poller_cover_ecore_pso.c][fiber_p91_poller_cover_ecore_pso.c]], =--mm pso --unwind 24=): *6/6 base proofs PASS (=RC=0=)* (=P1_TARGET_SHARD_HANDOFF=, =P2_ABORT_WAIT_RECOVER=, =P3_POLLER_ROUTE_AND_REENTER=, =P4_ECORE_STEAL_GUARD_LIVENESS=, =P5_BULK_ECORE_COVER=, =P6_NONIO_FULL_WAKE=) and *8/8 targeted mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (C + JS): *=MAKE_RC=0, ERR_WARN=0=*, strictly *6 owned files* modified under =lib/gambit/fiber/= (=atomics.scm= 992, =spawn.scm= 806, =scheduler.scm= 998, =io/c-driver.scm= 977, =io/ffi-driver.scm= 626, =io/reactor.scm= 984; =FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P91_FINAL = D0806EEC-757B-3A8A-A3FF-2005E18ABDED= vs pinned =UUID_P90_REF = 7C48861D-B278-37B8-89A8-E25A7D80350A=.
+- *Gate G5 (Full 12-Suite SMP Regression — 16/16 PASS, 0 FAIL)*:
+  - =(gambit fiber)=: =p=1=, =p=4=, =p=8=, =p=12= *5/5 consecutive* (all PASS, 3,996 assertions).
+  - =(gambit effect)=, =(srfi 226)=, =(gambit concurrent)=, =(srfi 230)= at =p=12= (all PASS).
+  - =.data/srfi-oneshot-continuations= 4 root tests (=p=12=): =test-native-gambit=, =test-primitives=, =test-semantics=, =test-threading= (all PASS, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated =P91 [D0806EEC]= vs Pushed =P90 [7C48861D]= & =Rust Tokio=, =w=12=, Apple M2 Pro, Steady Loadavg 9.0–10.5)*:
+  - *Full =N=4= Interleaved ABBA (=P91= vs =P90_REF=, 20 Workloads)*:
+    - *=ALL(20) = 1.0215x (+2.2%)=*, *=IO(11) = 1.0301x (+3.0%)=*, *=NONIO(9) = 1.0109x (+1.1%)=*, *=p50 = 0.9619x (-3.8%)=*, *=p99 = 0.9358x (-6.4%)=*.
+    - Headline ABBA gains: =ht_async_tcp_select_mux 1.385x (p50 4,049 -> 1,510 us -62.7%, p99 4,875 -> 2,298 us -52.9%)=, =ht_generator_stream 1.106x (103.6M/s, p99 -25.5%)=, =ht_async_bidir_copy 1.090x (1.309 GB/s, p50 -9.5%, p99 -10.1%)=, =ht_spawn_blocking_4k 1.085x (p99 -14.0%)=, =ht_select_4ch_fanin 1.084x=, =lexa_cap_tail 1.056x (229.5M/s)=, =ht_async_udp_echo 1.020x (p99 214 -> 181 us -15.4%)=, =ht_async_tcp_stream 1.019x (p99 -4.7%)=, =ht_async_pipe_pingpong 1.018x (231.3k/s, p99 -5.8%)=, =ht_async_tcp_echo p99 618 -> 568 us (-8.1%)=, =ht_async_buf_lines p99 311 -> 290 us (-6.8%)=, =ht_fiber_fanout_100k p99 1,663 -> 1,416 us (-14.9%)=, =ht_sem_fast p99 1,100 -> 786 us (-28.5%)=.
+  - *Open-Loop =Q_SLO= (=N=5= Interleaved vs =P90_REF= & =Rust Tokio=)*:
+    - =ht_slo_tcp_rpc_20k=: *=p50 = 44 us, p99 = 131 us (-31.8% vs P90 192 us, 16.8x lower than Rust 2,206 us)=*.
+    - =ht_slo_tcp_rpc_50k=: *=p50 = 65 us, p99 = 458 us (4.0x lower than Rust 1,817 us)=*.
+    - =ht_slo_tcp_rpc_100k=: *=p50 = 235 us (3.3x lower than Rust 781 us), p99 = 8,072 us (-17.4% vs P90 9,778 us)=*.
+  - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1512x (+15.1%)=*, *=IO(11) = 0.8648x=*, *=NONIO(7) = 1.8044x (+80.4%)=*, *=p50 = 0.7266x (-27.3%)=*, *=p99 = 0.8507x (-14.9%)=*.
+    - Beats Rust on =ht_abort_cancel_sleep (6.07x)=, =ht_spawn_blocking_4k (4.32x)=, =ht_sem_fast (1.61x, p99 626 vs 3,188 us)=, =ht_generator_stream (1.45x, 110.5M vs 76.2M)=, =ht_fiber_fanout_100k (1.37x)=, =ht_async_tcp_select_mux (1.09x, p99 797 vs 4,040 us)=, =ht_async_udp_echo (1.01x)=, and achieves virtual parity on =ht_async_tcp_echo (0.994x, p50 210 vs 230 us)= and =ht_async_dns_resolve (0.990x, p99 10.9 vs 13.9 ms)=.
