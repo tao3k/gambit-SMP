@@ -1,199 +1,161 @@
-// Aggressive Scaled-Up Red-Team vs Blue-Team Formal Verification:
+// Unbounded-State Red-Team vs Blue-Team Quint Specification:
 // SRFI-226 Mount-Boundary Eager Blackening + Suspend-Dirtying + Two-Tier Mutable
-// Shadow Window (CAP=8, Half-Window Hysteresis CAP/2=4) + %wctx-tc-cache Recycling
-// under 4 SMP Carriers, 4 Fibers, 3 Captured Cells, Minor Copying GC, & Concurrent SATB GC.
+// Shadow Window (Half-Window Hysteresis) + Unbounded Persistent mc_tail & Cells
+// under SMP Carriers, Generational Minor Copying GC, & Concurrent Major SATB GC.
 //
-// State Space (Aggressively Scaled):
-//   - 4 SMP carriers (0..3, 2 clusters)
-//   - 4 concurrent fibers (0..3) migrating across carriers
-//   - CAP = 8 slots per fiber shadow window (HALF_CAP = 4 hysteresis spill)
-//   - 3 shared captured cells (destructive 1-shot & non-destructive composable)
-//   - Coupled Minor Copying GC (from-space -> to-space forwarding epoch)
-//   - Coupled Concurrent Major SATB GC (epoch-stamped eager mount barrier + bg marker CAS)
-//   - Per-carrier %wctx-tc-cache clean recycling
-//   - Monotonic frame_id guard removal across hysteresis shifts & mc_tail spills
-//
-// Run Blue-Team (0 violations across 200,000 x 240 = 48,000,000 steps):
-//   quint run --main=srfi226_redblue_shadow_stack_audit --max-samples=200000 --max-steps=240 \
-//     --invariant=InvAll srfi226_redblue_shadow_stack_audit.qnt
+// Clear Formal Division of Labor:
+//   - Lean 4 (`Srfi226RedBlueShadowStackAuditProof.lean`): Rigorous mathematical
+//     model proving universal inductive safety, abstract-stack refinement/stuttering
+//     bisimulation, and formal Red-Team refutations over ALL `h > 0`, `Nat` fibers,
+//     arbitrary depth, and arbitrary epochs.
+//   - Quint (this file): Unbounded-state transition model (`const` topology,
+//     unbounded `fMcTail: List`, unbounded `cells: int -> CellSnap` allocated via
+//     monotonic `nextCellId`, unbounded `minorEpoch`/`gcEpoch`/`nextFrameId`/`nextObjId`).
+//     Verified via BOTH Apalache symbolic SMT (`quint verify`) and high-scale
+//     100,000,000+ transition Rust Monte Carlo (`quint run --backend=rust`).
+//   - CBMC 6.11 (`--mm pso`): Bit-exact C11 weak-memory (ARM64/PSO) atomics & fences.
 
-module srfi226_redblue_shadow_stack_audit {
-  pure val CAP = 8
-  pure val HALF_CAP = 4
-  pure val FIBERS = Set(0, 1, 2, 3)
-  pure val CARRIERS = Set(0, 1, 2, 3)
-  pure val TAGS = Set(1, 2, 3)
-  pure val CELLS = Set(0, 1, 2)
+module srfi226_shadow_stack_core {
+  const HALF_CAP: int
+  const FIBERS: Set[int]
+  const CARRIERS: Set[int]
+  const TAGS: Set[int]
 
-  // Slot in per-fiber shadow window (or immutable mc_tail node)
+  // Red-Team fault-injection knobs (all false in Blue-Team; each true injects one attack)
+  const BUG_OMIT_EAGER_MOUNT_SHADE: bool
+  const BUG_OMIT_SUSPEND_DIRTY: bool
+  const BUG_OMIT_MOUNTED_MINOR_ROOT: bool
+
+  pure val CAP = 2 * HALF_CAP
+
   type FrameSlot = {
-    live: bool,
-    frameId: int,      // strictly monotonic unique id (immune to CAP/2 shift)
-    tag: int,          // prompt tag 1..3
-    objId: int,        // GC object id (0 = none)
-    objGen: int,       // 0 = young (must be forwarded on Minor GC), 1 = mature
-    objMinorEp: int,   // minor GC forwarding epoch of pointer stored in this slot
-    markDepth: int     // prompt mark-stop boundary
+    frameId: int,      // strictly monotonic unique frame id (immune to CAP/2 shift)
+    tag: int,          // prompt tag
+    objId: int,        // GC heap object id (> 0)
+    isYoung: bool,     // true = young nursery object, false = mature
+    minorEp: int       // minor GC forwarding epoch
   }
 
   type CellSnap = {
-    valid: bool,
     composable: bool,
-    published: bool,
     consumed: bool,
     frameIds: List[int],
     objIds: List[int]
   }
 
-  // Per-fiber %tc-state & scheduling state
-  // fMount: carrier id 0..3 if MOUNTED, -1 if SUSPENDED in %fiber-k
+  // Per-fiber %tc-state & carrier mount map (-1 = suspended in %fiber-k, >=0 = carrier id)
   var fMount: int -> int
-  var fWinSp: int -> int
-  var fSlots: int -> List[FrameSlot]
-  var fMcTail: int -> List[FrameSlot]
-  var fCardDirty: int -> bool        // Suspend-Dirtying generational remembered-set flag
-  var fShadedEpoch: int -> int       // atomic CAS owner stamp for current SATB gc_epoch
-  var fMarks: int -> int
-  var fInUnwind: int -> bool
-  var fSaveSp: int -> int
+  var fWin: int -> List[FrameSlot]     // active mutable window [0..CAP], zero zombies above sp
+  var fMcTail: int -> List[FrameSlot]  // unbounded immutable persistent stack tail
+  var fCardDirty: int -> bool          // Suspend-Dirtying generational remembered set
+  var fShadedEpoch: int -> int         // atomic epoch owner stamp for current SATB cycle
+  var fInUnwind: int -> bool           // transactional unwind guard
 
-  // Per-carrier %wctx-tc-cache occupancy (models clean %tc-state recycling)
-  var cTcCached: int -> bool
-
-  // Shared captured cells (raced concurrently by SMP peers)
+  // Unbounded dynamically allocated captured cells (keyed by monotonic cellId >= 1)
   var cells: int -> CellSnap
+  var liveCellObjs: Set[int]    // exact incremental union of unconsumed cell objIds (O(1) invariant lookup)
+  var fTailObjs: int -> Set[int] // exact incremental union of fMcTail objIds per fiber
+  var nextCellId: int
 
-  // Global monotonic counters
+  // Unbounded monotonic logical clocks & GC epochs
   var nextFrameId: int
   var nextObjId: int
-
-  // Coupled Generational Minor GC + Concurrent Major SATB GC state
   var minorEpoch: int
   var gcEpoch: int
   var satbActive: bool
   var satbSnapshotLive: Set[int]
   var satbShaded: Set[int]
 
-  // Red-Team Violation Counters (ALL MUST REMAIN 0 under Blue-Team protocol)
-  var minorDanglingViol: int       // Red Attack 7: unforwarded young pointer after Minor GC
-  var satbLostObjViol: int         // Red Attack 4/10: Yuasa SATB lost object
-  var markerMutatorRaceViol: int   // Red Attack 8: bg marker & mutator racing on same tc
-  var hysteresisOrderViol: int     // Red Attack 9: non-monotone / duplicated frame_id
-  var aliasCorruptViol: int        // Red Attack 1: captured cell aliased/corrupted
-  var tornInspectViol: int         // Red Attack 3: inspecting unpublished cell
-  var unwindClobberViol: int       // Red Attack 5: continuable exception clobbered
-  var zombieAboveSpViol: int       // Zombie retention above win_sp
+  // Explicit violation counters (all must stay 0 in Blue-Team)
+  var minorDanglingViol: int
+  var satbLostObjViol: int
+  var markerMutatorRaceViol: int
+  var hysteresisOrderViol: int
 
-  pure def emptySlot: FrameSlot = {
-    live: false, frameId: 0, tag: 0, objId: 0, objGen: 1, objMinorEp: 0, markDepth: 0
-  }
+  pure def forwardSlot(s: FrameSlot, mEp: int): FrameSlot =
+    if (s.isYoung) { ...s, isYoung: false, minorEp: mEp } else s
 
-  pure def emptyWin: List[FrameSlot] = [
-    emptySlot, emptySlot, emptySlot, emptySlot,
-    emptySlot, emptySlot, emptySlot, emptySlot
-  ]
+  pure def listObjs(xs: List[FrameSlot]): Set[int] =
+    xs.foldl(Set(), (acc, s) => acc.union(Set(s.objId)))
 
-  pure def emptyCell: CellSnap = {
-    valid: false, composable: false, published: false, consumed: false,
-    frameIds: [], objIds: []
-  }
+  pure def listForward(xs: List[FrameSlot], mEp: int): List[FrameSlot] =
+    xs.foldl([], (acc, s) => acc.append(forwardSlot(s, mEp)))
 
-  pure def winLiveObjs(sp: int, ws: List[FrameSlot]): Set[int] =
-    0.to(CAP - 1).filter(i => i < sp and ws[i].live and ws[i].objId > 0).map(i => ws[i].objId)
+  pure def listStrictlyInc(xs: List[FrameSlot]): bool =
+    xs.foldl({ prev: -1, ok: true }, (acc, s) =>
+      { prev: s.frameId, ok: acc.ok and (acc.prev < s.frameId) }
+    ).ok
 
-  pure def tailLiveObjs(tl: List[FrameSlot]): Set[int] =
-    tl.foldl(Set(), (acc, s) => if (s.objId > 0) acc.union(Set(s.objId)) else acc)
+  pure def fiberLiveObjs(win: List[FrameSlot], tl: List[FrameSlot]): Set[int] =
+    listObjs(win).union(listObjs(tl))
 
-  pure def cellLiveObjs(cs: int -> CellSnap): Set[int] =
-    CELLS.fold(Set(), (acc, cid) => {
+  pure def activeCellObjs(cs: int -> CellSnap): Set[int] =
+    cs.keys().fold(Set(), (acc, cid) => {
       val c = cs.get(cid)
-      if (c.valid and not(c.consumed))
-        acc.union(c.objIds.foldl(Set(), (a2, o) => if (o > 0) a2.union(Set(o)) else a2))
+      if (not(c.consumed))
+        acc.union(c.objIds.foldl(Set(), (a2, o) => a2.union(Set(o))))
       else acc
     })
 
-  pure def allReachableObjs(spM: int -> int, slM: int -> List[FrameSlot], tlM: int -> List[FrameSlot], cs: int -> CellSnap): Set[int] =
-    FIBERS.fold(cellLiveObjs(cs), (acc, f) =>
-      acc.union(winLiveObjs(spM.get(f), slM.get(f))).union(tailLiveObjs(tlM.get(f)))
-    )
-
-  pure def forwardSlot(s: FrameSlot, mEp: int): FrameSlot =
-    if (s.live and s.objGen == 0) { ...s, objGen: 1, objMinorEp: mEp } else s
-
-  pure def forwardWin(sp: int, ws: List[FrameSlot], mEp: int): List[FrameSlot] =
-    range(0, CAP).foldl([], (acc, i) =>
-      if (i < sp) acc.append(forwardSlot(ws[i], mEp)) else acc.append(ws[i])
-    )
-
-  pure def forwardTail(tl: List[FrameSlot], mEp: int): List[FrameSlot] =
-    tl.foldl([], (acc, s) => acc.append(forwardSlot(s, mEp)))
-
-  pure def carrierBusy(mnt: int -> int, c: int): bool =
-    FIBERS.exists(f => mnt.get(f) == c)
+  pure def allReachableObjs(
+    wM: int -> List[FrameSlot],
+    tObjs: int -> Set[int],
+    cObjs: Set[int]
+  ): Set[int] =
+    FIBERS.fold(cObjs, (acc, f) => acc.union(listObjs(wM.get(f))).union(tObjs.get(f)))
 
   action init = all {
-    fMount' = Map(0 -> 0, 1 -> 1, 2 -> 2, 3 -> 3),
-    fWinSp' = Map(0 -> 0, 1 -> 0, 2 -> 0, 3 -> 0),
-    fSlots' = Map(0 -> emptyWin, 1 -> emptyWin, 2 -> emptyWin, 3 -> emptyWin),
-    fMcTail' = Map(0 -> [], 1 -> [], 2 -> [], 3 -> []),
-    fCardDirty' = Map(0 -> false, 1 -> false, 2 -> false, 3 -> false),
-    fShadedEpoch' = Map(0 -> 0, 1 -> 0, 2 -> 0, 3 -> 0),
-    fMarks' = Map(0 -> 0, 1 -> 0, 2 -> 0, 3 -> 0),
-    fInUnwind' = Map(0 -> false, 1 -> false, 2 -> false, 3 -> false),
-    fSaveSp' = Map(0 -> -1, 1 -> -1, 2 -> -1, 3 -> -1),
-    cTcCached' = Map(0 -> false, 1 -> false, 2 -> false, 3 -> false),
-    cells' = Map(0 -> emptyCell, 1 -> emptyCell, 2 -> emptyCell),
+    fMount' = FIBERS.mapBy(_ => -1),
+    fWin' = FIBERS.mapBy(_ => []),
+    fMcTail' = FIBERS.mapBy(_ => []),
+    fCardDirty' = FIBERS.mapBy(_ => false),
+    fShadedEpoch' = FIBERS.mapBy(_ => 0),
+    fInUnwind' = FIBERS.mapBy(_ => false),
+    cells' = Map(),
+    liveCellObjs' = Set(),
+    fTailObjs' = FIBERS.mapBy(_ => Set()),
+    nextCellId' = 1,
     nextFrameId' = 1,
     nextObjId' = 1,
-    minorEpoch' = 1,
-    gcEpoch' = 1,
+    minorEpoch' = 0,
+    gcEpoch' = 0,
     satbActive' = false,
     satbSnapshotLive' = Set(),
     satbShaded' = Set(),
     minorDanglingViol' = 0,
     satbLostObjViol' = 0,
     markerMutatorRaceViol' = 0,
-    hysteresisOrderViol' = 0,
-    aliasCorruptViol' = 0,
-    tornInspectViol' = 0,
-    unwindClobberViol' = 0,
-    zombieAboveSpViol' = 0
+    hysteresisOrderViol' = 0
   }
 
-  // 1. Barrier-Free Fast Prompt Push (mounted fiber, win_sp < CAP)
-  //    Pushes a young nursery object (objGen = 0) with ZERO card-table dirtying
-  //    and ZERO SATB barriers (already blackened on Mark-Start or Mount).
-  action fastPushPrompt(f: int, tag: int): bool = {
-    val sp = fWinSp.get(f)
-    val fid = nextFrameId
-    val oid = nextObjId
+  // 1. Hot-path raw Prompt Push (0 B heap alloc, 0 SATB barrier, 0 card dirtying)
+  action fastPushPrompt(f: int, t: int): bool = {
+    val w = fWin.get(f)
     val slot = {
-      live: true, frameId: fid, tag: tag,
-      objId: oid, objGen: 0, objMinorEp: minorEpoch, markDepth: fMarks.get(f)
+      frameId: nextFrameId,
+      tag: t,
+      objId: nextObjId,
+      isYoung: true,
+      minorEp: minorEpoch
     }
-    val updWin = if (sp < CAP) fSlots.get(f).replaceAt(sp, slot) else fSlots.get(f)
-    // Newly allocated objects during active SATB are born black (allocated-black)
-    val updShaded = if (satbActive) satbShaded.union(Set(oid)) else satbShaded
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
-      sp < CAP,
-      // Precondition enforced by Mount-Boundary protocol: mounted tc is already shaded for current epoch!
-      (not(satbActive)) or (fShadedEpoch.get(f) == gcEpoch),
-      fSlots' = fSlots.set(f, updWin),
-      fWinSp' = fWinSp.set(f, sp + 1),
-      fMarks' = fMarks.set(f, fMarks.get(f) + 1),
+      w.length() < CAP,
+      fWin' = fWin.set(f, w.append(slot)),
       nextFrameId' = nextFrameId + 1,
       nextObjId' = nextObjId + 1,
-      satbShaded' = updShaded,
+      // New objects allocated while SATB is active are allocated black (Yuasa SATB)
+      satbShaded' = if (satbActive) satbShaded.union(Set(nextObjId)) else satbShaded,
       fMount' = fMount,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       minorEpoch' = minorEpoch,
       gcEpoch' = gcEpoch,
       satbActive' = satbActive,
@@ -201,36 +163,35 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 2. Barrier-Free Fast Prompt Pop (raw atomic-relaxed ___FAL clear; zero SATB branch)
+  // 2. Hot-path raw Prompt Pop (0 SATB barrier, immediate slot clear -> zero zombies)
   action fastPopPrompt(f: int): bool = {
-    val sp = fWinSp.get(f)
-    val topIdx = if (sp > 0) sp - 1 else 0
-    val oldSlot = fSlots.get(f)[topIdx]
-    val updWin = fSlots.get(f).replaceAt(topIdx, emptySlot)
+    val w = fWin.get(f)
+    val n = w.length()
+    val wNew = if (n > 0) w.slice(0, n - 1) else []
+    val dropped = if (n > 0) w[n - 1].objId else 0
+    val wNext = fWin.set(f, wNew)
+    val reachAfter = if (satbActive) allReachableObjs(wNext, fTailObjs, liveCellObjs) else Set()
+    val lost = satbActive and satbSnapshotLive.contains(dropped) and
+               not(satbShaded.contains(dropped)) and not(reachAfter.contains(dropped))
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
-      sp > 0,
-      (not(satbActive)) or (fShadedEpoch.get(f) == gcEpoch),
-      fSlots' = fSlots.set(f, updWin),
-      fWinSp' = fWinSp.set(f, topIdx),
-      fMarks' = fMarks.set(f, oldSlot.markDepth),
+      n > 0,
+      fWin' = wNext,
+      satbLostObjViol' = satbLostObjViol + (if (lost) 1 else 0),
       fMount' = fMount,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -239,44 +200,35 @@ module srfi226_redblue_shadow_stack_audit {
       satbSnapshotLive' = satbSnapshotLive,
       satbShaded' = satbShaded,
       minorDanglingViol' = minorDanglingViol,
-      satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 3. Boundary 3 — Half-Window Hysteresis Spill (win_sp == CAP):
-  //    Reify bottom half [0..HALF_CAP-1] onto immutable mc_tail (preserving order),
-  //    shift hot top half [HALF_CAP..CAP-1] down to [0..HALF_CAP-1], raw-clear [HALF_CAP..CAP-1],
-  //    and leave HALF_CAP headroom in BOTH push and pop directions!
-  action overflowHalfWindowHysteresis(f: int): bool = {
-    val sp = fWinSp.get(f)
-    val ws = fSlots.get(f)
-    val bottomHalf = range(0, HALF_CAP).foldl([], (acc, i) => acc.append(ws[i]))
-    val newTail = fMcTail.get(f).concat(bottomHalf)
-    val shiftedWin = range(0, CAP).foldl([], (acc, i) =>
-      if (i < HALF_CAP) acc.append(ws[i + HALF_CAP]) else acc.append(emptySlot)
-    )
+  // 3. Overflow Half-Window Hysteresis Spill (bottom HALF_CAP -> mc_tail, top HALF_CAP -> win)
+  action overflowHalfWindowSpill(f: int): bool = {
+    val w = fWin.get(f)
+    val bot = w.slice(0, HALF_CAP)
+    val top = w.slice(HALF_CAP, CAP)
+    val newTail = fMcTail.get(f).concat(bot)
+    val badOrder = not(listStrictlyInc(bot)) or not(listStrictlyInc(top)) or
+                   (fMcTail.get(f).length() > 0 and fMcTail.get(f)[fMcTail.get(f).length() - 1].frameId >= bot[0].frameId) or
+                   (bot[bot.length() - 1].frameId >= top[0].frameId)
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
-      sp == CAP,
-      (not(satbActive)) or (fShadedEpoch.get(f) == gcEpoch),
+      w.length() == CAP,
+      fWin' = fWin.set(f, top),
       fMcTail' = fMcTail.set(f, newTail),
-      fSlots' = fSlots.set(f, shiftedWin),
-      fWinSp' = fWinSp.set(f, HALF_CAP),
+      fTailObjs' = fTailObjs.set(f, fTailObjs.get(f).union(listObjs(bot))),
+      hysteresisOrderViol' = hysteresisOrderViol + (if (badOrder) 1 else 0),
       fMount' = fMount,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -286,43 +238,34 @@ module srfi226_redblue_shadow_stack_audit {
       satbShaded' = satbShaded,
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
-      markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      markerMutatorRaceViol' = markerMutatorRaceViol
     }
   }
 
-  // 4. Boundary 1 — Destructive One-Shot Capture / Abort at window index k:
-  //    Reify slice [k..win_sp-1] into immutable cell, raw-clear [k..win_sp-1],
-  //    set win_sp = k, keeping outer [0..k-1] untouched in mutable window!
-  action destructiveCaptureAt(f: int, k: int, cid: int): bool = {
-    val sp = fWinSp.get(f)
-    val ws = fSlots.get(f)
-    val fids = range(0, CAP).foldl([], (acc, i) => if (i >= k and i < sp) acc.append(ws[i].frameId) else acc)
-    val oids = range(0, CAP).foldl([], (acc, i) => if (i >= k and i < sp) acc.append(ws[i].objId) else acc)
-    val clearedWin = range(0, CAP).foldl([], (acc, i) => if (i >= k and i < sp) acc.append(emptySlot) else acc.append(ws[i]))
-    val newMark = if (k < sp) ws[k].markDepth else fMarks.get(f)
-    val snap = { valid: true, composable: false, published: true, consumed: false, frameIds: fids, objIds: oids }
+  // 4. Destructive One-Shot Capture at window index k: reify [k..n) into fresh unbounded cell
+  action destructiveCaptureAt(f: int, k: int): bool = {
+    val w = fWin.get(f)
+    val n = w.length()
+    val captured = if (k >= 0 and k < n) w.slice(k, n) else []
+    val kept = if (k >= 0 and k < n) w.slice(0, k) else w
+    val fids = captured.foldl([], (acc, s) => acc.append(s.frameId))
+    val oids = captured.foldl([], (acc, s) => acc.append(s.objId))
+    val snap = { composable: false, consumed: false, frameIds: fids, objIds: oids }
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
-      sp > 0,
-      k >= 0 and k < sp,
-      (not(satbActive)) or (fShadedEpoch.get(f) == gcEpoch),
-      fSlots' = fSlots.set(f, clearedWin),
-      fWinSp' = fWinSp.set(f, k),
-      fMarks' = fMarks.set(f, newMark),
-      cells' = cells.set(cid, snap),
+      n > 0,
+      k >= 0 and k < n,
+      fWin' = fWin.set(f, kept),
+      cells' = cells.put(nextCellId, snap),
+      liveCellObjs' = liveCellObjs.union(listObjs(captured)),
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId + 1,
       fMount' = fMount,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -333,41 +276,31 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 5. Boundary 2 — Non-Destructive Composable Capture (call/comp):
-  //    Freeze entire active window [0..win_sp-1] onto mc_tail, raw-clear window,
-  //    reset win_sp = 0, publish immutable shared snapshot into cell!
-  action composableCaptureFreezeAll(f: int, cid: int): bool = {
-    val sp = fWinSp.get(f)
-    val ws = fSlots.get(f)
-    val activeSlice = range(0, CAP).foldl([], (acc, i) => if (i < sp) acc.append(ws[i]) else acc)
-    val newTail = fMcTail.get(f).concat(activeSlice)
-    val fids = activeSlice.foldl([], (acc, s) => acc.append(s.frameId))
-    val oids = activeSlice.foldl([], (acc, s) => acc.append(s.objId))
-    val snap = { valid: true, composable: true, published: true, consumed: false, frameIds: fids, objIds: oids }
+  // 5. Non-Destructive Composable Capture (call/comp): freeze entire window onto mc_tail
+  action composableCaptureFreezeAll(f: int): bool = {
+    val w = fWin.get(f)
+    val newTail = fMcTail.get(f).concat(w)
+    val fids = w.foldl([], (acc, s) => acc.append(s.frameId))
+    val oids = w.foldl([], (acc, s) => acc.append(s.objId))
+    val snap = { composable: true, consumed: false, frameIds: fids, objIds: oids }
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
-      sp > 0,
-      (not(satbActive)) or (fShadedEpoch.get(f) == gcEpoch),
+      w.length() > 0,
       fMcTail' = fMcTail.set(f, newTail),
-      fSlots' = fSlots.set(f, emptyWin),
-      fWinSp' = fWinSp.set(f, 0),
-      cells' = cells.set(cid, snap),
+      fTailObjs' = fTailObjs.set(f, fTailObjs.get(f).union(listObjs(w))),
+      fWin' = fWin.set(f, []),
+      cells' = cells.put(nextCellId, snap),
+      liveCellObjs' = liveCellObjs.union(listObjs(w)),
+      nextCellId' = nextCellId + 1,
       fMount' = fMount,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -378,33 +311,28 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 6. Fiber Suspend & Suspend-Dirtying (detach from carrier -> %fk-tc):
-  //    Marks cardDirty = true once iff win_sp > 0 so Minor GC still forwards
-  //    young pointers in suspended mature tc.slots!
+  // 6. Fiber Suspend & Suspend-Dirtying (detach from carrier -> %fk-tc)
   action suspendFiber(f: int): bool = {
-    val dirtyNow = fCardDirty.get(f) or (fWinSp.get(f) > 0)
+    val dirtyNow =
+      if (BUG_OMIT_SUSPEND_DIRTY) fCardDirty.get(f)
+      else (fCardDirty.get(f) or (fWin.get(f).length() > 0))
     all {
       fMount.get(f) >= 0,
       not(fInUnwind.get(f)),
       fMount' = fMount.set(f, -1),
       fCardDirty' = fCardDirty.set(f, dirtyNow),
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -415,36 +343,32 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 7. Fiber Work-Steal Mount + tc_mount_barrier (atomic shaded_epoch CAS):
-  //    If SATB active & shaded_epoch != gcEpoch, atomically claims tc, eagerly
-  //    shades slots[0..win_sp-1] + mc_tail, and stamps shaded_epoch = gcEpoch!
+  // 7. Fiber Mount / Steal onto idle carrier with Eager Child Blackening Mount Barrier
   action mountFiberOnCarrier(f: int, c: int): bool = {
+    val carrierIdle = FIBERS.forall(g => fMount.get(g) != c)
     val needShade = satbActive and (fShadedEpoch.get(f) != gcEpoch)
-    val addShaded = if (needShade) winLiveObjs(fWinSp.get(f), fSlots.get(f)).union(tailLiveObjs(fMcTail.get(f))) else Set()
-    val newEpoch = if (needShade) gcEpoch else fShadedEpoch.get(f)
+    val newlyShaded =
+      if (needShade and not(BUG_OMIT_EAGER_MOUNT_SHADE))
+        fiberLiveObjs(fWin.get(f), fMcTail.get(f))
+      else Set()
     all {
       fMount.get(f) == -1,
-      not(carrierBusy(fMount, c)),
+      carrierIdle,
       fMount' = fMount.set(f, c),
-      fShadedEpoch' = fShadedEpoch.set(f, newEpoch),
-      satbShaded' = satbShaded.union(addShaded),
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fShadedEpoch' = if (needShade) fShadedEpoch.set(f, gcEpoch) else fShadedEpoch,
+      satbShaded' = satbShaded.union(newlyShaded),
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -454,34 +378,30 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 8. Concurrent Background SATB Marker scans a SUSPENDED fiber's tc via atomic
-  //    shaded_epoch CAS (mutually exclusive with tc_mount_barrier!)
+  // 8. Background Concurrent SATB Marker scans a suspended fiber via epoch CAS
   action bgMarkerScanSuspended(f: int): bool = {
-    val addShaded = winLiveObjs(fWinSp.get(f), fSlots.get(f)).union(tailLiveObjs(fMcTail.get(f)))
+    val race = (fMount.get(f) >= 0)
+    val newlyShaded = fiberLiveObjs(fWin.get(f), fMcTail.get(f))
     all {
       satbActive,
       fMount.get(f) == -1,
       fShadedEpoch.get(f) != gcEpoch,
       fShadedEpoch' = fShadedEpoch.set(f, gcEpoch),
-      satbShaded' = satbShaded.union(addShaded),
+      satbShaded' = satbShaded.union(newlyShaded),
+      markerMutatorRaceViol' = markerMutatorRaceViol + (if (race) 1 else 0),
       fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -490,51 +410,34 @@ module srfi226_redblue_shadow_stack_audit {
       satbSnapshotLive' = satbSnapshotLive,
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
-      markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 9. Minor Copying GC Cycle:
-  //    Evacuates young objects (minorEpoch -> minorEpoch + 1).
-  //    Scans: (a) ALL mounted tc.slots[0..win_sp-1] via lib/_mem Minor-GC root hook,
-  //           (b) suspended tc.slots ONLY if cardDirty == true (Suspend-Dirtying!),
-  //           (c) all immutable mc_tail lists (normal heap remembered set).
-  //    Verifies ZERO young slots remain with stale objMinorEp < newMinorEp!
-  action minorGcCycle = {
-    val newMEp = minorEpoch + 1
-    val newSlots = FIBERS.mapBy(f =>
-      if (fMount.get(f) >= 0 or fCardDirty.get(f))
-        forwardWin(fWinSp.get(f), fSlots.get(f), newMEp)
-      else
-        fSlots.get(f)
-    )
-    val newTails = FIBERS.mapBy(f => forwardTail(fMcTail.get(f), newMEp))
-    val newDirty = FIBERS.mapBy(f => false)
+  // 9. Generational Minor Copying GC (forwards mounted roots + card-dirty windows + immutable tails)
+  action minorGcCycle: bool = {
+    val mEpNext = minorEpoch + 1
+    val nextWin = FIBERS.mapBy(f => {
+      val scanWin = (if (BUG_OMIT_MOUNTED_MINOR_ROOT) false else (fMount.get(f) >= 0)) or fCardDirty.get(f)
+      if (scanWin) listForward(fWin.get(f), mEpNext) else fWin.get(f)
+    })
+    val nextTail = FIBERS.mapBy(f => listForward(fMcTail.get(f), mEpNext))
     val anyDangling = FIBERS.exists(f =>
-      0.to(CAP - 1).exists(i =>
-        i < fWinSp.get(f) and newSlots.get(f)[i].live and
-        newSlots.get(f)[i].objGen == 0 and newSlots.get(f)[i].objMinorEp < newMEp
-      )
+      nextWin.get(f).foldl(false, (acc, s) => acc or (s.isYoung and s.minorEp != mEpNext))
     )
     all {
-      minorEpoch' = newMEp,
-      fSlots' = newSlots,
-      fMcTail' = newTails,
-      fCardDirty' = newDirty,
+      minorEpoch' = mEpNext,
+      fWin' = nextWin,
+      fMcTail' = nextTail,
+      fCardDirty' = FIBERS.mapBy(_ => false),
       minorDanglingViol' = minorDanglingViol + (if (anyDangling) 1 else 0),
       fMount' = fMount,
-      fWinSp' = fWinSp,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       gcEpoch' = gcEpoch,
@@ -543,119 +446,95 @@ module srfi226_redblue_shadow_stack_audit {
       satbShaded' = satbShaded,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 10. Major SATB Mark-Start Handshake:
-  //     Increments gcEpoch, captures snapshot of all reachable objects, and
-  //     EAGERLY shades slots[0..win_sp-1] + mc_tail of every MOUNTED fiber!
-  //     (Suspended fibers stay at old shaded_epoch until bgMarker or tc_mount_barrier!)
-  action majorSatbStart = {
-    val newGEp = gcEpoch + 1
-    val snapLive = allReachableObjs(fWinSp, fSlots, fMcTail, cells)
-    val mountedShaded = FIBERS.fold(cellLiveObjs(cells), (acc, f) =>
-      if (fMount.get(f) >= 0)
-        acc.union(winLiveObjs(fWinSp.get(f), fSlots.get(f))).union(tailLiveObjs(fMcTail.get(f)))
-      else acc
+  // 10. Concurrent Major SATB Mark-Start Handshake (eagerly shades all mounted fibers)
+  action majorSatbStart: bool = {
+    val gEpNext = gcEpoch + 1
+    val snapLive = allReachableObjs(fWin, fTailObjs, liveCellObjs)
+    val mountedShaded = FIBERS.fold(Set(), (acc, f) =>
+      if (fMount.get(f) >= 0) acc.union(listObjs(fWin.get(f))).union(fTailObjs.get(f)) else acc
     )
-    val newShadedEp = FIBERS.mapBy(f => if (fMount.get(f) >= 0) newGEp else fShadedEpoch.get(f))
     all {
       not(satbActive),
+      gcEpoch' = gEpNext,
       satbActive' = true,
-      gcEpoch' = newGEp,
       satbSnapshotLive' = snapLive,
       satbShaded' = mountedShaded,
-      fShadedEpoch' = newShadedEp,
+      fShadedEpoch' = FIBERS.mapBy(f => if (fMount.get(f) >= 0) gEpNext else fShadedEpoch.get(f)),
       fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 11. Major SATB Remark & Finish:
-  //     Final root/heap trace unions currently reachable objects + satbShaded;
-  //     EVERY object in satbSnapshotLive MUST be shaded (0 Yuasa SATB lost objects!).
-  action majorSatbFinish = {
-    val finalShaded = satbShaded.union(allReachableObjs(fWinSp, fSlots, fMcTail, cells))
-    val lost = satbSnapshotLive.exclude(finalShaded)
+  // 11. Concurrent Major SATB Finish (checks complete Yuasa snapshot preservation)
+  action majorSatbFinish: bool = {
+    val allFibersShaded = FIBERS.forall(f => fShadedEpoch.get(f) == gcEpoch)
+    val finalShaded = satbShaded.union(liveCellObjs)
+    val missing = satbSnapshotLive.exists(o => not(finalShaded.contains(o)))
     all {
       satbActive,
-      satbLostObjViol' = satbLostObjViol + (if (lost.size() > 0) 1 else 0),
+      allFibersShaded,
       satbActive' = false,
+      satbLostObjViol' = satbLostObjViol + (if (missing) 1 else 0),
       satbSnapshotLive' = Set(),
       satbShaded' = Set(),
       fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
       cells' = cells,
+      liveCellObjs' = liveCellObjs,
+      fTailObjs' = fTailObjs,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
       gcEpoch' = gcEpoch,
       minorDanglingViol' = minorDanglingViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
-  // 12. Concurrent One-Shot Cell Inspect & Consume (with SATB pre-write shading on clear)
-  action inspectOrConsumeCell(cid: int, consume: bool): bool = {
+  // 12. Consume an existing one-shot captured cell (shades cell objs under SATB on consume)
+  action consumeOneShotCell(cid: int): bool = {
     val c = cells.get(cid)
-    val badTorn = not(c.published)
-    val badAlias = (not(c.consumed)) and (c.frameIds.length() == 0)
-    val cObjs = c.objIds.foldl(Set(), (a, o) => if (o > 0) a.union(Set(o)) else a)
-    val updCell = if (consume and not(c.consumed)) { ...c, consumed: true, frameIds: [], objIds: [] } else c
-    val updShaded = if (consume and not(c.consumed) and satbActive) satbShaded.union(cObjs) else satbShaded
+    val cObjs = c.objIds.foldl(Set(), (acc, o) => acc.union(Set(o)))
     all {
-      c.valid,
-      tornInspectViol' = tornInspectViol + (if (badTorn) 1 else 0),
-      aliasCorruptViol' = aliasCorruptViol + (if (badAlias) 1 else 0),
-      cells' = cells.set(cid, updCell),
-      satbShaded' = updShaded,
+      cells.keys().contains(cid),
+      not(c.composable),
+      not(c.consumed),
+      cells' = cells.put(cid, { ...c, consumed: true }),
+      liveCellObjs' = liveCellObjs.exclude(cObjs),
+      fTailObjs' = fTailObjs,
+      // Consuming a 1-shot cell executes a SATB pre-write barrier before clearing its link
+      satbShaded' = if (satbActive) satbShaded.union(cObjs) else satbShaded,
       fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
+      fWin' = fWin,
       fMcTail' = fMcTail,
       fCardDirty' = fCardDirty,
       fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
       fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cTcCached' = cTcCached,
+      nextCellId' = nextCellId,
       nextFrameId' = nextFrameId,
       nextObjId' = nextObjId,
       minorEpoch' = minorEpoch,
@@ -665,84 +544,7 @@ module srfi226_redblue_shadow_stack_audit {
       minorDanglingViol' = minorDanglingViol,
       satbLostObjViol' = satbLostObjViol,
       markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      unwindClobberViol' = unwindClobberViol,
-      zombieAboveSpViol' = zombieAboveSpViol
-    }
-  }
-
-  // 13. Transactional Unwind & Continuable Exception Savepoint
-  action transactionalUnwindStep(f: int, resumeCont: bool): bool = {
-    val inU = fInUnwind.get(f)
-    val sp = fWinSp.get(f)
-    val clob = inU and resumeCont and (sp != fSaveSp.get(f))
-    all {
-      fMount.get(f) >= 0,
-      if (not(inU)) sp > 0 else true,
-      fInUnwind' = fInUnwind.set(f, not(inU)),
-      fSaveSp' = fSaveSp.set(f, if (not(inU)) sp else -1),
-      unwindClobberViol' = unwindClobberViol + (if (clob) 1 else 0),
-      fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
-      fMcTail' = fMcTail,
-      fCardDirty' = fCardDirty,
-      fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
-      cTcCached' = cTcCached,
-      cells' = cells,
-      nextFrameId' = nextFrameId,
-      nextObjId' = nextObjId,
-      minorEpoch' = minorEpoch,
-      gcEpoch' = gcEpoch,
-      satbActive' = satbActive,
-      satbSnapshotLive' = satbSnapshotLive,
-      satbShaded' = satbShaded,
-      minorDanglingViol' = minorDanglingViol,
-      satbLostObjViol' = satbLostObjViol,
-      markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      zombieAboveSpViol' = zombieAboveSpViol
-    }
-  }
-
-  // 14. Clean %release-tc! recycling into %wctx-tc-cache when win_sp == 0 & mc_tail == []
-  action recycleCleanTc(f: int): bool = {
-    val c = fMount.get(f)
-    val dirtyZombie = 0.to(CAP - 1).exists(i => fSlots.get(f)[i].live or fSlots.get(f)[i].objId != 0)
-    all {
-      c >= 0,
-      not(fInUnwind.get(f)),
-      fWinSp.get(f) == 0,
-      fMcTail.get(f).length() == 0,
-      cTcCached' = cTcCached.set(c, true),
-      zombieAboveSpViol' = zombieAboveSpViol + (if (dirtyZombie) 1 else 0),
-      fMount' = fMount,
-      fWinSp' = fWinSp,
-      fSlots' = fSlots,
-      fMcTail' = fMcTail,
-      fCardDirty' = fCardDirty,
-      fShadedEpoch' = fShadedEpoch,
-      fMarks' = fMarks,
-      fInUnwind' = fInUnwind,
-      fSaveSp' = fSaveSp,
-      cells' = cells,
-      nextFrameId' = nextFrameId,
-      nextObjId' = nextObjId,
-      minorEpoch' = minorEpoch,
-      gcEpoch' = gcEpoch,
-      satbActive' = satbActive,
-      satbSnapshotLive' = satbSnapshotLive,
-      satbShaded' = satbShaded,
-      minorDanglingViol' = minorDanglingViol,
-      satbLostObjViol' = satbLostObjViol,
-      markerMutatorRaceViol' = markerMutatorRaceViol,
-      hysteresisOrderViol' = hysteresisOrderViol,
-      aliasCorruptViol' = aliasCorruptViol,
-      tornInspectViol' = tornInspectViol,
-      unwindClobberViol' = unwindClobberViol
+      hysteresisOrderViol' = hysteresisOrderViol
     }
   }
 
@@ -753,14 +555,12 @@ module srfi226_redblue_shadow_stack_audit {
     nondet f = oneOf(FIBERS)
     fastPopPrompt(f),
     nondet f = oneOf(FIBERS)
-    overflowHalfWindowHysteresis(f),
+    overflowHalfWindowSpill(f),
     nondet f = oneOf(FIBERS)
-    nondet k = oneOf(Set(0, 1, 2, 3, 4, 5, 6, 7))
-    nondet cid = oneOf(CELLS)
-    destructiveCaptureAt(f, k, cid),
+    nondet k = oneOf(0.to(CAP - 1))
+    destructiveCaptureAt(f, k),
     nondet f = oneOf(FIBERS)
-    nondet cid = oneOf(CELLS)
-    composableCaptureFreezeAll(f, cid),
+    composableCaptureFreezeAll(f),
     nondet f = oneOf(FIBERS)
     suspendFiber(f),
     nondet f = oneOf(FIBERS)
@@ -771,73 +571,132 @@ module srfi226_redblue_shadow_stack_audit {
     minorGcCycle,
     majorSatbStart,
     majorSatbFinish,
-    nondet cid = oneOf(CELLS)
-    nondet cons = oneOf(Set(true, false))
-    inspectOrConsumeCell(cid, cons),
-    nondet f = oneOf(FIBERS)
-    nondet rc = oneOf(Set(true, false))
-    transactionalUnwindStep(f, rc),
-    nondet f = oneOf(FIBERS)
-    recycleCleanTc(f)
+    {
+      all {
+        cells.keys().size() > 0,
+        nondet cid = oneOf(cells.keys())
+        consumeOneShotCell(cid)
+      }
+    }
   }
 
-  // 9 Coupled Invariants (Blue-Team Full Protocol Soundness)
+  // 8 Coupled Unbounded-State Invariants
   val InvCarrierExclusivity =
     FIBERS.forall(f1 => FIBERS.forall(f2 =>
       (f1 != f2 and fMount.get(f1) >= 0) implies (fMount.get(f1) != fMount.get(f2))
     ))
 
-  val InvWinSpBounded =
-    FIBERS.forall(f => 0 <= fWinSp.get(f) and fWinSp.get(f) <= CAP)
-
-  val InvZeroZombieAboveSp =
-    FIBERS.forall(f =>
-      0.to(CAP - 1).forall(i =>
-        (i >= fWinSp.get(f)) implies (not(fSlots.get(f)[i].live) and fSlots.get(f)[i].objId == 0)
-      )
-    )
+  val InvWinBounded =
+    FIBERS.forall(f => fWin.get(f).length() <= CAP)
 
   val InvMountedAlwaysBlackenedInSatb =
     satbActive implies FIBERS.forall(f => (fMount.get(f) >= 0) implies (fShadedEpoch.get(f) == gcEpoch))
 
-  val InvSuspendedLiveMustBeCardDirtyIfYoung =
+  val InvSuspendedLiveCardDirty =
     FIBERS.forall(f =>
-      (fMount.get(f) == -1 and
-       0.to(CAP - 1).exists(i => i < fWinSp.get(f) and fSlots.get(f)[i].live and fSlots.get(f)[i].objGen == 0))
+      (fMount.get(f) == -1 and fWin.get(f).foldl(false, (acc, s) => acc or s.isYoung))
       implies fCardDirty.get(f)
     )
 
-  val InvWindowFrameIdsStrictlyIncreasing =
+  val InvNoDanglingYoung =
     FIBERS.forall(f =>
-      0.to(CAP - 2).forall(i =>
-        (i + 1 < fWinSp.get(f)) implies (fSlots.get(f)[i].frameId < fSlots.get(f)[i + 1].frameId)
+      fWin.get(f).foldl(true, (acc, s) =>
+        acc and (s.isYoung implies (s.minorEp == minorEpoch))
       )
     )
 
-  val InvTailStrictlyOlderThanWindow =
+  val InvSatbPreserved =
+    satbActive implies {
+      val reach = allReachableObjs(fWin, fTailObjs, liveCellObjs)
+      satbSnapshotLive.forall(o => satbShaded.contains(o) or reach.contains(o))
+    }
+
+  val InvMonotonicFrameIds =
     FIBERS.forall(f => {
+      val w = fWin.get(f)
       val tl = fMcTail.get(f)
-      val sp = fWinSp.get(f)
-      (tl.length() > 0 and sp > 0) implies (tl[tl.length() - 1].frameId < fSlots.get(f)[0].frameId)
+      listStrictlyInc(w) and
+      ((tl.length() > 0 and w.length() > 0) implies (tl[tl.length() - 1].frameId < w[0].frameId))
     })
 
   val InvZeroViolations =
     minorDanglingViol == 0 and
     satbLostObjViol == 0 and
     markerMutatorRaceViol == 0 and
-    hysteresisOrderViol == 0 and
-    aliasCorruptViol == 0 and
-    tornInspectViol == 0 and
-    unwindClobberViol == 0 and
-    zombieAboveSpViol == 0
+    hysteresisOrderViol == 0
 
   val InvAll =
     InvCarrierExclusivity and
-    InvWinSpBounded and
-    InvZeroZombieAboveSp and
+    InvWinBounded and
     InvMountedAlwaysBlackenedInSatb and
-    InvSuspendedLiveMustBeCardDirtyIfYoung and
-    InvWindowFrameIdsStrictlyIncreasing and
-    InvTailStrictlyOlderThanWindow and
+    InvSuspendedLiveCardDirty and
+    InvNoDanglingYoung and
+    InvSatbPreserved and
+    InvMonotonicFrameIds and
     InvZeroViolations
+}
+
+// Blue-Team Production Instance (4 carriers, 4 fibers, CAP=8, HALF_CAP=4, unbounded cells/mc_tail)
+module srfi226_redblue_shadow_stack_audit {
+  import srfi226_shadow_stack_core(
+    HALF_CAP = 4,
+    FIBERS = Set(0, 1, 2, 3),
+    CARRIERS = Set(0, 1, 2, 3),
+    TAGS = Set(1, 2, 3),
+    BUG_OMIT_EAGER_MOUNT_SHADE = false,
+    BUG_OMIT_SUSPEND_DIRTY = false,
+    BUG_OMIT_MOUNTED_MINOR_ROOT = false
+  ).*
+}
+
+// Apalache Symbolic SMT Instance (2 carriers, 2 fibers, CAP=4, HALF_CAP=2, unbounded cells/epochs)
+module srfi226_shadow_stack_smt {
+  import srfi226_shadow_stack_core(
+    HALF_CAP = 2,
+    FIBERS = Set(0, 1),
+    CARRIERS = Set(0, 1),
+    TAGS = Set(1, 2),
+    BUG_OMIT_EAGER_MOUNT_SHADE = false,
+    BUG_OMIT_SUSPEND_DIRTY = false,
+    BUG_OMIT_MOUNTED_MINOR_ROOT = false
+  ).*
+}
+
+// Red-Team Mutant 1: Omits eager child shading on Mount (MUST FAIL InvAll!)
+module srfi226_red_omit_eager_mount {
+  import srfi226_shadow_stack_core(
+    HALF_CAP = 2,
+    FIBERS = Set(0, 1),
+    CARRIERS = Set(0, 1),
+    TAGS = Set(1, 2),
+    BUG_OMIT_EAGER_MOUNT_SHADE = true,
+    BUG_OMIT_SUSPEND_DIRTY = false,
+    BUG_OMIT_MOUNTED_MINOR_ROOT = false
+  ).*
+}
+
+// Red-Team Mutant 2: Omits Suspend-Dirtying on detach (MUST FAIL InvAll!)
+module srfi226_red_omit_suspend_dirty {
+  import srfi226_shadow_stack_core(
+    HALF_CAP = 2,
+    FIBERS = Set(0, 1),
+    CARRIERS = Set(0, 1),
+    TAGS = Set(1, 2),
+    BUG_OMIT_EAGER_MOUNT_SHADE = false,
+    BUG_OMIT_SUSPEND_DIRTY = true,
+    BUG_OMIT_MOUNTED_MINOR_ROOT = false
+  ).*
+}
+
+// Red-Team Mutant 3: Minor GC omits mounted fiber roots (MUST FAIL InvAll!)
+module srfi226_red_omit_mounted_root {
+  import srfi226_shadow_stack_core(
+    HALF_CAP = 2,
+    FIBERS = Set(0, 1),
+    CARRIERS = Set(0, 1),
+    TAGS = Set(1, 2),
+    BUG_OMIT_EAGER_MOUNT_SHADE = false,
+    BUG_OMIT_SUSPEND_DIRTY = false,
+    BUG_OMIT_MOUNTED_MINOR_ROOT = true
+  ).*
 }

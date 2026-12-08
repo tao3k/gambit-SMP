@@ -667,22 +667,279 @@ theorem reachable_preserves_inv {h : Nat} {hh : 0 < h} {s0 s : SysState h}
   | refl => exact h0
   | step _ hstep ih => exact blue_step_preserves_inv ih hstep
 
-/-! ### Machine-Checked Red-Team Counterexample Theorems (Zero `sorry`) -/
+/-! ### Abstract Stack Homomorphism & Refinement / Stuttering Simulation -/
 
-theorem red_attack_minor_gc_omits_mounted_root :
-    ∃ (minorEp : Nat) (s : Slot),
-      s.isYoung = true ∧ s.minorEp = minorEp ∧ s.minorEp ≠ minorEp + 1 := by
-  exact ⟨1, { frameId := 1, objId := 1, isYoung := true, minorEp := 1 }, rfl, rfl, by decide⟩
+def absStack (tc : FiberTC) : List Slot :=
+  tc.mcTail ++ tc.win
 
-theorem red_attack_hysteresis_raw_index_clobbers_wrong_frame :
-    let before := [1, 2, 3, 4]
-    let afterSpillAndPush := [3, 4, 5]
-    before[2]? = some 3 ∧ afterSpillAndPush[2]? = some 5 ∧ (3 : Nat) ≠ 5 := by
-  decide
+def absFrameIds (tc : FiberTC) : List Nat :=
+  (absStack tc).map Slot.frameId
 
-theorem red_attack_shallow_gray_loses_satb_object :
-    ∃ (snapLive : Nat → Prop) (shadedAfterRawPop : Nat → Prop) (oid : Nat),
-      snapLive oid ∧ ¬ shadedAfterRawPop oid := by
-  exact ⟨fun o => o = 777, fun _ => False, 777, rfl, fun h => h⟩
+inductive AbsFrameStep : (Nat → List Nat) → (Nat → List Nat) → Prop where
+  | stutter (a : Nat → List Nat) : AbsFrameStep a a
+  | push (a : Nat → List Nat) (f fid : Nat) :
+      AbsFrameStep a (fun g => if g = f then a f ++ [fid] else a g)
+  | pop (a : Nat → List Nat) (f : Nat) (init : List Nat) (top : Nat)
+      (h : a f = init ++ [top]) :
+      AbsFrameStep a (fun g => if g = f then init else a g)
+
+theorem halfWindowSpill_preserves_absStack {h : Nat} (st : SysState h) (f : Nat)
+    (bot top : List Slot) (hwin : (st.fibers f).win = bot ++ top) :
+    ∀ g, absStack ((nextSpillState st f bot top).fibers g) = absStack (st.fibers g) := by
+  intro g
+  unfold nextSpillState updateFiber absStack
+  by_cases hg : g = f
+  · subst hg
+    simp only [ite_true, hwin, List.append_assoc]
+  · simp only [hg, ite_false]
+
+theorem composableFreezeAll_preserves_absStack {h : Nat} (st : SysState h) (f : Nat) :
+    ∀ g, absStack ((nextFreezeAllState st f).fibers g) = absStack (st.fibers g) := by
+  intro g
+  unfold nextFreezeAllState updateFiber absStack
+  by_cases hg : g = f
+  · subst hg
+    simp only [ite_true, List.append_nil]
+  · simp only [hg, ite_false]
+
+private theorem map_frameId_forward (mEp : Nat) (xs : List Slot) :
+    (xs.map (forwardSlot mEp)).map Slot.frameId = xs.map Slot.frameId := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.map_cons, forwardSlot_frameId, ih]
+
+theorem minorGc_preserves_absFrameIds {h : Nat} (st : SysState h) :
+    ∀ g, absFrameIds ((nextMinorGcState st).fibers g) = absFrameIds (st.fibers g) := by
+  intro g
+  unfold nextMinorGcState absFrameIds absStack
+  dsimp only
+  rw [List.map_append, List.map_append, map_frameId_forward]
+  by_cases hsc : ((st.fibers g).mounted || (st.fibers g).cardDirty) = true
+  · simp only [hsc, ite_true, map_frameId_forward]
+  · simp only [hsc, Bool.false_eq_true, ite_false]
+
+/-- Unified Refinement Theorem: Every concrete `BlueStep` refines the ideal unbounded
+    single-stack operational specification (`AbsFrameStep`) via `absFrameIds`. -/
+theorem blue_step_refines_abs {h : Nat} {hh : 0 < h} {st st' : SysState h}
+    (hstep : BlueStep hh st st') :
+    AbsFrameStep (fun g => absFrameIds (st.fibers g)) (fun g => absFrameIds (st'.fibers g)) := by
+  cases hstep with
+  | fastPush f _ _ =>
+    have heq : (fun g => absFrameIds ((nextPushState st f).fibers g)) =
+        (fun g => if g = f then absFrameIds (st.fibers f) ++ [st.nextFrameId] else absFrameIds (st.fibers g)) := by
+      funext g
+      unfold nextPushState updateFiber absFrameIds absStack
+      by_cases hg : g = f
+      · subst hg
+        simp only [ite_true, ← List.append_assoc, List.map_append, List.map_cons, List.map_nil]
+      · simp only [hg, ite_false]
+    rw [heq]
+    exact AbsFrameStep.push _ f st.nextFrameId
+  | fastPop f initWin top _ hwin =>
+    have hsplit : absFrameIds (st.fibers f) =
+        ((st.fibers f).mcTail ++ initWin).map Slot.frameId ++ [top.frameId] := by
+      unfold absFrameIds absStack
+      rw [hwin, ← List.append_assoc, List.map_append]
+      rfl
+    have heq : (fun g => absFrameIds ((nextPopState st f initWin).fibers g)) =
+        (fun g => if g = f then ((st.fibers f).mcTail ++ initWin).map Slot.frameId else absFrameIds (st.fibers g)) := by
+      funext g
+      unfold nextPopState updateFiber absFrameIds absStack
+      by_cases hg : g = f
+      · subst hg; simp only [ite_true]
+      · simp only [hg, ite_false]
+    rw [heq]
+    exact AbsFrameStep.pop _ f _ top.frameId hsplit
+  | halfWindowSpill f bot top _ hwin _ _ =>
+    have heq : (fun g => absFrameIds ((nextSpillState st f bot top).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; unfold absFrameIds; rw [halfWindowSpill_preserves_absStack st f bot top hwin g]
+    rw [heq]
+    exact AbsFrameStep.stutter _
+  | composableFreezeAll f _ =>
+    have heq : (fun g => absFrameIds ((nextFreezeAllState st f).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; unfold absFrameIds; rw [composableFreezeAll_preserves_absStack st f g]
+    rw [heq]
+    exact AbsFrameStep.stutter _
+  | suspend f _ =>
+    have heq : (fun g => absFrameIds ((nextSuspendState st f).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; unfold nextSuspendState updateFiber absFrameIds absStack
+      by_cases hg : g = f <;> simp [hg]
+    rw [heq]
+    exact AbsFrameStep.stutter _
+  | mount f _ =>
+    have heq : (fun g => absFrameIds ((nextMountState st f).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; unfold nextMountState updateFiber absFrameIds absStack
+      by_cases hg : g = f <;> simp [hg]
+    rw [heq]
+    exact AbsFrameStep.stutter _
+  | minorGc =>
+    have heq : (fun g => absFrameIds ((nextMinorGcState st).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; exact minorGc_preserves_absFrameIds st g
+    rw [heq]
+    exact AbsFrameStep.stutter _
+  | majorStart _ =>
+    have heq : (fun g => absFrameIds ((nextMajorStartState st).fibers g)) =
+        (fun g => absFrameIds (st.fibers g)) := by
+      funext g; unfold nextMajorStartState absFrameIds absStack
+      dsimp only
+      by_cases hm : (st.fibers g).mounted = true <;> simp [hm]
+    rw [heq]
+    exact AbsFrameStep.stutter _
+
+/-! ### Formal Initial State & Machine-Checked Red-Team Refutation Theorems (`RedStep`) -/
+
+def emptyTC : FiberTC :=
+  { mounted := false, win := [], mcTail := [], cardDirty := false, shadedEpoch := 0 }
+
+def initState (h : Nat) : SysState h :=
+  { fibers := fun _ => emptyTC
+    nextFrameId := 1
+    nextObjId := 1
+    minorEpoch := 0
+    gcEpoch := 0
+    satbActive := false
+    satbSnapshot := fun _ => False
+    satbShaded := fun _ => False }
+
+theorem init_satisfies_inv (h : Nat) : InvAll (initState h) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro _; simp [initState, emptyTC]
+  · intro hact; simp [initState] at hact
+  · intro _ _ ⟨s, hs, _⟩; simp [initState, emptyTC] at hs
+  · intro _ s hs; simp [initState, emptyTC] at hs
+  · intro hact; simp [initState] at hact
+  · intro hact; simp [initState] at hact
+  · intro _; simp [initState, emptyTC]
+  · intro _ s hs; simp [initState, emptyTC] at hs
+  · intro _; simp [initState, emptyTC, strictlySortedIds]
+
+/-- Red-Team Mutation 1: Minor GC mistakenly skips mounted fiber windows. -/
+def redMinorGcOmitMounted {h : Nat} (st : SysState h) : SysState h :=
+  let mEp' := st.minorEpoch + 1
+  let fibers' : Nat → FiberTC := fun f =>
+    let tc := st.fibers f
+    let win' := if tc.cardDirty then tc.win.map (forwardSlot mEp') else tc.win
+    let tail' := tc.mcTail.map (forwardSlot mEp')
+    { tc with win := win', mcTail := tail', cardDirty := false }
+  { st with fibers := fibers', minorEpoch := mEp' }
+
+/-- Red-Team Refutation 1: From a valid reachable state (`initState h` -> mount 0 -> push 0),
+    omitting mounted roots in Minor GC provably violates `InvAll` (`noDanglingYoung`). -/
+theorem red_omit_mounted_root_violates_inv {h : Nat} (hh : 0 < h) :
+    ∃ s0 : SysState h, Reachable hh (initState h) s0 ∧ ¬ InvAll (redMinorGcOmitMounted s0) := by
+  let s1 := nextMountState (initState h) 0
+  let s2 := nextPushState s1 0
+  have hr1 : Reachable hh (initState h) s1 :=
+    Reachable.step Reachable.refl (BlueStep.mount (initState h) 0 rfl)
+  have hlen : (s1.fibers 0).win.length < 2 * h := by
+    have : (s1.fibers 0).win.length = 0 := by rfl
+    omega
+  have hr2 : Reachable hh (initState h) s2 :=
+    Reachable.step hr1 (BlueStep.fastPush s1 0 rfl hlen)
+  refine ⟨s2, hr2, ?_⟩
+  intro hinv
+  have hbad := hinv.noDanglingYoung 0
+    { frameId := 1, objId := 1, isYoung := true, minorEp := 0 }
+    (by simp [redMinorGcOmitMounted, s2, s1, nextPushState, nextMountState, updateFiber, initState, emptyTC])
+    rfl
+  simp [redMinorGcOmitMounted, s2, s1, nextPushState, nextMountState, initState] at hbad
+
+/-- Red-Team Mutation 2: Mounting a suspended fiber during SATB stamps `shadedEpoch`
+    WITHOUT eagerly shading its window children (shallow gray / omitted eager blackening). -/
+def redMountOmitEagerShade {h : Nat} (st : SysState h) (f : Nat) : SysState h :=
+  let tc' : FiberTC := { st.fibers f with mounted := true, shadedEpoch := st.gcEpoch }
+  { st with fibers := updateFiber st.fibers f tc' }
+
+/-- Red-Team Refutation 2: From a valid reachable state (`mount -> push -> suspend -> majorStart`),
+    shallow mount without eager child shading followed by a raw `fastPop` provably breaks
+    Yuasa SATB (`satbPreserved` in `InvAll`)! -/
+theorem red_omit_eager_mount_shade_violates_inv {h : Nat} (hh : 0 < h) :
+    ∃ s0 s1 s2 : SysState h,
+      Reachable hh (initState h) s0 ∧
+      s1 = redMountOmitEagerShade s0 0 ∧
+      BlueStep hh s1 s2 ∧
+      ¬ InvAll s2 := by
+  let a1 := nextMountState (initState h) 0
+  let a2 := nextPushState a1 0
+  let a3 := nextSuspendState a2 0
+  let a4 := nextMajorStartState a3
+  let r1 := redMountOmitEagerShade a4 0
+  let r2 := nextPopState r1 0 []
+  have hr1 : Reachable hh (initState h) a1 :=
+    Reachable.step Reachable.refl (BlueStep.mount (initState h) 0 rfl)
+  have hlen : (a1.fibers 0).win.length < 2 * h := by
+    have : (a1.fibers 0).win.length = 0 := by rfl
+    omega
+  have hr2 : Reachable hh (initState h) a2 :=
+    Reachable.step hr1 (BlueStep.fastPush a1 0 rfl hlen)
+  have hr3 : Reachable hh (initState h) a3 :=
+    Reachable.step hr2 (BlueStep.suspend a2 0 rfl)
+  have hr4 : Reachable hh (initState h) a4 :=
+    Reachable.step hr3 (BlueStep.majorStart a3 rfl)
+  have hpop : BlueStep hh r1 r2 :=
+    BlueStep.fastPop r1 0 [] { frameId := 1, objId := 1, isYoung := true, minorEp := 0 } rfl rfl
+  refine ⟨a4, r1, r2, hr4, rfl, hpop, ?_⟩
+  intro hinv
+  have hsnap : r2.satbSnapshot 1 := by
+    refine ⟨0, Or.inl ⟨{ frameId := 1, objId := 1, isYoung := true, minorEp := 0 }, ?_, rfl⟩⟩
+    simp [a3, a2, a1, nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC]
+  have hpres := hinv.satbPreserved rfl 1 hsnap
+  rcases hpres with hsh | hreach
+  · rcases hsh with ⟨f, hfm, _⟩
+    by_cases hf : f = 0
+    · subst hf
+      simp [a3, a2, a1, nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC] at hfm
+    · simp [a3, a2, a1, nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC, hf] at hfm
+  · rcases hreach with ⟨f, hrf⟩
+    by_cases hf : f = 0
+    · subst hf
+      rcases hrf with ⟨s, hs, _⟩ | ⟨s, hs, _⟩
+      · simp [r2, nextPopState, updateFiber] at hs
+      · simp [r2, r1, a4, a3, a2, a1, nextPopState, redMountOmitEagerShade, nextMajorStartState,
+              nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC] at hs
+    · rcases hrf with ⟨s, hs, _⟩ | ⟨s, hs, _⟩
+      · simp [r2, r1, a4, a3, a2, a1, nextPopState, redMountOmitEagerShade, nextMajorStartState,
+              nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC, hf] at hs
+      · simp [r2, r1, a4, a3, a2, a1, nextPopState, redMountOmitEagerShade, nextMajorStartState,
+              nextSuspendState, nextPushState, nextMountState, updateFiber, initState, emptyTC, hf] at hs
+
+/-- Red-Team Mutation 3: Suspending a fiber omits setting `cardDirty` when `win` is non-empty. -/
+def redSuspendOmitCardDirty {h : Nat} (st : SysState h) (f : Nat) : SysState h :=
+  { st with fibers := updateFiber st.fibers f { st.fibers f with mounted := false } }
+
+/-- Red-Team Refutation 3: Omitting Suspend-Dirtying followed by Minor GC provably leaves a
+    dangling unforwarded young pointer (`¬ InvAll`). -/
+theorem red_omit_suspend_dirty_violates_inv {h : Nat} (hh : 0 < h) :
+    ∃ s0 s1 s2 : SysState h,
+      Reachable hh (initState h) s0 ∧
+      s1 = redSuspendOmitCardDirty s0 0 ∧
+      s2 = nextMinorGcState s1 ∧
+      ¬ InvAll s2 := by
+  let a1 := nextMountState (initState h) 0
+  let a2 := nextPushState a1 0
+  let r1 := redSuspendOmitCardDirty a2 0
+  let r2 := nextMinorGcState r1
+  have hr1 : Reachable hh (initState h) a1 :=
+    Reachable.step Reachable.refl (BlueStep.mount (initState h) 0 rfl)
+  have hlen : (a1.fibers 0).win.length < 2 * h := by
+    have : (a1.fibers 0).win.length = 0 := by rfl
+    omega
+  have hr2 : Reachable hh (initState h) a2 :=
+    Reachable.step hr1 (BlueStep.fastPush a1 0 rfl hlen)
+  refine ⟨a2, r1, r2, hr2, rfl, rfl, ?_⟩
+  intro hinv
+  have hbad := hinv.noDanglingYoung 0
+    { frameId := 1, objId := 1, isYoung := true, minorEp := 0 }
+    (by simp [r2, r1, a2, a1, nextMinorGcState, redSuspendOmitCardDirty, nextPushState,
+              nextMountState, updateFiber, initState, emptyTC])
+    rfl
+  simp [r2, r1, a2, a1, nextMinorGcState, redSuspendOmitCardDirty, nextPushState,
+        nextMountState, initState] at hbad
 
 end Srfi226RedBlueShadowAudit

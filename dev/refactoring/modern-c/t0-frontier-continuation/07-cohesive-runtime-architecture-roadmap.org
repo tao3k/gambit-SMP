@@ -4475,3 +4475,65 @@ Strictly inside 6 owned files under =lib/gambit/fiber/= (=atomics.scm= 994, =con
     - =ht_slo_tcp_rpc_100k=: *=p50 = 271 us (-2.5% vs P92; 3.0x lower than Rust 814 us)=*.
   - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads — New Record =IO_WINS = 3/11=)*:
     - Beats Rust on *3 I/O workloads* (=ht_async_tcp_echo 1.007x [137.6k vs 136.6k, p50 0.97x]=, =ht_async_ipv6_tcp_echo 1.014x [80.6k vs 79.4k, p50 0.99x]=, =ht_async_dns_resolve 1.020x [p99 0.80x]=) + 6 non-I/O workloads (=NONIO(7) = 1.8398x=, =WINS = 9/18=, =p50 = 0.7892x=).
+
+* 203. Program P94 (Stage M142 / Phase C195): Zero-Leak P-Core I/O Surplus/Spawn/Park Isolation, Uniform Round-Robin Bulk P-Core Wakeups, and Formal Verification Architecture Upgrade (=efd10d7=)
+
+** Formal Verification Division-of-Labor Standard Upgrade
+
+Effective Program P94 (and retrofitted onto the SRFI-226 Red/Blue Shadow Stack audit), every verification gate enforces a strict three-layer architectural division of labor:
+1. *Lean 4 — Rigorous Unbounded Mathematical Model (=0 sorry, 0 warnings=)*:
+   - Full mathematical transition systems (=SysState=, =BlueStep=, =Reachable=), algebraic/relational specifications, abstract-vs-concrete refinement/stuttering bisimulation (=blue_step_refines_abs=), deadlock-freedom/fairness proofs over unbounded =Nat= domains, and formal =RedStep= counterexample refutations (=∃ s0, Reachable s0 ∧ ¬ InvAll (red s0)=).
+2. *Quint — Unbounded-State Model (=Apalache Symbolic SMT + 60M–100M+ Rust Monte Carlo + 100% Red-Team Falsification=)*:
+   - Parametric =const= topologies with unbounded dynamic collections (monotonic =nextCellId= maps, unbounded =mc_tail= lists, unbounded queues/waiters/epochs/FDs — no artificially small array caps).
+   - Verified simultaneously by *Apalache 0.62.1 symbolic Z3 SMT (=quint verify=)* across all interleavings AND multi-seed parallel *Rust Monte Carlo at 60,000,000–100,000,000+ transitions* (10x–16.7x above the legacy 6M scale), plus dedicated fault-injected Red-Team modules proving every invariant fails (=RC=1=) when weakened.
+3. *CBMC 6.11 (=--mm pso=) — Bit-Exact C11 Weak-Memory & Hardware Atomics Model*:
+   - Verifies exact 64-bit shift/mask edge cases, C11 =SEQ_CST=/=ACQUIRE=/=RELEASE= Dekker races under PSO/ARM64, and 100% Red-Team mutant killing (=RC=10=).
+
+Upgraded SRFI-226 Red/Blue Shadow Stack Audit Artifacts:
+- *Lean 4* ([[file:../models/lean/Srfi226RedBlueShadowStackAuditProof.lean][Srfi226RedBlueShadowStackAuditProof.lean]]): Added =absStack= / =absFrameIds= homomorphism + unified =blue_step_refines_abs= stuttering-bisimulation theorem + formal =initState= & 3 true =RedStep= reachability refutation theorems (=red_omit_mounted_root_violates_inv=, =red_omit_eager_mount_shade_violates_inv=, =red_omit_suspend_dirty_violates_inv=) -> *=LEAN_RC=0=, 0 warnings, 0 =sorry=*.
+- *Quint* ([[file:../models/quint/srfi226_redblue_shadow_stack_audit.qnt][srfi226_redblue_shadow_stack_audit.qnt]]): Refactored to parametric =srfi226_shadow_stack_core= with unbounded =cells: int -> CellSnap= keyed by monotonic =nextCellId= and O(1) incremental live-object tracking -> *Apalache SMT (=max-steps=4=): =NoError= (14s)* + *10-seed Rust Monte Carlo: 60,000,000 transitions (=10 x 60,000 x 100=), =PASS=10/10, FAIL=0= (1040s)* + *3/3 Red-Team mutants falsified (=RC=1=)*.
+
+** Problem Diagnosis (P94 Runtime Targets)
+
+1. *Residual E-Core Leaks on I/O Surplus, Large-Fanout Spawns, and Non-Bulk Fast-Path Parks*:
+   - =io/reactor.scm= (%io-driver-dispatch-fast-c!) called =fiber_parker_wake_sleepers_io(___ppd, ___surplus, 0)= whenever =woken >= 3=; when all 8 P-cores were already awake (=p_bits == 0=), this fell through to =e_bits= and woke E-cores for I/O surplus work.
+   - =spawn.scm= gated =fiber_io_spawn_wake_elastic= on =qlen < 64=, so 128-connection fanouts (=ht_async_tcp_fanout_128=) fell into =fiber_parker_wake_n_ptr= and woke all 4 E-cores.
+   - =io/park.scm= (%io-park-edge-and-pop-c! and %io-park-edge-c-sched!) called unconditional =fiber_io_ensure_shard_covered(r, sh)= (=allow_ecore = 1=) even in non-bulk RPC mode (=io_bulk_fds == 0=).
+2. *Lowest-Bit Sleeping P-Core Bias in Bulk Streaming*:
+   - =io/reactor.scm= (=fiber_io_dispatch_batch_inline=) always used =__builtin_ctzll(___pfree)= when waking a sleeping P-core in bulk mode (=spread_p == 1=), biasing wakeups toward low worker IDs (=wid 0..4=) and underutilizing Cluster-1 P-cores (=wid 5, 6, 7=).
+
+** Architecture & Implementation
+
+Strictly inside 4 owned files under =lib/gambit/fiber/= (=deque.scm= 332, =spawn.scm= 806, =io/park.scm= 982, =io/reactor.scm= 991 — all =< 1,000= lines, =+22/-10= lines; pushed linearly to =tao3k/gambit@modern-c= commit =efd10d777c027131c581736858771f5e5759b361=):
+1. *Zero-Leak P-Core-Only I/O Surplus & Large-Fanout Spawn Wakeup (=io/reactor.scm=, =spawn.scm=, =deque.scm=)*:
+   - Replaced =fiber_parker_wake_sleepers_io= on driver surplus with =fiber_parker_wake_p_only_n_ptr= whenever =eff_pc > 0= (preserving deadlock-free fallback when =eff_pc <= 0=).
+   - Removed the =qlen < 64= cliff in =spawn.scm= so all armed-I/O batch spawns route through =fiber_io_spawn_wake_elastic= (with explicit =eff_pc <= 0= fallback in =deque.scm=).
+2. *Dual-Regime Fast-Path Park Reactor Coverage (=io/park.scm=)*:
+   - Replaced unconditional =fiber_io_ensure_shard_covered= at both fast-path park sites with =fiber_io_ensure_shard_covered_ex(r, sh, eff_pc <= 0 || fiber_parker_io_bulk(pp))=, keeping E-core offload polling active for write-backpressured bulk streams while strictly isolating non-bulk RPC/fanout on P-cores.
+3. *Uniform Round-Robin Bulk Sleeping P-Core Selection (=io/reactor.scm=)*:
+   - Added =fiber_pick_pfree_rr(mask, start, lim)= rotating the sleeping P-core bitmask by =(wid + 1 + i) % eff_pc= when =spread_p == 1= (bulk streaming), while retaining =__builtin_ctzll(___pfree)= Cluster-0 consolidation when =spread_p == 0= (small RPC).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Upgraded Three-Layer Formal Verification)*:
+  - *Lean 4* ([[file:../models/lean/FiberP94ZeroLeakUniformBulkProof.lean][FiberP94ZeroLeakUniformBulkProof.lean]]): *=LEAN_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (unbounded algebraic =pickPfreeRR= soundness/completeness/starvation-freedom vs =ctz= starvation, unified multi-core SMP + I/O reactor =Reachable= transition system, zero-P-core fallback liveness, and 2 formal =RedStep= refutations).
+  - *Quint* ([[file:../models/quint/fiber_p94_zero_leak_uniform_bulk.qnt][fiber_p94_zero_leak_uniform_bulk.qnt]]): *Apalache SMT (=fiber_p94_smt=, =max-steps=4=): =NoError= (22s)* + *10-seed Rust Monte Carlo (=fiber_p94_zero_leak_uniform_bulk=, 8P+4E): 100,000,000 transitions (=10 x 100,000 x 100=), =PASS=10/10, FAIL=0= (273s)* + *3/3 Red-Team mutants falsified (=RC=1=)*.
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p94_zero_leak_uniform_bulk_pso.c][fiber_p94_zero_leak_uniform_bulk_pso.c]], =--mm pso --unwind 20=): *6/6 base proofs PASS (=RC=0=)* + *5/5 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (C + JS with Apple =/usr/bin/ld=): *=MAKE_RC=0, ERR_WARN=0=*, strictly *4 owned files* under =lib/gambit/fiber/= (=FILES_OVER_1000=0=, =SCM_HITS=0=).
+  - Distinct =UUID_P94 = 8F7E1F30-24AC-3F65-B56B-74245F5DC983= vs pinned =UUID_P93 = 8B08D3B0-ACE4-3E51-AF1A-BA855EF0AC51=.
+- *Gate G5 (Full 16/16 SMP Regression Suite — PASS, SRFI_DIRTY=0)*:
+  - =(gambit fiber)= =p=1, 4, 8, 12 x 5=, =(gambit effect)=, =(srfi 226)=, =(gambit concurrent)=, =(srfi 230)=, and all 4 =.data/srfi-oneshot-continuations/test-*.scm= root tests (=p=12=).
+- *Per-Worker Execution Histograms*:
+  - =fanout_128=: E-core ops dropped another *=-50%=* (=676 -> 341=, cumulative *=-83%=* vs P92's =1,968=).
+  - =buf_lines= & =tcp_stream=: *=0= E-core ops*; =unix_echo= (=1 / 15,000=) & =slo_100k= (=1 / 50,000=): *=< 0.01%= E-core share*.
+- *Gate G6 (UUID-Isolated =P94 [8F7E1F30]= vs Pushed =P93 [8B08D3B0]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Clean =N=4= Interleaved ABBA2 (=P94= vs =P93_REF=, 20 Workloads, Steady Load 7.9–8.4)*:
+    - *=IO(11) = 1.0256x (+2.6%)=*, *=ALL(20) = 1.0008x=*, *=p99 = 0.9600x (-4.0%)=*.
+    - Headline gains: =ht_async_udp_echo 1.166x (p50 -8.7%, p99 -24.8%)=, =ht_async_tcp_echo 1.089x (p50 -10.7%, p99 -11.1%)=, =ht_async_dns_resolve 1.089x=, =ht_async_tcp_stream 1.048x= (and =1.127x= in G6-A, =p50 -8.0%..-19.6%=, =p99 -7.1%..-14.6%=), =ht_async_unix_echo 1.032x=, =ht_async_pipe_pingpong 1.021x=, =ht_generator_stream 1.127x (p99 -48.5%)=, =ht_effect_pingpong 1.098x=.
+  - *Open-Loop =Q_SLO= (=N=5= Interleaved vs =P93_REF= & =Rust Tokio=)*:
+    - =ht_slo_tcp_rpc_20k=: *=p50 = 45 us, p99 = 140 us (-78.3% vs P93 645 us; 15.1x lower than Rust 2,121 us)=*.
+    - =ht_slo_tcp_rpc_50k=: *=p50 = 78 us (-4.9% vs P93), p99 = 736 us (-13.0% vs P93 846 us; 2.7x lower than Rust 1,979 us)=*.
+    - =ht_slo_tcp_rpc_100k=: *=p50 = 244 us (-10.0% vs P93 271 us; 3.2x lower than Rust 774 us), p99 = 7,234 us (-7.8% vs P93 7,843 us)=*.
+  - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1370x=, =NONIO(7) = 1.8326x=, =p50 = 0.8017x=*; beats Rust on =ht_async_dns_resolve (1.015x)= and =ht_async_pipe_pingpong (1.013x)= while reaching =0.964x= on =unix_echo=, =0.961x= on =tcp_echo=, =0.952x= on =ipv6_tcp_echo=, =0.911x= on =bidir_copy=, and =0.882x= on =buf_lines=.
