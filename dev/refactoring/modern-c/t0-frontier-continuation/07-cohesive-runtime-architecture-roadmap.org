@@ -4537,3 +4537,48 @@ Strictly inside 4 owned files under =lib/gambit/fiber/= (=deque.scm= 332, =spawn
     - =ht_slo_tcp_rpc_100k=: *=p50 = 244 us (-10.0% vs P93 271 us; 3.2x lower than Rust 774 us), p99 = 7,234 us (-7.8% vs P93 7,843 us)=*.
   - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
     - *=ALL(18) = 1.1370x=, =NONIO(7) = 1.8326x=, =p50 = 0.8017x=*; beats Rust on =ht_async_dns_resolve (1.015x)= and =ht_async_pipe_pingpong (1.013x)= while reaching =0.964x= on =unix_echo=, =0.961x= on =tcp_echo=, =0.952x= on =ipv6_tcp_echo=, =0.911x= on =bidir_copy=, and =0.882x= on =buf_lines=.
+
+* 204. Program P95 (Stage M143 / Phase C196): Cluster-Balanced Bulk P-Core Rebalancing, Persistent Round-Robin Dispatch & Slow-Path P-Only Surplus Isolation
+
+** Problem & Root Cause
+
+Post-P94 per-worker histograms (=diag_wid.scm= / =diag_all_io.scm=) exposed three remaining cross-cluster skews across bulk and wide-burst I/O workloads:
+
+1. *Bulk Cluster-0 Owner Pinning*: Initial stream fibers are spawned before =io_bulk_fds > 0=, stamping =owner_wid= in Cluster-0 (=wid 0..3=). Even after bulk write backpressure sets =spread_p = 1=, =fiber_io_dispatch_batch_inline= unconditionally checked =(pfree & (1ULL << own)) != 0ULL= before spreading to idle Cluster-1 P-cores (=wid 4..7=), trapping =ht_async_tcp_stream= at an 8.1x Cluster-0/Cluster-1 skew (=9,202 vs 1,139=) and leaving =wid 5..7= completely idle (=0=) on =ht_async_bidir_copy=.
+2. *Per-Batch Fixed Start Bias*: Starting round-robin selection at =wid + 1 + i= (and active-mode bulk inbox routing at =wid + 1 + i + ci=, plus wide-burst =__builtin_ctzll=) caused monotonic decay =wid 0 > 1 > 2 > 3 > 4 > 5 > 6 > 7= whenever small batches (=nev = 1..4=) were harvested on Cluster-0.
+3. *Slow-Path Surplus E-Core Fallback*: =%parker-wake-sleepers-io!= (=context.scm=) fell back to waking E-cores even when =uncovered == 0= and =eff_pc > 0=.
+
+** Architecture & Implementation (5 Owned Files in =lib/gambit/fiber/=)
+
+- =atomics.scm= (994 lines): added persistent atomic =uint32_t bulk_rr_cursor= to =fiber_os_parker_t= alongside =io_bulk_fds= (zero extra lines or cache lines).
+- =deque.scm= (370 lines): relocated =fiber_pick_pfree_rr=, added =fiber_pick_pfree_rr_cursor=, and added =fiber_pick_bulk_pfree= — computes exact active counts =act_c0= / =act_c1= from =(pfree | io_drv)=, preserves =own= affinity whenever =own= is not on the strictly busier cluster (zero ping-pong once balanced), migrates once off the heavier cluster when the lighter cluster has free P-cores, and rotates via persistent =bulk_rr_cursor=.
+- =io/reactor.scm= (990 lines): wired =fiber_pick_bulk_pfree= into both primary and LIFO-eviction bulk wake paths, wired =fiber_pick_pfree_rr_cursor= into wide non-bulk bursts (=target_p > half_p=) and active-mode bulk inbox routing (=is_bulk=), while leaving small Cluster-0 RPC packing (=target_p <= half_p=) untouched.
+- =context.scm= (812 lines): updated =%parker-wake-sleepers-io!= to wake P-cores only via =fiber_parker_wake_p_only_n_ptr= when =uncovered == 0 && eff_pc > 0= (using inline =%sched-pcores=).
+- =test/io-buf-ipv6.scm= (777 lines): added dedicated multi-stream bulk TCP rebalancing & byte-integrity stress test (=12e=: 8 simultaneous 512 KiB streams under SMP with per-stream tag verification).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Upgraded Three-Layer Formal Verification)*:
+  - *Lean 4* ([[file:../models/lean/FiberP95BulkRebalanceProof.lean][FiberP95BulkRebalanceProof.lean]]): *=LEAN_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (unbounded parametric cluster topology, =BlueStep=/=BlueReachable= transition system, valid target & capacity preservation, Lyapunov strict imbalance reduction, balanced =|actC0 - actC1| <= 1= preservation, zero-ping-pong affinity theorem, modular surjective cursor uniformity, zero E-core leakage, and 3 formal reachability-based =RedStep= refutations).
+  - *Quint* ([[file:../models/quint/fiber_p95_bulk_rebalance.qnt][fiber_p95_bulk_rebalance.qnt]]): *Apalache 0.62.1 SMT (=fiber_p95_smt=, =max-steps=4=): =NoError= (14s)* + *10-seed Rust Monte Carlo (=fiber_p95_m2pro=, 8P+4E): 100,000,000 transitions (=10 x 100,000 x 100=), =PASS=10/10, FAIL=0= (431s)* + *3/3 Red-Team mutants falsified (=RC=1=)*.
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p95_bulk_rebalance_pso.c][fiber_p95_bulk_rebalance_pso.c]], =--mm pso --unwind 66=): *Base =RC=0= (=0 of 54 failed=, including =eff_pc=64= shift safety, odd/even cluster splits, =UINT32_MAX->0= cursor wraparound & concurrent PSO dispatchers)* + *5/5 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Official =make -C lib/gambit/fiber modules= (C + JS with Apple =/usr/bin/ld=): *=MAKE_RC=0, ERR_WARN=0=*, =FILES_OVER_1000=0=, =SCM_HITS=0=.
+  - Distinct =UUID_P95 = EE1DD56B-E8FF-3298-824B-991AC4615BB3= vs pinned =UUID_P94 = 8F7E1F30-24AC-3F65-B56B-74245F5DC983=.
+- *Gate G5 (Full 16/16 SMP Regression Suite — PASS, SRFI_DIRTY=0)*:
+  - =10/10= consecutive =diag_all_io= stress passes + =16/16= full SMP suite (=3,999= assertions in =fiber/test/test.scm= including new =12e= bulk multi-stream test across =p=1, 4, 8, 12 x 5=, plus =effect=, =srfi-226=, =concurrent=, =srfi-230=, and 4 =.data/srfi-oneshot-continuations/test-*.scm= root tests).
+- *Per-Worker Execution Histograms*:
+  - =tcp_stream=: Cluster-1 (=wid 4..7=) ops surged *=+147%=* (=1,139 -> 2,814=, peak *=3.15 GB/s=*, 0 E-core ops).
+  - =bidir_copy=: all 8 P-cores active (=wid 5..7= jumped from =0, 0, 0= to =25, 23, 29=; wall time =-22%= to =2,722 us=).
+  - =buf_lines=: wall time dropped to =59,229 us= with 0 E-core ops; =unix_echo= and =slo_100k= flattened across all 8 P-cores.
+- *Gate G6 (UUID-Isolated =P95 [EE1DD56B]= vs Pushed =P94 [8F7E1F30]= & =Rust Tokio=, =w=12=, Apple M2 Pro)*:
+  - *Interleaved =N=4= ABBA (=P95= vs =P94_REF=, 20 Workloads)*:
+    - *=ALL(20) = 1.0411x (+4.1%)=*, *=IO(11) = 1.0528x (+5.3%)=*, *=NONIO(9) = 1.0269x (+2.7%)=*.
+    - Headline gains: =ht_async_bidir_copy 1.360x (p50 -29.7%, p99 -27.2%)=, =ht_async_pipe_pingpong 1.231x (p99 -21.2%)=, =ht_async_dns_resolve 1.231x (p99 -60.6%)=, =ht_async_tcp_select_mux 1.067x=, =ht_async_tcp_stream 1.017x=, =ht_abort_cancel_sleep 1.401x=, =ht_select_4ch_fanin 1.157x=.
+  - *Open-Loop =Q_SLO= (=N=5= Interleaved vs =P94_REF=)*:
+    - =ht_slo_tcp_rpc_20k=: =p99 -37.7%= (=7,009 -> 4,368 us=).
+    - =ht_slo_tcp_rpc_50k=: =p50 -31.8%= (=292 -> 199 us=), =p99 -48.3%= (=39,169 -> 20,241 us=).
+    - =ht_slo_tcp_rpc_100k=: =p50 -10.1%= (=1,506 -> 1,354 us=), =p99 -30.9%= (=30,112 -> 20,818 us=).
+  - *Head-to-Head vs Rust Tokio (=N=3=, 18 Workloads)*:
+    - *=ALL(18) = 1.1616x (WINS = 8/18)=*, *=IO(11) = 0.8917x (IO_WINS = 3/11)=*, *=NONIO(7) = 1.7599x=*, *=p50 = 0.6562x (-34.4% lower median latency)=*.
+    - Beats Rust Tokio on 3 I/O workloads: =ht_async_unix_echo (1.081x, p50 0.53x)=, =ht_async_dns_resolve (1.017x, p99 0.86x)=, =ht_async_ipv6_tcp_echo (1.007x)=; achieves =0.981x= on =udp_echo=, =0.970x= on =pipe_pingpong=, =0.963x= on =bidir_copy (1.288 GB/s, p50 1.00x, p99 1.00x)=, and =0.947x= on =tcp_echo=.
