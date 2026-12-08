@@ -3540,7 +3540,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "(has-cg? (##fx>= (##vector-length stk) 14))",
             "(##vector-set! stk 12 saved-bc)",
             "(##vector-set! stk 13 saved-du)",
-            "((##eq? tag '%#call) 3)\n               ((##eq? tag '%#ref) 1)",
+            "((##eq? tag '%#call) 3)\n                ((##eq? tag '%#ref) 1)",
         ):
             if req not in cm_txt:
                 errors.append(
@@ -3628,6 +3628,62 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in dr_txt:
                 errors.append(
                     f"src/gerbil/compiler/driver.ss: [Rule 3cv] missing zero-flush atomic/escaped emitter or streaming timestamp cutoff construct `{req}`"
+                )
+
+    # Rule 3cw: enforce Fast Meta/SSXI Emission + Hoisted ASCII Symbol Classifier +
+    # Stat-First Runtime Freshness Guard (`driver.ss`), Pair-Specialized & Inlined
+    # AST Traversal Dispatch (`method.ss`), and Load-Time-Verified Direct-Slot
+    # Inline Symbolic Table Probing (`base.ss` + `optimize-base.ss`) (Model 65).
+    if cmp_drv_cu.is_file():
+        dr_txt = strip_scheme_comments(cmp_drv_cu.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (scm-plain-symbol-string?/tbl str safe)",
+            "(def (scm-plain-keyword-string?/tbl str safe)",
+            "(safe +scm-sym-safe-ascii+)",
+            "(runtime-native-output-fresh? path static-path)\n                               (files-byte-equal-ignoring-timestamp? tmp path ts-sym))",
+            "(or (not static-path)\n           (files-byte-equal? path static-path))))",
+        ):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cw] missing fast meta/ssxi emitter, hoisted table, or stat-first freshness guard construct `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrules compile-e-dispatch-tc-pair! ()",
+            "(compile-e-dispatch-tc-pair! self stx (compile-ast-head-e (##car stx)) frame (##vector-ref frame 5))",
+            "(compile-e-dispatch-tc-pair! self el tag frame tc)",
+            "(compile-e-dispatch-tc-pair! self rel rtag frame tc)",
+            "(compile-e-dispatch-tc-pair! self el (compile-ast-head-e (##car el)) frame tc)",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cw] missing pair-specialized or inlined traversal dispatch construct `{req}`"
+                )
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(error \"raw-table slot offset mismatch\" fields)",
+            "(defrules symbolic-table-ref/inline-hash ()",
+            "(defrules symbolic-table-ref/inline ()",
+            "(symbolic-table-ref/inline tab sym #f)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cw] missing load-time raw-table verification or inline symtab probe construct `{req}`"
+                )
+    cmp_optb_cw = src_root / "gerbil" / "compiler" / "optimize-base.ss"
+    if cmp_optb_cw.is_file():
+        ob_txt = strip_scheme_comments(cmp_optb_cw.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(symbolic-table-ref/inline-hash shard sym h #f)",
+            "(symbolic-table-ref/inline-hash ov-type sym h #!void)",
+            "(symbolic-table-ref/inline-hash ov-cls sym h #f)",
+            "(symbolic-table-ref/inline ht sym #f)",
+        ):
+            if req not in ob_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-base.ss: [Rule 3cw] missing inline sharded/overlay/local symtab probe construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
