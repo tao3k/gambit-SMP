@@ -3170,6 +3170,99 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/compiler/optimize.ss: [Rule 3cp] missing empty-mutator bypass / empty-deferred short-circuit `{req}`"
                 )
 
+    # Rule 3cq: enforce Extended Thread-Private Compiler Session Carrier (`stk[5..10]`),
+    # `with-compile-expander-phi`, Thread-Private Direct GCHT `id-cache` with GC `need-rehash`,
+    # 4-Vector Symbolic COW Snapshot & Split `class-names`, Direct `!class?`/`!procedure?`
+    # Checks, and Linearizable Epoch-Validated Direct `!procedure` Dispatch (Model 59).
+    cmp_obase_cq = src_root / "gerbil" / "compiler" / "optimize-base.ss"
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-unwrap-symtab ht)",
+            "(def (compile-symtab-get tab sym)",
+            "(def (compile-symtab-put! tab sym val)",
+            "(defrule (with-compile-expander-phi",
+            "(make-gc-table 64)",
+            "(def (id-cache-ref cache id)",
+            "(def (id-cache-set! cache id val)",
+            "(macro-gc-hash-table-flag-need-rehash)",
+            "(def (generate-runtime-binding-id/stk id stk)",
+            "(def (identifier-symbol+local?/stk id stk)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cq] missing session carrier / direct gcht id-cache construct `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-e-fast self stx frame)",
+            "(has-session? (##fx>= (##vector-length stk) 11))",
+            "(##vector-set! stk 10 (current-expander-phi))",
+            "(##vector-set! stk 10 saved-phi)",
+            "(with-compile-expander-phi",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cq] missing session-carrier seed/restore or fast compile-e construct `{req}`"
+                )
+    if cmp_obase_cq.is_file():
+        ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defstruct optimizer-overlay (snapshot type classes class-names methods)",
+            "(def (make-sharded-symbolic-table)",
+            "(def (sharded-symbolic-get vec sym)",
+            "(def (sharded-symbolic-copy-with-updates vec updates)",
+            "(def (optimizer-lookup-type/stk sym stk)",
+            "(def (optimizer-resolve-class/stk where sym stk)",
+            "((!class? c) c)",
+            "(if (!procedure? proc) proc (: proc !procedure))",
+        ):
+            if req not in ob_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-base.ss: [Rule 3cq] missing symbolic shard / direct type check construct `{req}`"
+                )
+    if cmp_opt_cp.is_file():
+        op_txt = strip_scheme_comments(cmp_opt_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(current-compile-context-stack #f)",
+            "(make-sharded-symbolic-table)",
+            "(sharded-symbolic-copy-with-updates",
+            "(current-compile-mutators (make-hash-table-symbolic))",
+            "(current-compile-local-type (make-hash-table-symbolic))",
+            "(with-compile-expander-phi",
+        ):
+            if req not in op_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize.ss: [Rule 3cq] missing 4-vector symbolic snapshot / demand-load stk isolation construct `{req}`"
+                )
+    if cmp_otop_cp.is_file():
+        ot_txt = strip_scheme_comments(cmp_otop_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def +return-type-dispatch-cell+",
+            "(def (verify-return-type-dispatch!)",
+            "(def (procedure-return-type/direct rator-type ctx stx args)",
+            "(def (procedure-apply-return-type/direct rator-type ctx stx args)",
+            "(def (basic-expression-type-eval/stk stx raw? stk)",
+            "(current-compile-context-stack #f)",
+        ):
+            if req not in ot_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-top.ss: [Rule 3cq] missing epoch-validated return-type dispatch / stk threading construct `{req}`"
+                )
+    if cmp_ocall_cp.is_file():
+        oc_txt = strip_scheme_comments(cmp_ocall_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def +optimize-call-dispatch-cell+",
+            "(def (verify-optimize-call-dispatch!)",
+            "(def (procedure-optimize-call/direct rator-type ctx stx args)",
+            "(def (procedure-check-arguments/direct self ctx stx args)",
+        ):
+            if req not in oc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-call.ss: [Rule 3cq] missing epoch-validated optimize-call dispatch construct `{req}`"
+                )
+
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
     build_sh = src_root / "build.sh"
     if build_sh.is_file():
