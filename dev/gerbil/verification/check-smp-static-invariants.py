@@ -2761,7 +2761,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "core-expander-cache-on-source-put!",
             "&module-context-raw-symtab",
             "&module-context-src-mod?",
-            "&module-context-mut-ver",
+            "&phi-context-mut-ver",
         ):
             if req not in ec_txt:
                 errors.append(
@@ -2928,8 +2928,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"src/gerbil/expander/top.ss: [Rule 3ck] missing single-pass bind/quote construct `{req}`"
                 )
 
-    # Rule 3cl: enforce 128-slot Direct-Mapped Whole-Chain & Hook Cache, Direct %#quote
-    # Datum Bypass, Single-Unwrap Expression Head Fusion, and Single-Step Core Sugar Collapse (Model 54).
+    # Rule 3cl: enforce 256-slot Direct-Mapped Whole-Chain & Hook Cache, Direct %#quote
+    # Datum Bypass, Single-Unwrap Expression Head Fusion, and Single-Step Core Sugar Collapse (Model 54 / Model 56).
     if exp_core_ch.is_file():
         ec_txt5 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
         for req in (
@@ -2938,7 +2938,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "(def (core-direct-quote-mode ",
             "(def (core-expand-expression/head/env/pe ",
             "(local-bloom-sig '%#quote)",
-            "(make-vector 128 #f)",
+            "(make-vector 256 #f)",
         ):
             if req not in ec_txt5:
                 errors.append(
@@ -3008,6 +3008,60 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         if "(def (try-positional-fast sig args body)" not in if_txt:
             errors.append(
                 "src/gerbil/core/contract/interface.ss: [Rule 3cm] missing pure-positional parallel fast path `try-positional-fast` in `with-dispatch-arguments`"
+            )
+
+    # Rule 3cn: enforce Unified phi-context Versioned Whole-Chain Cache, 256-slot dm-vec,
+    # Zero-Epoch-Bump Pre-Publication .ssi / prelude-context Init, Cached Contract Locat
+    # Formatter, and write-subu8vector fixnum::t Return Type (Model 56).
+    if exp_core_ch.is_file():
+        ec_txt7 = strip_scheme_comments(exp_core_ch.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defstruct (phi-context  expander-context) (super up down mut-ver)",
+            "(def __phi-context-slot-mut-ver 6)",
+            "(def (core-context-init-put! ctx key val)",
+            "(def (core-context-init-remove! ctx key)",
+            "versioned-phi-cand?",
+            "(fxand (##symbol-hash id) 255)",
+        ):
+            if req not in ec_txt7:
+                errors.append(
+                    f"src/gerbil/expander/core.ss: [Rule 3cn] missing unified phi-context versioned cache / init-put construct `{req}`"
+                )
+    if exp_mod_cm.is_file():
+        em_txt2 = strip_scheme_comments(exp_mod_cm.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "core-context-init-put!",
+            "core-context-init-remove!",
+            "(sync-lazy! 'frozen)",
+            "touched-phis",
+        ):
+            if req not in em_txt2:
+                errors.append(
+                    f"src/gerbil/expander/module.ss: [Rule 3cn] missing zero-epoch-bump pre-publication .ssi init construct `{req}`"
+                )
+        if "(expander-table-set! tab +lazy-imports-key+" in em_txt2:
+            errors.append(
+                "src/gerbil/expander/module.ss: [Rule 3cn] raw `expander-table-set!` on `+lazy-imports-key+` bypasses epoch invalidation (must use `core-context-put!`)"
+            )
+    types_ss_cn = src_root / "gerbil" / "core" / "contract" / "types.ss"
+    if types_ss_cn.is_file():
+        ty_txt = strip_scheme_comments(types_ss_cn.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (format-contract-locat locat)",
+            "(def (format-contract-locat-written-path path)",
+            "__contract-locat-primordial-cache",
+            "__contract-locat-locks",
+        ):
+            if req not in ty_txt:
+                errors.append(
+                    f"src/gerbil/core/contract/types.ss: [Rule 3cn] missing cached contract locat formatter construct `{req}`"
+                )
+    builtin_ssxi_cn = src_root / "gerbil" / "builtin.ssxi.ss"
+    if builtin_ssxi_cn.is_file():
+        bs_txt = strip_scheme_comments(builtin_ssxi_cn.read_text(encoding="utf-8", errors="replace"))
+        if "(write-subu8vector [((u8vector::t fixnum::t fixnum::t) fixnum::t effect: (io))" not in bs_txt:
+            errors.append(
+                "src/gerbil/builtin.ssxi.ss: [Rule 3cn] `write-subu8vector` return type must be `fixnum::t` (matching Gambit runtime)"
             )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
