@@ -2018,7 +2018,7 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
             "(def (optimizer-demand-load-ns! ",
             "(def (optimizer-purge-committed-deferred-ns! ",
             "(eq? (mutex-state +optimizer-info-mutex+) (current-thread))",
-            "(set! (optimizer-overlay-snapshot cur-ov)",
+            "(optimizer-overlay-set-snapshot! cur-ov",
             "(__set-optimizer-demand-load-sym! optimizer-demand-load-sym!)",
         ):
             if req not in cleaned:
@@ -3209,7 +3209,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     if cmp_obase_cq.is_file():
         ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
         for req in (
-            "(defstruct optimizer-overlay (snapshot type classes class-names methods)",
+            "(defstruct optimizer-overlay (snapshot type classes class-names methods",
             "(def (make-sharded-symbolic-table)",
             "(def (sharded-symbolic-get vec sym)",
             "(def (sharded-symbolic-copy-with-updates vec updates)",
@@ -3261,6 +3261,90 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in oc_txt:
                 errors.append(
                     f"src/gerbil/compiler/optimize-call.ss: [Rule 3cq] missing epoch-validated optimize-call dispatch construct `{req}`"
+                )
+
+    # Rule 3cr: enforce Direct AST Dispatch (`tag-cache` + pure-leaf short-circuit +
+    # `gx#syntax-quote::t`/`gerbil#AST::t` unwrap), Frame-Threaded Traversal & Structural
+    # Sharing (`compile-e-each/frame`, `compile-e-map/share`, `xform-let-binds/share`),
+    # Direct AST Destructuring in Optimizer Passes, and Thread-Private Overlay Primitive
+    # Class Cache (`prim-classes`) (Model 60).
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrule (with-compile-local-env/stk",
+            "(defrule (with-compile-path-type/stk",
+            "'gx#syntax-quote::t",
+            "(&symbol-table-id-cache st)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cr] missing stk-threaded env/path or fast id-cache construct `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-ast-e stx)",
+            "(def (compile-ast-source stx)",
+            "(def (make-compile-tag-cache dtab)",
+            "(def (compile-e-invoke self stx e method frame)",
+            "((##eq? method void-method) #!void)",
+            "((##eq? method identity-method) stx)",
+            "(def (compile-e-each/frame self tail frame)",
+            "(def (compile-e-map/share self tail frame)",
+            "(def (xform-let-binds/share self binds frame)",
+            "(def (xform-let-locals-binds/stk binds locals stk)",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cr] missing direct AST dispatch / structural sharing construct `{req}`"
+                )
+    if cmp_obase_cq.is_file():
+        ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defstruct optimizer-overlay (snapshot type classes class-names methods prim-classes)",
+            "(def (make-optimizer-prim-class-cache)",
+            "(def (optimizer-prim-class-index sym)",
+            "(def (optimizer-overlay-clear-prim-classes! ov)",
+            "(def (optimizer-overlay-set-snapshot! ov snap)",
+            "(def (optimizer-declare-type!/stk sym type local? stk)",
+        ):
+            if req not in ob_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-base.ss: [Rule 3cr] missing primitive class cache / stk declare construct `{req}`"
+                )
+    if cmp_opt_cp.is_file():
+        op_txt = strip_scheme_comments(cmp_opt_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(make-optimizer-prim-class-cache)",
+            "(optimizer-overlay-set-snapshot! cur-ov",
+        ):
+            if req not in op_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize.ss: [Rule 3cr] missing overlay prim-classes init or coherent snapshot refresh `{req}`"
+                )
+    if cmp_otop_cp.is_file():
+        ot_txt = strip_scheme_comments(cmp_otop_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-single-binding-id hd)",
+            "(def (expression-path-types/stk test stk)",
+            "(def (basic-expression-type-call/eval-parts stx tail raw? stk)",
+            "(def (basic-expression-type-quote/datum stx obj stk)",
+        ):
+            if req not in ot_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-top.ss: [Rule 3cr] missing direct AST destructuring optimizer construct `{req}`"
+                )
+    if cmp_ocall_cp.is_file():
+        oc_txt = strip_scheme_comments(cmp_ocall_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (optimize-call-inline-lambda self stx rator rands)",
+            "(xform-operands/frame self stx e frame)",
+            "(expression-path-types/stk test stk)",
+            "(if (and (##eq? test* test) (##eq? K* K) (##eq? E* E))",
+        ):
+            if req not in oc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-call.ss: [Rule 3cr] missing direct AST call/if optimization construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
