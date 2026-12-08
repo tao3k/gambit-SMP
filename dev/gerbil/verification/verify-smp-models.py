@@ -3028,6 +3028,26 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
             expect_fail=True,
         )
 
+    # Pair-First Single-Hop AST Dispatch, Inlined id-cache Probe & Streaming .scm IO (Model 64)
+    cifd_qnt = MODELS_DIR / "compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io.qnt"
+    ok &= run_tlc(
+        cifd_qnt,
+        "compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io[tlc]",
+        "init",
+        "inv_All",
+        main="compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io",
+    )
+    for m_step in ("step_m1", "step_m2", "step_m3", "step_m4", "step_m5", "step_m6", "step_m7", "step_m8", "step_m9", "step_m10"):
+        ok &= run_tlc(
+            cifd_qnt,
+            f"compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io_{m_step}[tlc]",
+            "init",
+            "inv_All",
+            main="compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io",
+            step=m_step,
+            expect_fail=True,
+        )
+
     oversub_n = max(12, sim.incr_test_workers)
     tag_k = f"{m0_samples // 1000}k"
     m58_samples = max(1000000, m0_samples)
@@ -3634,6 +3654,16 @@ def verify_m0_build_test_models(tmp_dir: Path, ci4: ModelParams, sim: ModelParam
         "init",
         "safety_all",
         main="compiler_fast_scm_emitter_direct_id_probe_and_codegen_state_stk",
+        samples=m58_samples,
+        steps=40,
+        shards=min(8, os.cpu_count() or 4),
+    )
+    ok &= run_quint_sim(
+        MODELS_DIR / "compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io.qnt",
+        f"compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io[{sim.label},len=40,{m58_tag_k}]",
+        "init",
+        "inv_All",
+        main="compiler_inline_fast_dispatch_id_probe_and_streaming_scm_io",
         samples=m58_samples,
         steps=40,
         shards=min(8, os.cpu_count() or 4),

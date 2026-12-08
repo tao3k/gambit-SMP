@@ -3182,7 +3182,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "(def (compile-symtab-get tab sym)",
             "(def (compile-symtab-put! tab sym val)",
             "(defrule (with-compile-expander-phi",
-            "(make-gc-table 64)",
+            "(make-gc-table ",
             "(def (id-cache-ref cache id)",
             "(def (id-cache-set! cache id val)",
             "(macro-gc-hash-table-flag-need-rehash)",
@@ -3582,6 +3582,52 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in dr_txt:
                 errors.append(
                     f"src/gerbil/compiler/driver.ss: [Rule 3cu] missing fast .scm emitter or chunked byte-eq construct `{req}`"
+                )
+
+    # Rule 3cv: enforce Pair-First Single-Hop AST Dispatch & Hoisted `compile-e-map/frame`
+    # (`method.ss`), Right-Sized `512`-Slot `id-cache` + Inlined `id-cache-ref/inline` +
+    # Single-Miss `generate-runtime-binding-id-miss/stk` (`base.ss`), Zero-Flush Atomic/Escaped
+    # `.scm` Emission & Streaming 64KB Two-Cursor `files-byte-equal-ignoring-timestamp?`
+    # (`driver.ss`) (Model 64).
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrules compile-e-dispatch-tc! ()",
+            "(compile-e-dispatch-tc! self stx e tag fast-ast? frame (##vector-ref frame 5))",
+            "(compile-e-dispatch-tc! self el e tag fast-ast? frame tc)",
+            "(pair? (##pair? stx))",
+            "(el-pair? (##pair? el))",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3cv] missing pair-first single-hop dispatch or hoisted compile-e-map/frame construct `{req}`"
+                )
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(make-gc-table 512)",
+            "(defrule (id-cache-ref/inline cache-expr id-expr)",
+            "(id-cache-ref/inline cache id)",
+            "(def (generate-runtime-binding-id-miss/stk id stk stk-len cache)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3cv] missing right-sized id-cache, inline probe, or single-miss helper `{req}`"
+                )
+    if cmp_drv_cu.is_file():
+        dr_txt = strip_scheme_comments(cmp_drv_cu.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (scm-string-emit-kind str)",
+            "(def (put-escaped-ascii-string! s)",
+            "((##eq? x #!void)",
+            "((##char? x)",
+            "(def (u8vector-find-bytes/len hay hlen needle)",
+            "(def (u8vector-scan-ws-digits-to-rparen/len v start len)",
+            "(def (files-byte-equal-ignoring-timestamp/full? path-a path-b ts-sym)",
+        ):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cv] missing zero-flush atomic/escaped emitter or streaming timestamp cutoff construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
