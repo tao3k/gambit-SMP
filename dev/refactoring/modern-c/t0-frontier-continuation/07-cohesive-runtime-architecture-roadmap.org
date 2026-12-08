@@ -4743,3 +4743,50 @@ Empirical GC ablation on =ht_slo_tcp_rpc_{20k,50k,100k}=, =ht_async_buf_lines=, 
     - *=GEOMEAN = 1.137x (+13.7% faster than Rust Tokio)=*, =8/18= ops wins, =8/18= p99 wins, =gc_ms = 0= on =15/18= workloads.
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =32a7dac6376294ec414b2d821a7cc0e6c25ac57f= (=6 files changed, +508/-283, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
+
+* Section 208: Program P99 (Stage M147 / Phase C200) — Unified =tc=-Aware Zero-Hop C Fast Paths, Saturation-Aware Cluster-1 Widening & Yield-Spin Empty-Poll Throttling
+:PROPERTIES:
+:CUSTOM_ID: sec-208-p99-tc-fastpath-cluster-widen-yield-throttle
+:END:
+
+** Root Cause & Architectural Design
+
+After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= GCs, =gc_ms = 1 ms=) and verified P98 GitHub CI green (=12/12= executed jobs on =tao3k/gambit@modern-c=, =4/4= on =tao3k/gambit-SMP= =Multicore Formal & Weak-Memory Verification=), three structural bottlenecks remained in =(gambit fiber)=:
+
+1. *=tc == ___FAL= Fast-Path Lockout Across All 7 Hot Switch Paths*: Any fiber holding an active SRFI-226 prompt or continuation mark (=control-state != #f=) was kicked off the inline C fast paths across =fiber-yield=, =fiber-sleep!=, async I/O edge park, scheduler empty-harvest, driver direct dispatch, and nursery handoff, incurring continuation capture and trampoline hops.
+2. *Cluster-0 Bistable Saturation Trap*: When all =half_p= Cluster-0 P-cores were simultaneously occupied (=(pm & c0mask) == 0ULL=, including when one Cluster-0 core was driving =kevent=), legacy thresholds (=backlog >= 8=, =avail >= 6=, =nev >= 16=) starved Cluster-1 cores during sustained high-concurrency RPC while light-load benchmarks still required strict Cluster-0 L2 locality.
+3. *Cooperative =fiber-yield= Empty-Poll =kevent(0)= Storm*: Tight open-loop pacing loops executing =fiber-yield= hit =(ticks & 31) == 31= every ~860 ns per core across busy carriers when no idle driver held =driver_locked=, hammering XNU's global =kq_lock= with >900k/s empty =kevent(0)= syscalls.
+
+** Implementation (10 Files, =FILES_OVER_1000=0=, =SCM_HITS=0=)
+
+- *Unified =tc=-Aware C Fast Paths (=atomics.scm=, =deque.scm=, =spawn.scm=, =timer.scm=, =scheduler.scm=, =io/park.scm=, =io/reactor.scm=)*:
+  - Moved =FIBER_FK_RECYCLE_AND_TRY_ONESHOT_RETURN= and =FIBER_FK_SWAP_POOL_AND_TRY_ONESHOT_RETURN= into =deque.scm= alongside =fiber_set_tc_inline= and =fiber_detach_tc_inline= (enforcing Generational Suspend-Dirtying =___TC_SUSPEND_DIRTY= before publication, Yuasa SATB Mount-Boundary =___TC_MOUNT_BARRIER= strictly after oneshot return succeeds, Dekker Reclaim-Win-Only-Restore, and zero freelist zombie =tc= retention).
+  - Lifted =tc == ___FAL= / =(not (%get-tc))= gates across all 7 hot paths so SRFI-226 fibers execute zero-hop C switches with strictly =0.0 B/op= heap allocation.
+- *Saturation-Aware Cluster-1 Widening (=deque.scm=, =io/reactor.scm=)*:
+  - Added =c0_no_idle = ((pm & c0mask) == 0ULL)= widening across =fiber_io_wake_sleeper_elastic= (=backlog >= 2=), =fiber_io_spawn_wake_elastic= (=qlen >= 4=), =fiber_io_steal_skip= (=avail >= 2=), and =fiber_io_dispatch_batch_inline= (=nev >= 4=), preserving owner-first L2 affinity and =pause-limit = 0= on Cluster-1 (ABBA testing confirmed that spinning Cluster-1 or bypassing active =own= regressed =ht_async_tcp_echo= =-6.2%= and =ht_async_tcp_select_mux= =-24.7%= under background load, so owner-first locality and zero Cluster-1 spin were retained).
+- *Yield-Spin-Only Empty-Poll Throttle (=atomics.scm=, =context.scm=, =spawn.scm=, =timer.scm=, =io/c-driver.scm=)*:
+  - Added cache-isolated =last_nowait_empty_us= on =fiber_io_shard_t= (reset to =0= on any =n > 0= harvest; stamped with =fiber_monotonic_us()= on =n == 0=).
+  - Gated =fiber_tick_needs_sched= on =io_waiters_arr[si] > 0= and a =10 us= empty-poll throttle *exclusively* for =fiber-yield= callers (=spawn.scm=), keeping =timer.scm=, =%io-c-driver-free?=, idle-path =kevent(0)=, and blocking =kevent()= completely unthrottled (=0 us= delay).
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14q= (=tc=-aware zero-hop =fiber-yield= + =fiber-sleep!= + SRFI-226 prompt/mark preservation under concurrent =(##gc)=), =14r= (=tc=-aware async TCP =EAGAIN= park + concurrent abrupt close & Dekker reclaim under continuation marks + =(##gc)=), =14s= (32-connection =with-finally= TCP RPC + yield/sleep Cluster-1 widening stress), and =14t= (all-carrier tight =fiber-yield= spinners contending with concurrent TCP echo RPCs and sub-ms timers verifying zero starvation and zero lost wakeups).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP99TcFastpathClusterWidenProof.lean][FiberP99TcFastpathClusterWidenProof.lean]]): *=LEAN4_PASS=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=; unbounded proofs of exclusive mount, disjointness, zero freelist zombie =tc=, SATB mount-boundary shading, generational suspend-dirtying, Cluster-0 saturation widening & light-load locality, unthrottled idle poll, non-empty harvest reset, and unbounded-timestamp bounded yield-throttle liveness).
+  - *Quint* ([[file:models/quint/fiber_p99_tc_fastpath_cluster_widen.qnt][fiber_p99_tc_fastpath_cluster_widen.qnt]]): *7/7 built-in Red-Blue tests* (=6/6= Red mutants falsified + =blue_full_lifecycleTest=) + *Apalache 0.62.1 SMT (=max-steps=5=, 13 VCs, 11 transitions): =NoError= (21.5s)* + *10-seed Rust Monte Carlo: 100,000,000 transitions (=10 x 50,000 x 200=), =PASS=10/10, FAIL=0=*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p99_tc_fastpath_cluster_widen_pso.c][fiber_p99_tc_fastpath_cluster_widen_pso.c]], =--mm pso --bounds-check --signed-overflow-check --unsigned-overflow-check=): *=0 of 33 failed — VERIFICATION SUCCESSFUL (RC=0)=* + *10/10 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Rebuilt =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =SCM_HITS=0=; distinct Mach-O UUID =1FBA3078-703D-32C0-8CA1-B9BD52797261= vs pinned P98 =9A4D766C-3C20-33A3-AA79-3F3AFB97A09F=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =oneshot-stack= (=p=1, 4, 12=, incl. =14q=–=14t=), =gambit/fiber/test= (=p=1, 2, 4, 8, 12=), =srfi/226/test= (=p=1, 4, 8, 12=), =gambit/effect/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=1, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Benchmarks, Apple M2 Pro, =1FBA3078= vs pinned P98 =9A4D766C= & Rust Tokio)*:
+  - *Compiled SRFI-226 + =tc=-Aware Yield Allocation Probe (slot 7 =bytes-allocated=)*: All 6 probes (=prompt_push_pop=, =mark_push_read_first=, =nested_prompt_mark=, =mark_set_first_none=, =prompt_available_q=, and =fiber_yield_with_tc= =200,000= yields inside active prompt+mark) = *=0.0 B/op, 0 GCs=* (=208 B= fixed =##process-statistics= f64vector overhead only).
+  - *Interleaved =N=5= Open-Loop =Q_SLO= (=P99= vs pinned =P98= vs Rust Tokio)*:
+    - =ht_slo_tcp_rpc_20k=: =P99 p50 48 us / p99 174 us= (min =118 us=) vs Rust =949 us / 2,144 us= (*12.3x better p99 than Rust*, =1.0 GC=).
+    - =ht_slo_tcp_rpc_50k=: =P98 p99 1,082 us -> P99 p50 67 us / p99 715 us= (*-33.9% p99 vs P98*, all 5 runs <= 907 us, *2.53x better p99 than Rust* =1,812 us=, =1.0 GC=).
+    - =ht_slo_tcp_rpc_100k=: =P98 p99 7,726 us (max 79,777 us) -> P99 p50 256 us / p99 6,583 us (min 4,397 us, max 7,729 us, zero 50–79 ms spikes)=, *3.18x better p50 than Rust* (=815 us=), =2.0 GCs=.
+  - *Interleaved =N=4= ABBA (20 workloads) & =N=3= Rust Tokio H2H (18 matched workloads)*:
+    - =ht_async_tcp_echo= =141,489 ops/s, p99 396 us= (exact parity with P98 =142,324 / 396 us=), =ht_select_4ch_fanin= =+42.0%= (=35.35M ops/s, p99 46 us=), =ht_effect_pingpong= =+5.2%=, =ht_generator_stream_batch16= =+17.7% (p99 126->48 us)=, =ht_spawn_blocking_4k= =5.19x vs Rust=, =ht_abort_cancel_sleep= =5.39x vs Rust=, =ht_async_tcp_select_mux= =1.126x vs Rust (p99 1,624 vs 4,352 us)=, =RUST_H2H_GEOMEAN = 1.0936x (+9.36%)= under host load 8.5–9.5.
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =3390da813bc87df9cd05912795bf47095cf8f8a4= (=10 files changed, +541/-171, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
