@@ -4687,3 +4687,59 @@ After Program P96 eliminated all per-prompt heap allocations (=0.0 B/op, 0 GCs=)
   - *Open-Loop =Q_SLO= (=N=3= Interleaved under sibling-worktree build load 18.86)*: =ht_slo_tcp_rpc_20k= =p99 4,725 -> 2,282 us (-51.7%)=, =ht_slo_tcp_rpc_50k= =p99 17,486 -> 5,405 us (-69.1%, gcs 13 -> 8)=, =ht_slo_tcp_rpc_100k= =gcs 6 -> 3, gc_ms 5 -> 3=.
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =ddb7c5fae9705d63cd4d2586a02bed73adb0bfa1= (=17 files changed, +1072/-245, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
+  - =tao3k/gambit-SMP@codex/framework-dependency-dedup-pr=: =2b90af28f7a24350b6dcea85b2bd4239b7924020= (=5 files changed, PARENTS=1, REMOTE_MATCH=1=).
+
+* Section 207: Program P98 (Stage M146 / Phase C199) — Root-Cause Eradication of Fiber Stack-Wrap Overflow, Cross-Carrier Young-Pool Churn, and Hot-Path Heap Boxes
+
+** Root-Cause Diagnosis
+
+Empirical GC ablation on =ht_slo_tcp_rpc_{20k,50k,100k}=, =ht_async_buf_lines=, =ht_async_tcp_echo=, and multi-core =fiber-sleep!= uncovered three orthogonal runtime allocation leaks that persisted after Program P97 achieved strict =0.0 B/op= SRFI-226 control/mark paths:
+
+1. *Core VM Active Stack Wrap-Around Limit & Missing Cross-Carrier Floor Reclaim (=lib/_mem/allocation-limits.inc=)*:
+   - Every fiber wrapped in =with-finally= (=6= frames / =44= words) or nested =with-finally= (=with-fiber-stream-reader= + =with-fiber-stream-writer= = =7= frames / =60= words; =9–12= frames inside I/O or sleep) failed the hardcoded =5=-frame / =100=-word single-section circular wrap-around and =transferred_all= thresholds.
+   - Each failure parked the active stack msection with =parked_top != 0= (blocking =reclaim_drained_parked_stack_section=) and chained a new section with =___FIRST_BREAK_FRAME_STACK_MSECTION != 0= (permanently disabling circular wrap-around until STW GC).
+   - Furthermore, when cross-carrier work-stealing drained all raw continuation spans below a raised =alloc_stack_limit=, =___stack_limit()= never reclaimed the active floor back to =sec_base= because =continuation-roots.inc= only checked local =same_section && section == own=.
+2. *Local-Only Nursery Gate Dropping Sibling-Carrier Young Pool Objects (=lib/gambit/fiber/atomics.scm=)*:
+   - =FIBER_FK_PTR_IN_NURSERY(ps, ptr)= only accepted =[ps->mem.alloc_heap_start_, ps->mem.alloc_heap_limit_)=, rejecting every young =%fiber-k= (=64 B=) and =sleep-node= (=56 B=) allocated on another carrier's young heap msection and flushing the carrier free-list on cross-core timer/I/O wakeups.
+3. *Scheme =set!=-Induced Hot-Path Heap =___BOX= / =___F64BOX= Allocations (=scheduler.scm=, =timer.scm=, =io/reactor.scm=)*:
+   - Mutated local =let= bindings in =%worker-poll-task= (=1x ___BOX = 16 B= on every poll and up to =48= idle spin iterations per carrier = =768 B= on =w=2= and =~1.9 KB= on =w=12= per sleep burst!), =%tw-drain-locked!= (=3x ___BOX = 48 B=), =%th-push!= (=2x ___BOX = 32 B=), =%timer-enqueue-cell!= (=1x ___BOX = 16 B=), =%timer-earliest-wait-us= (=1x ___BOX = 16 B= hoisted onto the C parker fast path), =%th-compact!= (=1x ___BOX = 16 B=), and =%io-dispatch-fd-event!= (=7x ___BOX = 112 B= per residual event), plus generic =min= (=%worker-dispatch= =___F64BOX=).
+
+** Architecture & Implementation
+
+- *Core VM (=lib/_mem/allocation-limits.inc=)*:
+  - Added cross-carrier active stack floor reclamation under =prev_stack_msection->copy_gate=: when =stack_owner == ___ps=, =stack_state == STACK_ACTIVE=, =!heap_used=, =source_pins == 0=, and =(raw_marks == 0 || raw_live_spans == 0 || (raw_low >= prev_alloc_stack_limit && prev_stack_break < raw_low))=, lowers =alloc_stack_limit = sec_base=, updates =raw_wrap_low = (raw_live_spans > 0) ? raw_low : 0=, and jumps directly to =stack_wrapped_in_place= when =alloc_stack_ptr >= sec_base + stack_reserve= (zero frame copies, zero locks beyond =copy_gate=, zero new msections).
+  - Raised =STACK_WRAP_MAX_FRAMES = 32= and =STACK_WRAP_MAX_WORDS = 384= (bounded by =___MSECTION_SIZE >> 3=) across both circular single-section wrap-around and =transferred_all= section switches.
+- *=(gambit fiber)= Runtime (=atomics.scm=, =scheduler.scm=, =timer.scm=, =io/reactor.scm=)*:
+  - Replaced local-only =FIBER_FK_PTR_IN_NURSERY= with =fiber_fk_ptr_is_young(ps, ptr)=: fast-path local heap range -> O(1) global mature span check (=nm <= 0 || span == 0 || (a - mature_addr_lo_) >= span=) -> read-only binary search over sorted =vm->mem.mature_sections_[0..nm-1]= checking exact active mature interval =[s->base + s->active_offset, s->base + s->active_offset + s->mature_words)=.
+  - Refactored all 8 hot scheduler/timer/reactor procedures into pure lexical/tail-recursive bindings, eliminating 100% of compiled =___BOX= and =___F64BOX= allocations (=0 boxes []= verified directly on compiled =fiber.c=).
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14m= (2x nested =with-finally= 40k yields asserting =0= GCs & exact cleanups), =14n= (24-fiber =with-finally= + 10-frame helper recursion cross-carrier channel/sleep floor-reclaim stress), =14o= (60-frame deep overflow => 32= frames fallback + GC + exact sum =1651=), and =14p= (12-core SMP TCP RPC + short sleeps + periodic =(##gc)= promoting live =%fiber-k= & =sleep-node= pools into =mature_sections_=).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:../models/lean/FiberP98StackWrapReclaimProof.lean][FiberP98StackWrapReclaimProof.lean]]): *=LEAN_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (unbounded inductive =BlueStep=/=Reachable=, =blue_preserves_wf=, =blue_never_overlaps=, =blue_publish_contract_safe=, =blue_reclaim_floor_liveness=, and 4 reachability-based Red-Team refutations =red1..red4=).
+  - *Quint* ([[file:../models/quint/fiber_p98_stack_wrap_reclaim.qnt][fiber_p98_stack_wrap_reclaim.qnt]]): *Apalache 0.62.1 SMT (=max-steps=5=): =NoError= (15s, =QUINT_SMT_RC=0=)* + *10-seed Rust Monte Carlo: 100,000,000 transitions (=10 x 250,000 x 40=), =PASS=10/10, FAIL=0=* + *4/4 Red-Team mutants falsified (=RC=1=)*.
+  - *CBMC 6.11 PSO* ([[file:../models/cbmc/fiber_p98_stack_wrap_reclaim_pso.c][fiber_p98_stack_wrap_reclaim_pso.c]], =--mm pso --object-bits 12 --unwind 45 --unwinding-assertions=): *=0 of 565 failed — VERIFICATION SUCCESSFUL (RC=0)=* (covering both stack wrap/floor-reclaim and =fiber_fk_ptr_is_young= sorted =mature_sections_= binary search) + *7/7 Red-Team mutants killed (=RC=10=)*.
+- *Gate G4 (Build & Hygiene)*:
+  - Rebuilt =mem.o=, =libgambit.a=, =gsi=, =gsc=, and =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0= (=atomics.scm= 992, =scheduler.scm= 986, =timer.scm= 987, =io/reactor.scm= 969), =SCM_HITS=0=; Mach-O UUIDs strictly distinct from pinned P97 baseline (=gsi= =69058B42-CF6B-3104-83EC-D169F07FC504= vs =613D1DCD-3B31-3619-9F4F-8E79360F0894=; =fiber.o1= =9A4D766C-3C20-33A3-AA79-3F3AFB97A09F= vs =F566CEE4-1372-34B2-930E-D777B2653879=).
+- *Gate G5 (Full 24-Run SMP Regression Matrix — 24/24 PASS, SRFI_DIRTY=0)*:
+  - =(gambit fiber)= =p=1, 4, 8, 12 x 5= (*4,012–4,013 tests each*, incl. =14m=–=14p=), =(srfi 226)= =p=1, 4, 8, 12 x 5= (*1,661–1,669 tests each*), =(gambit effect)= =p=1, 12= (*718 tests*), =(gambit concurrent)= =p=12= (*79 tests*), =(srfi 230)= =p=12= (*121 tests*), and all 4 =.data/srfi-oneshot-continuations/test-*.scm= suites (*121 tests*, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Benchmarks, Apple M2 Pro, host load 8.48–13.00)*:
+  - *Per-Sleep Heap Allocation Micro-Probe*:
+    - =sleep 1f x 1000 w=1=: =137,320 B -> 9,032 B= (*15.2x reduction*, =0.0 B/sleep= steady state).
+    - =sleep 1f x 1000 w=2=: =881,936 B -> 17,536 B= (*50.3x reduction*, =0.0 B/sleep=).
+    - =sleep 4f x 250 w=12=: =1,963,568 B -> 38,328 B= (*51.2x reduction*, =0.0 B/sleep=).
+    - =50k sleeps=: =w=1= =0 GCs / +0 heap_ms=, =w=2= =2 -> 0 GCs / +0 heap_ms=, =w=12= =6 -> 1 GC=.
+    - All 6 SRFI-226 probes preserved at *=0.0 B/op, 0 GCs=*.
+  - *Interleaved =N=4= ABBA (=P98= vs pinned =P97=, all 20 workloads)*:
+    - *=ABBA_20_GEOMEAN = 1.092x (+9.2%)=*; =gc_ms = 0= on =16/20= workloads.
+    - Key wins: =ht_generator_stream_batch16= =2.15x (gcs 1->0)=, =ht_async_tcp_select_mux= =1.40x=, =ht_generator_stream= =1.37x (p99 126->71 us)=, =ht_fiber_fanout_100k= =1.23x (p99 4,088->1,278 us, gc_ms 6.5->2.0)=, =ht_async_tcp_echo= =p99 968->591 us (gc_ms 7.5->1.0)=, =ht_async_tcp_fanout_128= =gcs 1->0=, =ht_async_unix_echo= =gcs 1->0=, =ht_async_ipv6_tcp_echo= =gcs 1->0=, =lexa_cap_tail= =1.11x (222.9M ops/s)=.
+  - *Interleaved =N=5= Open-Loop =Q_SLO= (=P98= vs pinned =P97= vs Rust Tokio)*:
+    - =ht_slo_tcp_rpc_20k=: =P97 p99 170 us (3 GCs, 1 ms) -> P98 p99 125 us (1 GC, 1 ms)= vs Rust =2,101 us= (*16.81x better p99 than Rust*).
+    - =ht_slo_tcp_rpc_50k=: =P97 p99 524 us (4 GCs, 2 ms) -> P98 p99 479 us (1 GC, 1 ms)= vs Rust =1,856 us= (*3.88x better p99 than Rust*).
+    - =ht_slo_tcp_rpc_100k=: =P97 gcs 7 (4 ms, max 12 ms, RSS 45.0 MiB) -> P98 gcs 1 (1 ms every repeat, RSS 33.2 MiB, -26% RSS, p50 241 us vs Rust 775 us = 3.22x better p50)=.
+  - *Same-Session =N=3= Rust Tokio H2H (18 matched workloads)*:
+    - *=GEOMEAN = 1.137x (+13.7% faster than Rust Tokio)=*, =8/18= ops wins, =8/18= p99 wins, =gc_ms = 0= on =15/18= workloads.
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =32a7dac6376294ec414b2d821a7cc0e6c25ac57f= (=6 files changed, +508/-283, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
