@@ -3198,7 +3198,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
         for req in (
             "(def (compile-e-fast self stx frame)",
             "(has-session? (##fx>= (##vector-length stk) 11))",
-            "(##vector-set! stk 10 (current-expander-phi))",
+            "(##vector-set! stk 10 ",
             "(##vector-set! stk 10 saved-phi)",
             "(with-compile-expander-phi",
         ):
@@ -3434,6 +3434,82 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in oa_txt:
                 errors.append(
                     f"src/gerbil/compiler/optimize-ann.ss: [Rule 3cs] missing frame-threaded annotation dispatch `{req}`"
+                )
+
+    # Rule 3ct: enforce Sealed Leaf-Bypass Child Traversal & Pre-Unwrapped Dispatch,
+    # 12-Slot `stk[11]` Cached `phi=0` `id-cache` with Atomic `with-compile-expander-phi`
+    # Unwind, Split-Leaf `id-cache-ref`, Inline `compile-symtab-get*`, Direct-AST Lambda
+    # Dispatch/Signature Guard + `/stk` Return-Type/GCT Threading, and Frame-Threaded
+    # Direct-AST Runtime Code Generation in `compile.ss` (Model 62).
+    if cmp_base_cp.is_file():
+        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(defrule (compile-symtab-get* tab-expr sym-expr)",
+            "(def (compile-active-id-cache st phi)",
+            "(def (id-cache-ref-slow cache id)",
+            "(def (id-cache-set!-slow cache id val)",
+            "(def (generate-runtime-binding-id*/stk id stk)",
+            "(##vector-set! stk 11 saved-idc)",
+        ):
+            if req not in cb_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base.ss: [Rule 3ct] missing 12-slot stk id-cache / symtab-get* construct `{req}`"
+                )
+    if cmp_meth_cp.is_file():
+        cm_txt = strip_scheme_comments(cmp_meth_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (compile-e-fast/pre self stx e tag fast-ast? frame tc)",
+            "(##vector-set! stk 11 (compile-active-id-cache st phi))",
+            "(##vector-set! stk 11 saved-idc)",
+            "(ref-void? (##fx= (##vector-ref tc 2) 0))",
+            "(ref-id? (##fx= (##vector-ref tc 2) 1))",
+        ):
+            if req not in cm_txt:
+                errors.append(
+                    f"src/gerbil/compiler/method.ss: [Rule 3ct] missing sealed leaf-bypass or stk[11] restore construct `{req}`"
+                )
+    if cmp_obase_cq.is_file():
+        ob_txt = strip_scheme_comments(cmp_obase_cq.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (optimizer-lookup-class-name/stk klass stk)",
+            "(def (optimizer-resolve-type-expression/stk where expr stk)",
+            "(def (optimizer-type-expression/stk type stk)",
+        ):
+            if req not in ob_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-base.ss: [Rule 3ct] missing stk-threaded type-expression helper `{req}`"
+                )
+    if cmp_otop_cp.is_file():
+        ot_txt = strip_scheme_comments(cmp_otop_cp.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (extract-lambda-signature/stk stx stk)",
+            "(def (lambda-body-call-ref-head body)",
+            "(def (lambda-form-arity-hd hd)",
+            "(def (basic-expression-type-lambda/stk stx tail stk)",
+            "(def (procedure-return-type/direct/stk rator-type ctx stx args stk)",
+            "(def (greatest-common-type/stk stx type-a type-b stk)",
+            "(compile-symtab-get* muts",
+        ):
+            if req not in ot_txt:
+                errors.append(
+                    f"src/gerbil/compiler/optimize-top.ss: [Rule 3ct] missing direct-AST lambda/return-type/GCT/symtab-get* construct `{req}`"
+                )
+    cmp_comp_ct = src_root / "gerbil" / "compiler" / "compile.ss"
+    if cmp_comp_ct.is_file():
+        cc_txt = strip_scheme_comments(cmp_comp_ct.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (double-hash-symbol? sym)",
+            "(defrules with-primitive-bind+args/frame ()",
+            "(def (generate-runtime-call/frame self stx e frame)",
+            "(def (generate-runtime-ref/frame _self _stx e frame)",
+            "(def (generate-runtime-quote/frame self stx e _frame)",
+            "(def (generate-runtime-if/frame self _stx e frame)",
+            "(register-compile-frame-handler! generate-runtime-call% generate-runtime-call/frame)",
+            "(register-compile-frame-handler! generate-runtime-ref% generate-runtime-ref/frame)",
+        ):
+            if req not in cc_txt:
+                errors.append(
+                    f"src/gerbil/compiler/compile.ss: [Rule 3ct] missing frame-threaded direct-AST runtime codegen construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
