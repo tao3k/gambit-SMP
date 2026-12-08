@@ -4790,3 +4790,39 @@ After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= G
     - =ht_async_tcp_echo= =141,489 ops/s, p99 396 us= (exact parity with P98 =142,324 / 396 us=), =ht_select_4ch_fanin= =+42.0%= (=35.35M ops/s, p99 46 us=), =ht_effect_pingpong= =+5.2%=, =ht_generator_stream_batch16= =+17.7% (p99 126->48 us)=, =ht_spawn_blocking_4k= =5.19x vs Rust=, =ht_abort_cancel_sleep= =5.39x vs Rust=, =ht_async_tcp_select_mux= =1.126x vs Rust (p99 1,624 vs 4,352 us)=, =RUST_H2H_GEOMEAN = 1.0936x (+9.36%)= under host load 8.5–9.5.
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =3390da813bc87df9cd05912795bf47095cf8f8a4= (=10 files changed, +541/-171, PARENTS=1, REMOTE_MATCH=1, SCM_HITS=0, FILES_OVER_1000=0=).
+
+* 209. Program P100 (Stage M148 / Phase C201): Cooperative Bulk-Stream I/O Budget & High-Fanout Overflow-Only Cluster-1 Widening
+
+** Root-Cause Diagnosis
+
+1. *Bulk-Stream Cooperative Monopolization & Loopback Backpressure*: Continuous bulk streaming loops (=fiber-tcp-read!=, =fiber-tcp-read-exact!=, =fiber-tcp-write!=, =fiber-tcp-write-all!= with =len >= 4096=) never yielded while non-blocking syscalls succeeded, allowing writers to fill the 128 KiB loopback =SO_SNDBUF= (8 x 16 KiB chunks) and trigger 500–1,800 us zero-window/read-write stalls before peers or the reactor could drain. Setting a cooperative budget above 8 chunks (e.g., =12=) with =EAGAIN= resets starved before firing; bounding the budget strictly below =SO_SNDBUF= (=6= chunks = 96 KiB) yields cooperatively before kernel buffer exhaustion while leaving small-payload RPCs (=< 4 KiB=) completely untouched.
+2. *High-Fanout Small-Batch Cluster-0 Overflow*: Under high connection fanout (=>= 48= armed FDs, e.g. 32-connection open-loop =ht_slo_tcp_rpc_*= = 65 FDs, =ht_async_tcp_fanout_128= = 257 FDs) with Cluster-0 saturated (=c0_no_idle=), small-batch harvests (=nev = 1..3=) kept =target_p = half_p=, queueing overflow behind already-loaded Cluster-0 cores. Isolated A/B testing proved that bypassing sticky owner affinity when =inbox_count == 0= caused =ulock_wake= thrashing on =20k=/=50k=/=fanout_128= (=-22%=), whereas widening =target_p = eff_pc= strictly on genuine overflow (=inbox_count > 0= or away owner) preserves 100% L2-warm owner affinity with zero thrashing.
+
+** Implementation (5 Files, =gambit@f8c450da4c=, =FILES_OVER_1000=0=, =SCM_HITS=0=)
+
+- *Per-FD Cooperative Bulk-Stream I/O Budget (=io/c-driver.scm=, =io/stream.scm=)*:
+  - Added relaxed-atomic =uint8_t r_coop, w_coop= inside =fiber_io_fd_state_t='s existing 128-byte cache line (=pad[96]= -> =pad[94]=, zero extra cache misses) with =FIBER_IO_COOP_MIN_BYTES = 4096u= and =FIBER_IO_COOP_BUDGET = 6u=.
+  - Instrumented =%io-stream-read!=, =%io-stream-read-exact!=, =%io-stream-write!=, and =%io-stream-write-all!= to encode cooperative yield returns in the disjoint =[200_000_000, 300_000_000)= band (=200_000_000 + n= for =4096 <= n < 100_000_000=) and execute zero-alloc =(fiber-yield)= on budget expiry; reset =r_coop=/=w_coop= on =EAGAIN=, =!ready=, arm, and =fiber_io_reactor_disarm= FD recycling.
+- *High-Fanout Overflow-Only Cluster-1 Widening (=atomics.scm=, =io/reactor.scm=)*:
+  - Added =FIBER_IO_HIGH_FANOUT_FDS = 48= and O(1) =fiber_parker_io_armed_count()= reusing existing =io_armed_arr= shard pointers.
+  - Widened =target_p = eff_pc= in =fiber_io_dispatch_batch_inline= on =!is_bulk && c0_no_idle && armed_count >= 48= while keeping the =own_ok && awake && inbox_count == 0 -> own= fast path intact.
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14u= (8 concurrent bulk TCP streams across =read!= / =read-exact!= / =write!= / =write-all!= with active SRFI-226 prompts/marks and concurrent =(##gc)=), =14v= (32-connection high-fanout mixed sleep/yield 64 B RPC stress), and =14w= (rapid bulk-stream open/stream/close FD-recycle coop-counter reset safety).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP100BulkCoopHighFanoutProof.lean][FiberP100BulkCoopHighFanoutProof.lean]]): *=LEAN4_PASS=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=; 9 unbounded mathematical theorems covering inductive =r_coop=/=w_coop= bounds, small-RPC zero interference, return-code disjoint bijection, bounded-starvation liveness =k >= budget -> yields' >= yields + 1=, disarm FD-recycle reset, low-fanout Cluster-0 preservation, non-overloaded sticky owner preservation, high-fanout overflow Cluster-1 wakeup, and C0-idle non-spilling + 5 Red-Team formal negation theorems).
+  - *Quint* ([[file:models/quint/fiber_p100_bulk_coop_high_fanout.qnt][fiber_p100_bulk_coop_high_fanout.qnt]]): *8/8 built-in Red-Blue tests* (=4= Blue + =4= Red mutants caught, =202ms=) + *Apalache 0.62.1 SMT (=--max-steps=6=, unbounded integers): =NoError= (8.08s)* + *10-way parallel Rust MC: 100,000,000 transitions (=10 x 200,000 x 50=), =QUINT_FINAL_100M_PASS=10/10=*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p100_bulk_coop_high_fanout_pso.c][fiber_p100_bulk_coop_high_fanout_pso.c]], =--mm pso --unwind 10=): *=0 of 31 failed — VERIFICATION SUCCESSFUL (RC=0)=* + *8/8 Red-Team mutants killed (=RC=10=)* including =RED_M8= PSO Dekker store-buffer lost-wakeup reordering.
+- *Gate G4 (Build & Hygiene)*:
+  - Rebuilt =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =SCM_HITS=0=; distinct Mach-O UUID =9F84845C-ED48-3ACE-B5B5-A0C8E7B930C0= vs pinned P99 =1FBA3078-703D-32C0-8CA1-B9BD52797261=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =oneshot-stack= (=p=1, 4, 12=, incl. =14u=–=14w=), =gambit/fiber/test= (=p=1, 2, 4, 8, 12=, 3,032 assertions/run), =srfi/226/test= (=p=1, 4, 8, 12=), =gambit/effect/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=1, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Benchmarks, Apple M2 Pro, =9F84845C= vs pinned P99 =1FBA3078= & Rust Tokio)*:
+  - *Compiled SRFI-226 Probes*: =prompt-no-cap= =0.0 B/op, 0 GCs=, =nested-marks= =0.0 B/op, 0 GCs=, =fiber-yield-prompt+mark= =0 GCs=.
+  - *N=4 Interleaved ABBA (20 workloads)*: *P100 vs P99 GEOMEAN = =1.1111x= (+11.1%)*: =ht_async_tcp_echo= =134,765 ops/s (+15.4%, p99 619->472 us)=, =ht_async_tcp_select_mux= =340,254 ops/s (+21.1%, p99 3943->2584 us)=, =ht_async_bidir_copy= =1.25 GB/s (+11.1%, p99 3200->2860 us)=, =ht_async_tcp_stream= =2.38 GB/s (+4.6%)= (warmed interleaved peak =5.96 GB/s=), =ht_generator_stream= =97.0M ops/s (+25.0%)=, =ht_select_4ch_fanin= =27.8M ops/s (+25.3%)=, =ht_sem_fast= =225.2M ops/s (+24.3%)=, =ht_abort_cancel_sleep= =299,472 ops/s (+35.1%)=.
+  - *N=3 Rust Tokio H2H (18 matched workloads)*: *=RUST_H2H_GEOMEAN = 1.1850x (+18.5% vs Rust Tokio), 9/18 wins=* (beating Rust on =ht_async_tcp_echo= =1.06x=, =ht_async_tcp_select_mux= =1.10x=, =ht_async_dns_resolve= =1.00x=, =ht_generator_stream= =2.40x=, =ht_fiber_fanout_100k= =1.37x=, =ht_select_4ch_fanin= =1.34x=, =ht_spawn_blocking_4k= =4.45x=, =ht_sem_fast= =1.91x=, =ht_abort_cancel_sleep= =6.65x=).
+  - *N=5 Interleaved =Q_SLO=*: =20k= median =p50=42 us / p99=105 us= (=-55.5%= vs P99 =236 us=, *23.1x better p99 than Rust =2,428 us=*); =100k= clean =p50=249 us / p99=5,151–6,847 us= (*3.87x better p50 than Rust =965 us=*, =-19%= clean p99 vs P99 =8,445 us=).
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =f8c450da4c7c79c530d5fa71a6cf7f42a79133a0= (=PARENTS=1=, =REMOTE_MATCH=1=).
