@@ -3666,6 +3666,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             "(error \"raw-table slot offset mismatch\" fields)",
             "(defrules symbolic-table-ref/inline-hash ()",
             "(defrules symbolic-table-ref/inline ()",
+            "(not (or (##symbol? __k) (##keyword? __k)))",
             "(symbolic-table-ref/inline tab sym #f)",
         ):
             if req not in cb_txt:
@@ -3676,6 +3677,7 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     if cmp_optb_cw.is_file():
         ob_txt = strip_scheme_comments(cmp_optb_cw.read_text(encoding="utf-8", errors="replace"))
         for req in (
+            "(and (##symbol? sym)",
             "(symbolic-table-ref/inline-hash shard sym h #f)",
             "(symbolic-table-ref/inline-hash ov-type sym h #!void)",
             "(symbolic-table-ref/inline-hash ov-cls sym h #f)",
