@@ -79,6 +79,11 @@ UNIFIED_SMP_CONDVAR_MODULES = frozenset(
         "gerbil__runtime__loader.c",
         "gerbil__runtime__init.c",
         "gerbil__compiler__base.c",
+        "gerbil__compiler__base__host.c",
+        "gerbil__compiler__base__artifacts.c",
+        "gerbil__compiler__base__admission.c",
+        "gerbil__compiler__base__context.c",
+        "gerbil__compiler__base__executor.c",
         "std__sync__barrier.c",
         "std__sync__channel.c",
         "std__sync__completion.c",
@@ -140,6 +145,11 @@ STRICT_NO_SWALLOW_PREFIXES = (
 STRICT_NO_SWALLOW_FILES = frozenset(
     {
         "gerbil/compiler/base.ss",
+        "gerbil/compiler/base/host.ss",
+        "gerbil/compiler/base/artifacts.ss",
+        "gerbil/compiler/base/admission.ss",
+        "gerbil/compiler/base/context.ss",
+        "gerbil/compiler/base/executor.ss",
         "gerbil/compiler/compile.ss",
         "gerbil/compiler/method.ss",
         "gerbil/compiler/optimize.ss",
@@ -2097,6 +2107,30 @@ def check_source_file(rel_path: str, text: str) -> list[str]:
     return errors
 
 
+COMPILER_BASE_SUBMODULES = (
+    "host.ss",
+    "artifacts.ss",
+    "admission.ss",
+    "context.ss",
+    "executor.ss",
+)
+
+
+def read_compiler_base_text(src_root: Path) -> str | None:
+    """Aggregate modular `gerbil/compiler/base.ss` + `gerbil/compiler/base/*.ss`."""
+    base_ss = src_root / "gerbil" / "compiler" / "base.ss"
+    if not base_ss.is_file():
+        return None
+    parts = [base_ss.read_text(encoding="utf-8", errors="replace")]
+    base_dir = src_root / "gerbil" / "compiler" / "base"
+    if base_dir.is_dir():
+        for sub_name in COMPILER_BASE_SUBMODULES:
+            sp = base_dir / sub_name
+            if sp.is_file():
+                parts.append(sp.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
 def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     """Scan `src/gerbil/{runtime,expander,compiler}`, `src/std`, `src/tools`, and `src/build.sh`."""
     errors: list[str] = []
@@ -2151,6 +2185,11 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     errors.extend(check_source_file(rel, "\n".join(parts)))
                 else:
                     errors.extend(check_source_file(rel, text))
+            elif rel == "gerbil/compiler/base.ss":
+                # Aggregate modular `:gerbil/compiler/base/*` stack for cross-module
+                # structural invariants while still checking each submodule individually above.
+                agg_base = read_compiler_base_text(src_root)
+                errors.extend(check_source_file(rel, agg_base if agg_base is not None else text))
             else:
                 errors.extend(check_source_file(rel, text))
 
@@ -2603,7 +2642,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # FFI/release guards, stale native object/bundle cleanup, cross-tier CAS
     # isolation, and Zero-Allocation Mark-Invariant Datum & Peeled-Spine Syntax
     # Algebra (`zero_c_dev_tier_and_zero_alloc_stx_expander.qnt`).
-    cbase_ss_ce = src_root / "gerbil" / "compiler" / "base.ss"
+    cbase_txt_all = read_compiler_base_text(src_root)
+    cbase_cleaned_all = strip_scheme_comments(cbase_txt_all) if cbase_txt_all is not None else None
     comp_ss_ce = src_root / "gerbil" / "compiler" / "compile.ss"
     cdrv_ss_ce = src_root / "gerbil" / "compiler" / "driver.ss"
     set_ss_ce = src_root / "std" / "make" / "build" / "settings.ss"
@@ -2611,9 +2651,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     bnd_ss_ce = src_root / "std" / "make" / "build" / "bundle.ss"
     cg_ss_ce = src_root / "std" / "make" / "compiler-graph.ss"
     stx_ss_ce = src_root / "gerbil" / "expander" / "stx.ss"
-    if cbase_ss_ce.is_file():
-        cb_txt = strip_scheme_comments(cbase_ss_ce.read_text(encoding="utf-8", errors="replace"))
-        if "current-compile-fast-runtime" not in cb_txt:
+    if cbase_cleaned_all is not None:
+        if "current-compile-fast-runtime" not in cbase_cleaned_all:
             errors.append(
                 "src/gerbil/compiler/base.ss: [Rule 3ce] missing `current-compile-fast-runtime` parameter"
             )
@@ -3104,8 +3143,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     cmp_otop_cp = src_root / "gerbil" / "compiler" / "optimize-top.ss"
     cmp_ocall_cp = src_root / "gerbil" / "compiler" / "optimize-call.ss"
     cmp_opt_cp = src_root / "gerbil" / "compiler" / "optimize.ss"
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(defstruct symbol-table (gensyms bindings id-cache)",
             "(def (symbol-table-invalidate-id-cache!",
@@ -3175,8 +3214,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # 4-Vector Symbolic COW Snapshot & Split `class-names`, Direct `!class?`/`!procedure?`
     # Checks, and Linearizable Epoch-Validated Direct `!procedure` Dispatch (Model 59).
     cmp_obase_cq = src_root / "gerbil" / "compiler" / "optimize-base.ss"
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(def (compile-unwrap-symtab ht)",
             "(def (compile-symtab-get tab sym)",
@@ -3268,8 +3307,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # Sharing (`compile-e-each/frame`, `compile-e-map/share`, `xform-let-binds/share`),
     # Direct AST Destructuring in Optimizer Passes, and Thread-Private Overlay Primitive
     # Class Cache (`prim-classes`) (Model 60).
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(defrule (with-compile-local-env/stk",
             "(defrule (with-compile-path-type/stk",
@@ -3352,8 +3391,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # Thread-Private RCU-Guarded Negative Demand-Load Cache, `eq?` Fixpoint Write
     # Elision in `optimizer-declare-type!/stk`, Pigeonhole-Proven Special-Table Direct
     # Lookups, and Pass 4 `lift-top-lambdas` Direct RHS Tag Guard (Model 61).
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(def (compile-symtab-find-slot tab key)",
             "(def (symbol-in-local-scope?/stk sym stk)",
@@ -3441,8 +3480,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # Unwind, Split-Leaf `id-cache-ref`, Inline `compile-symtab-get*`, Direct-AST Lambda
     # Dispatch/Signature Guard + `/stk` Return-Type/GCT Threading, and Frame-Threaded
     # Direct-AST Runtime Code Generation in `compile.ss` (Model 62).
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(defrule (compile-symtab-get* tab-expr sym-expr)",
             "(def (compile-active-id-cache st phi)",
@@ -3517,8 +3556,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
     # Non-Leaf Tag Ordering in `compile-e-fast/pre` (`method.ss`), and 14-Slot `stk`
     # Codegen State (`boolean-context?` / `decls-unsafe?` across `base.ss`, `method.ss`,
     # `compile.ss`, and `optimize-ann.ss`) (Model 63).
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(defrule (id-cache-gcht cache)",
             "(##unchecked-structure-ref cache 1 #f #f)",
@@ -3602,8 +3641,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 errors.append(
                     f"src/gerbil/compiler/method.ss: [Rule 3cv] missing pair-first single-hop dispatch or hoisted compile-e-map/frame construct `{req}`"
                 )
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(make-gc-table 512)",
             "(defrule (id-cache-ref/inline cache-expr id-expr)",
@@ -3660,8 +3699,8 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                 errors.append(
                     f"src/gerbil/compiler/method.ss: [Rule 3cw] missing pair-specialized or inlined traversal dispatch construct `{req}`"
                 )
-    if cmp_base_cp.is_file():
-        cb_txt = strip_scheme_comments(cmp_base_cp.read_text(encoding="utf-8", errors="replace"))
+    if cbase_cleaned_all is not None:
+        cb_txt = cbase_cleaned_all
         for req in (
             "(error \"raw-table slot offset mismatch\" fields)",
             "(defrules symbolic-table-ref/inline-hash ()",
@@ -3686,6 +3725,102 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
             if req not in ob_txt:
                 errors.append(
                     f"src/gerbil/compiler/optimize-base.ss: [Rule 3cw] missing inline sharded/overlay/local symtab probe construct `{req}`"
+                )
+
+    # Rule 3cx: enforce CAS High-Numbered `.oN` Shadow Elimination, Canonical `.o1`
+    # Emission, Per-Module `flock(2)` Commit Locking, and L1/L2/L3 Incremental
+    # Reconciliation (`cas_object_shadow_and_reconciliation.qnt`).
+    cbase_art_cx = src_root / "gerbil" / "compiler" / "base" / "artifacts.ss"
+    if cbase_art_cx.is_file():
+        art_txt = strip_scheme_comments(cbase_art_cx.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (parse-any-compiled-object-filename",
+            "(def (list-compiled-object-files",
+            "(def (has-higher-compiled-object?",
+            "(def (delete-all-compiled-objects!",
+            "(def (module-commit-lock-path",
+            "(def (with-module-commit-lock!",
+            "(def (register-module-commit-lock-hook!",
+        ):
+            if req not in art_txt:
+                errors.append(
+                    f"src/gerbil/compiler/base/artifacts.ss: [Rule 3cx] missing `.oN` hygiene / flock construct `{req}`"
+                )
+    if cmp_drv_cu.is_file():
+        dr_txt = strip_scheme_comments(cmp_drv_cu.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(delete-all-compiled-objects!",
+            "(has-higher-compiled-object?",
+            "(current-rt-cutoff-provenance-hook)",
+            "(current-compile-canonical-object?)",
+            "(with-module-commit-lock!",
+            '"-linker-name"',
+        ):
+            if req not in dr_txt:
+                errors.append(
+                    f"src/gerbil/compiler/driver.ss: [Rule 3cx] missing canonical `.o1` / provenance / flock construct `{req}`"
+                )
+    cas_store_cx = src_root / "std" / "make" / "cas" / "store.ss"
+    if cas_store_cx.is_file():
+        cs_txt = strip_scheme_comments(cas_store_cx.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "ffi_cas_flock_try_open",
+            "(def (cas-with-module-commit-lock!",
+            "(def (cas-validate-manifest-outputs!",
+            "(delete-all-compiled-objects!",
+            "(register-module-commit-lock-hook! cas-with-module-commit-lock!)",
+        ):
+            if req not in cs_txt:
+                errors.append(
+                    f"src/std/make/cas/store.ss: [Rule 3cx] missing CAS flock / publish gate / L2 purge construct `{req}`"
+                )
+    cas_si_cx = src_root / "std" / "make" / "cas" / "stat-index.ss"
+    if cas_si_cx.is_file():
+        si_txt = strip_scheme_comments(cas_si_cx.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (cas-l1-file-digest-matches?",
+            "(def (cas-l1-record-file-digest!",
+            "(def (cas-record-o1-provenance!",
+            "(def (cas-verify-o1-provenance?",
+        ):
+            if req not in si_txt:
+                errors.append(
+                    f"src/std/make/cas/stat-index.ss: [Rule 3cx] missing L1 digest / o1 provenance construct `{req}`"
+                )
+    cas_snap_cx = src_root / "std" / "make" / "cas" / "snapshot.ss"
+    if cas_snap_cx.is_file():
+        sn_txt = strip_scheme_comments(cas_snap_cx.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(parse-any-compiled-object-filename", "(delete-all-compiled-objects!"):
+            if req not in sn_txt:
+                errors.append(
+                    f"src/std/make/cas/snapshot.ss: [Rule 3cx] missing snapshot `.oN` reconciliation construct `{req}`"
+                )
+    if cg_ss_ce.is_file():
+        cg_txt = strip_scheme_comments(cg_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        for req in (
+            "(def (cg-reconcile-module-dir!",
+            "(def (cg-pre-compile-calibrate!",
+            "(def (cg-prune-obsolete-phases!",
+            "(def (cg-record-outputs-o1-provenance!",
+            "(current-compile-canonical-object? #t)",
+            "(current-rt-cutoff-provenance-hook",
+        ):
+            if req not in cg_txt:
+                errors.append(
+                    f"src/std/make/compiler-graph.ss: [Rule 3cx] missing compiler-graph L2 reconciliation construct `{req}`"
+                )
+    if set_ss_ce.is_file():
+        st_txt = strip_scheme_comments(set_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        if "(def (clean-module-libdir-outputs!" not in st_txt:
+            errors.append(
+                "src/std/make/build/settings.ss: [Rule 3cx] missing single-source `clean-module-libdir-outputs!`"
+            )
+    if fp_ss_ce.is_file():
+        fp_txt = strip_scheme_comments(fp_ss_ce.read_text(encoding="utf-8", errors="replace"))
+        for req in ("(has-higher-compiled-object?", "(delete-all-compiled-objects!"):
+            if req not in fp_txt:
+                errors.append(
+                    f"src/std/make/build/fastpath.ss: [Rule 3cx] missing L3 fastpath calibration construct `{req}`"
                 )
 
     # Rule 4b: forbid shell-level SMP runtime wrappers and non-native GERBIL_BUILD_* toggles in src/build.sh.
@@ -3792,9 +3927,11 @@ def check_source_invariants(src_root: Path) -> tuple[int, list[str]]:
                     f"`{m.group(0)}` in build test suite (use domain-semantic names only; zero exemptions)"
                 )
 
-    # Rule 4f (Modularity ceiling): Keep top-level facades (`std/make.ss`, `std/make/cas.ss`)
-    # and the build engine orchestrator (`std/make/build/engine.ss`) thin and acyclic.
+    # Rule 4f (Modularity ceiling): Keep top-level facades (`gerbil/compiler/base.ss`,
+    # `std/make.ss`, `std/make/cas.ss`) and the build engine orchestrator
+    # (`std/make/build/engine.ss`) thin and acyclic.
     for rel_mod, max_lines in (
+        ("gerbil/compiler/base.ss", 50),
         ("std/make.ss", 100),
         ("std/make/cas.ss", 100),
         ("std/make/build/engine.ss", 150),
@@ -4089,7 +4226,12 @@ def check_c_file(
         # __inline-safepoint! MUST keep ___POLL( and __inline-lock-slow! MUST either
         # execute ___POLL( or call __inline-safepoint! on its unlocked retry path
         # with ZERO ___POLL( on its acquired return block.
-        if path.name in ("gerbil__runtime__util.c", "gerbil__compiler__base.c"):
+        if path.name in (
+            "gerbil__runtime__util.c",
+            "gerbil__compiler__base.c",
+            "gerbil__compiler__base__executor.c",
+            "gerbil__compiler__base__admission.c",
+        ):
             if any(
                 proc_name.endswith(s)
                 for s in (
