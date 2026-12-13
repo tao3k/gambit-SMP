@@ -5033,3 +5033,45 @@ After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= G
   - *N=3 Rust Tokio H2H (18 matched workloads, w=12)*: *=RUST_H2H_GEOMEAN = 1.1038x (+10.38%)=* (7/18 wins incl. =ht_abort_cancel_sleep 9.527x=, =ht_spawn_blocking_4k 3.208x=, =ht_select_4ch_fanin 1.330x=, =ht_fiber_fanout_100k 1.235x=, =ht_async_ipv6_tcp_echo 1.190x=, =ht_generator_stream 1.181x=, =ht_async_pipe_pingpong 1.045x=, and =ht_async_tcp_echo 0.998x=).
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =d8367203505b3b2b93fe3b22c22e99fe4a0a7f74= (=PARENTS=1=, =REMOTE_MATCH=1=, pinned at =$SCRATCH/libroot_p105_ref=).
+
+
+* Section 215 — Program P106 (Stage M154 / Phase C207): Zero-OFD State-Packed Fused Copy / Bidirectional Copy & Linearizable Reusable 2-FD Park
+
+** Scope & Motivation
+
+Following Program P105's =fiber.c= frame audit, the #1 remaining out-of-line continuation frame offender across the entire =lib/gambit/fiber= codebase was =%io-fd-bidir-fused!= (*=81 ___OFD= up to =34w = 280 B/park=*) alongside =%io-fd-copy-fused!= (*=21 ___OFD= up to =21w = 176 B/park=*) and =%io-wait-2fd-on-sched!= (*=15 ___OFD= up to =24w=*), compounded by per-park =ebox= + 10-word =info= heap allocations on every 2-FD park in =%io-wait-2fd-edge!=. Formal concurrency inspection also uncovered a latent multicore weak-memory race in the pre-existing =%io-wait-2fd-on-sched!=, where =ebox[0] = entry; ebox[1] = #t= was written *after* =fiber_io_sel_reg_2fd= published =est: 0 -> 1= via =SEQ_CST= CAS, allowing an immediately waking worker core to observe =ebox[0] == #f= and leak both FD slot registrations.
+
+** Key Runtime & Library Changes (=tao3k/gambit@5a7357baf8a7a3a94316d7c529989959512c7a83=)
+
+- *Zero-OFD State-Packed Fused Copy Loops (=io/copy.scm=, =264= lines)*:
+  - Packed unidirectional copy descriptors once per call into 14-slot =cctx= and extracted 2-live-variable =%io-fd-copy-loop! (cctx tot)= (*=21 -> 0 ___OFD=*, =IFD max=8w=).
+  - Packed bidirectional copy descriptors once per call into 17-slot =bctx= (including a pre-allocated reusable 11-slot =w2info= descriptor) and extracted 3-live-variable =%io-fd-bidir-loop! (bctx tot-ab tot-ba)= (*=81 -> 0 ___OFD=*, =34w -> 9w max IFD=), with 1-live-variable =%io-fd-bidir-wait1!= (*=0 ___OFD=*) and =%io-fd-bidir-err!= (*=0 ___OFD=*).
+- *C-Fused Bidirectional Step & Zero-Barrier Steady-State =w2info= Fill (=io/ffi-fd.scm=, =994= lines)*:
+  - Replaced 7-argument =%io-c-fd-bidir-step!= with 2-argument =%io-c-fd-bidir-step-ctx! (pvec bctx)= performing atomic closed precheck in C (eliminating Scheme =%io-fd-bidir-precheck!= and =%io-raw-closed?= calls on every iteration) and populating =w2info[0..7]= directly in C on =rc == 5= with change-guarded =___GC_WRITE_BARRIER= on =w2info[3]= / =w2info[7]= (zero write barriers on steady-state 2-FD parks).
+- *Linearizable Reusable 2-FD Park Descriptor (=io/park.scm=, =975= lines; =io/ffi-driver.scm=, =677= lines; =_internal-io#.scm=)*:
+  - Added C-packed 2-FD helpers =%io-sel-precheck-2fd-info-c=, =%io-sel-reg-2fd-info-c!=, and =%io-sel-unreg-2fd-info-c!= operating directly on 11-slot =w2info= (=slots 0..7= = FD/dir/seen/closed, =slot 8= = =entry=, =slot 9= = =fast?=, =slot 10= = =sched=).
+  - Fixed the pre-existing multicore post-publish race by writing =info[8] = entry= and =info[9] = #t= *strictly before* =%io-sel-reg-2fd-info-c!= (=est: 0 -> 1= =SEQ_CST= CAS) and never touching =info= on the parking core after =frc == 1=.
+  - Cleared =info[8] = #f= immediately upon wakeup and on every early-rollback branch (=frc == 0= / fallback) to guarantee zero GC zombie retention across unbounded park reuse epochs while allocating fresh =(est . fk)= entries to prevent FD-slot ABA.
+  - Split rare fallback registration into =%io-wait-2fd-fallback-on-sched!=, shrinking =%io-wait-2fd-on-sched!= (=15 -> 6 OFD=, =24w -> 13w=) and keeping only 1 live variable (=info=) across =##continuation-capture= in =%io-wait-2fd-edge-info!=.
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14am= (4 concurrent asymmetric full-duplex =fiber-io-copy-bidirectional!= TCP proxy lanes with 1024 B buffers, staggered pauses forcing repeated 2-FD parks and =w2info= reuse, mid-flight =(##gc)=, and SRFI-226 continuation mark preservation) and =14an= (4 concurrent small-buffer 512 B =fiber-io-copy!= pipe chains under heavy read/write backpressure, =(##gc)=, byte-exact checksum conservation, and SRFI-226 marks).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP106CopyBidirZeroOfdProof.lean][FiberP106CopyBidirZeroOfdProof.lean]]): *=LEAN4_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=, =2.91s=; 10 Blue unbounded mathematical theorems + 4 Red-Team counterexample witnesses covering =fd_dir= bijection, unidirectional & dual-direction byte conservation, asymmetric EOF shutdown safety, 4-state =est= single-claim exclusivity, pre-publish linearizability, zero-zombie idle reset across unbounded epochs, fresh-=entryId= anti-ABA, degenerate same-FD/dir collapse, and packed live-variable =___IFD= bound).
+  - *Quint* ([[file:models/quint/fiber_p106_copy_bidir_zero_ofd.qnt][fiber_p106_copy_bidir_zero_ofd.qnt]]): *8/8 Red-Blue tests (335ms)* + *Apalache SMT (=--max-steps=6=, unbounded =int=, 90s =killpg= hard timeout): =NoError= (7.83s)* + *20-way Rust MC: 100,000,000 transitions (=20 x 100,000 x 50=), =20/20 PASS=, 0 violations*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p106_copy_bidir_zero_ofd_pso.c][fiber_p106_copy_bidir_zero_ofd_pso.c]], =--mm pso --unwind 6=, zero pointer passing): *=VERIFICATION SUCCESSFUL (0/19 failed, RC=0, 0.16s)=* + *8/8 Red-Team mutants killed (=RC=10=)* including the pre-P106 post-publish =info[8]= race, missing PSO deque release/acquire fence, missing zombie clear, post-=frc=1= core-A clobber, skipped =slot2= unreg, constant-=entryId= ABA, missing Dekker =seq_fence=, and premature EOF dropping buffered bytes.
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=; distinct Mach-O UUID =F5B15F0B-6893-3A34-BD87-F934C5C24C76= vs pinned P105 =5CFF4F8F-9C52-33FB-9A56-AA76C4CC7CB3=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =fiber/test= (=p=1, 4, 8, 12=), =oneshot-stack= (=p=1, 4, 8, 12=, incl. =14am–14an=), =effect/test= (=p=1, 4, 8, 12=), =srfi/226/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=4, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (Standalone =~~lib= UUID-Isolated Benchmarks, =F5B15F0B= vs pinned P105 =5CFF4F8F= & Rust Tokio)*:
+  - *Deterministic =p1= Allocation Reductions*:
+    - =steady_copy_pipe_bp_1mb=: =1,107.4 -> 1,093.3 B/op= (*=-14.1 B/op [-1.27%]=*, =0 GCs=).
+    - =steady_bidir_tcp_bp_1mb=: =800.7 -> 795.8 B/op= (*=-4.9 B/op [-0.61%]=*, =0 GCs=).
+    - *Compiled SRFI-226 Probes*: =prompt_push_pop=, =prompt_nested=, =mark_read_in_prompt=, =mark_push_read_pop= all *=0.0 B/op, 0 GCs=*.
+  - *Focused N=7 Interleaved ABBA (=p12=, under concurrent external host load ~12–14)*: =ht_async_bidir_copy= *=679.0 -> 684.2 MB/s (+0.77%)=* (reaching =838.9 MB/s= in H2H), =ht_async_buf_lines= *=+7.14%=*, =ht_async_udp_echo= *=+10.03%=*, =ht_slo_tcp_rpc_100k= *=97,975 -> 98,947 ops/s (+0.99%)=* with =p99 17,988 -> 6,764 us (-62.40%)=.
+  - *N=3 Rust Tokio H2H (18 matched workloads, w=12)*: *=GEOMEAN = 1.3423x (+34.23%)=*, *11/18 wins* (=ht_abort_cancel_sleep= 11.52x, =ht_spawn_blocking_4k= 4.17x, =ht_generator_stream= 2.59x, =ht_async_tcp_fanout_128= 1.71x, =ht_fiber_fanout_100k= 1.69x, =ht_select_4ch_fanin= 1.45x, =ht_async_udp_echo= 1.38x, =ht_async_dns_resolve= 1.37x, =ht_async_unix_echo= 1.09x, =ht_async_tcp_select_mux= 1.08x, =ht_async_tcp_echo= 1.08x).
+- *Gate G7 (Linear Git History & CI)*:
+  - =tao3k/gambit@modern-c= pushed linearly (=5a7357baf8a7a3a94316d7c529989959512c7a83=, =PARENTS=1=, =REMOTE_MATCH=1=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=); P105 =Gambit SMP= CI confirmed 100% green (=49121489624=, 9/9 jobs) and =Multicore Formal & Weak-Memory Verification= green (=49121585465=).
