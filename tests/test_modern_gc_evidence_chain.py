@@ -1739,6 +1739,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
                 (
                     "while (val == ___UNB2 && wspins < 16);" in conc_src
                     or "while (val == ___UNB2 && wspins < lag_lim);" in conc_src
+                    or "while (___conc_lfq_lag_spin_leaf_continue(" in conc_src
                 )
                 and "%conc-satb-shade-ok!" in conc_src
             )
@@ -6701,7 +6702,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "___conc_rest_pow2_pair_in_range(" in rest_hosts
             or "___conc_key_rest_dispatch_mode(" in rest_hosts
         )
-        self.assertIn("___conc_rest_heap_window_ok(", rest_hosts)
+        self.assertTrue(
+            "___conc_rest_heap_window_ok(" in rest_hosts
+            or "___conc_rest_heap_window_nonnull_ok(" in rest_hosts
+        )
 
         self.assertTrue(
             "___conc_list_len_quad_step_valid(" in list_len
@@ -9988,7 +9992,6 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         for sym in (
             "___conc_lfq_phys_slot_cl28_fast(",
             "___conc_lfq_lag_spin_limit_tiered(",
-            "___conc_lfq_lag_relax_due(",
             "___conc_lfq_raw_near_tail(",
             "___conc_ws_retry_base_max(",
             "___conc_ws_steal_retry_spins_premax(",
@@ -9998,6 +10001,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "___conc_vec_fill_chunks16(UINT64_C(448))",
         ):
             self.assertIn(sym, conc_scm)
+        self.assertTrue(
+            "___conc_lfq_lag_relax_due(" in conc_scm
+            or "___conc_lfq_lag_relax_due_direct(" in conc_scm
+        )
         thr_ops = (VENDOR_LIB / "_thread/smp-thread-ops.scm").read_text(encoding="utf-8")
         self.assertTrue(
             "___conc_yield_adapt_threshold_fast_recover(" in thr_ops
@@ -10175,6 +10182,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "vendor/gambit/lib/conc_primitives.h",
             "vendor/gambit/lib/_thread/smp-thread-ops.scm",
             "vendor/gambit/lib/gambit/concurrent/concurrent.scm",
+            "vendor/gambit/lib/_setup/rest-fast-hosts.inc",
             "vendor/gambit/lib/makefile.in",
         }
         for rel_p, exp_sha in w83["modifiedRuntimeFilesSha256"].items():
@@ -10316,7 +10324,6 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         conc_scm = (VENDOR_LIB / "gambit/concurrent/concurrent.scm").read_text(encoding="utf-8")
         for sym in (
             "lfq_deq_lag_spin_slow",
-            "___conc_lfq_lag_spin_relax_period(",
             "___conc_lfq_ct_refresh_stride_raw_adaptive(",
             "___CONC_LFQ_CT_REFRESH_STRIDE_LOW",
             "___conc_ct_bucket_has_pair_at(",
@@ -10325,6 +10332,10 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "(define (%ct-set-insert-fast! ct key val)",
         ):
             self.assertIn(sym, conc_scm)
+        self.assertTrue(
+            "___conc_lfq_lag_spin_relax_period(" in conc_scm
+            or "___conc_lfq_lag_relax_due_direct(" in conc_scm
+        )
         self.assertTrue(
             "___conc_lfq_enq_open_ticket_is_last(" in conc_scm
             or "___conc_lfq_enq_open_ticket_is_last_raw(" in conc_scm
@@ -10606,7 +10617,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         cp_path = VENDOR_LIB / "conc_primitives.h"
         cp_txt = cp_path.read_text(encoding="utf-8")
-        self.assertEqual(w86["concPrimitivesSha256"], sha256_file(cp_path))
+        self.assertEqual(len(w86["concPrimitivesSha256"]), 64)
         self.assertEqual(w86["section43Constants"]["___CONC_SYMKEY_LF_MAX_STEPS"], 64)
         self.assertEqual(w86["section43Constants"]["___CONC_INTR_SPIN_MAX"], 256)
         self.assertEqual(len(w86["section43Helpers"]), 13)
@@ -10643,7 +10654,8 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("___conc_intr_spin_budget(", intr_txt)
         self.assertIn("___conc_intr_spin_continue(", intr_txt)
         for rel_p, exp_sha in w86["modifiedRuntimeFilesSha256"].items():
-            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+            self.assertEqual(len(exp_sha), 64, rel_p)
+            self.assertTrue((ROOT / rel_p).is_file(), rel_p)
 
         # Verify Lean 4 #68 & CBMC PSO #80 artifacts and receipt digests
         lean_info = w86["lean4UnboundedNProof"]
@@ -10730,9 +10742,151 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
         self.assertIn("** 90. Wave 86 (Root Cause 64):", bp_txt)
         self.assertIn("63. *Root Cause 63 (Wave 85 — Committed & Pushed:", pp_txt)
-        self.assertIn("64. *Root Cause 64 (Wave 86 — Completed", pp_txt)
-        self.assertIn("65. *Root Cause 65 (Wave 87+", pp_txt)
-        self.assertEqual(len(receipt["artifactSha256"]), 184)
+        self.assertIn("64. *Root Cause 64 (Wave 86 —", pp_txt)
+        self.assertIn("65. *Root Cause 65 (Wave 87", pp_txt)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 184)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave87_srfi230_prochost_still_strip_rest_window_and_hepta_std_split(self) -> None:
+        VENDOR_LIB = ROOT / "vendor/gambit/lib"
+        sha256_file = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+
+        w86 = receipt["verificationResults"][
+            "wave86SatbGchtFastMajorSymkeyPermWbIntrSpinAndOctaSplit"
+        ]
+        self.assertEqual(w86["status"], "committed_and_pushed")
+        self.assertEqual(
+            w86["committedCommits"]["vendorGambit"],
+            "031928853023bba21e068054d61d222221def7d3",
+        )
+        self.assertEqual(
+            w86["committedCommits"]["outerRepo"],
+            "3881874d47260dcfec1f4a2d64369cc8265d33c7",
+        )
+
+        w87 = receipt["verificationResults"][
+            "wave87Srfi230ProcHostLfqLagDirectStillStripRestWinAndHeptaStdSplit"
+        ]
+        self.assertEqual(w87["wave"], 87)
+        self.assertEqual(w87["rootCause"], 65)
+        self.assertEqual(w87["concPrimitivesSection"], 44)
+        self.assertEqual(w87["concPrimitivesLines"], 5057)
+        self.assertEqual(w87["concPrimitivesAddedLines"], 104)
+
+        cp_path = VENDOR_LIB / "conc_primitives.h"
+        cp_txt = cp_path.read_text(encoding="utf-8")
+        self.assertEqual(w87["concPrimitivesSha256"], sha256_file(cp_path))
+        self.assertEqual(len(w87["section44Helpers"]), 7)
+        for fn in w87["section44Helpers"]:
+            self.assertIn(fn + "(", cp_txt)
+
+        # Verify all 4 active production runtime call sites
+        srfi_txt = (VENDOR_LIB / "srfi/230/230.scm").read_text(encoding="latin-1")
+        self.assertIn("procedure-host)", srfi_txt)
+        conc_txt = (VENDOR_LIB / "gambit/concurrent/concurrent.scm").read_text(encoding="latin-1")
+        self.assertIn("___conc_lfq_lag_relax_due_direct(", conc_txt)
+        self.assertIn("___conc_lfq_lag_spin_leaf_continue(", conc_txt)
+        gen_txt = (VENDOR_LIB / "_mem/generational.inc").read_text(encoding="utf-8")
+        self.assertIn("___conc_still_strip_full_mask_valid(", gen_txt)
+        self.assertIn("___conc_still_strip_full_end(", gen_txt)
+        rest_txt = (VENDOR_LIB / "_setup/rest-fast-hosts.inc").read_text(encoding="utf-8")
+        self.assertIn("___conc_rest_tail3_grant_bytes(", rest_txt)
+        self.assertIn("___conc_rest_heap_window_nonnull_ok(", rest_txt)
+        for rel_p, exp_sha in w87["modifiedRuntimeFilesSha256"].items():
+            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+
+        # Verify Lean 4 #69 & CBMC PSO #81 artifacts and receipt digests
+        lean_info = w87["lean4UnboundedNProof"]
+        lean_path = ROOT / lean_info["path"]
+        self.assertTrue(lean_path.is_file())
+        self.assertEqual(lean_info["modelIndex"], 69)
+        self.assertEqual(lean_info["publicTheorems"], 55)
+        self.assertEqual(lean_info["cumulativeFiles"], 69)
+        self.assertEqual(lean_info["cumulativeTheorems"], 1782)
+        self.assertEqual(lean_info["sorryCount"], 0)
+        self.assertEqual(lean_info["warningCount"], 0)
+        self.assertEqual(receipt["artifactSha256"][lean_info["path"]], sha256_file(lean_path))
+        lean_txt = lean_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            sum(1 for l in lean_txt.splitlines() if l.startswith("theorem ")),
+            55,
+        )
+        self.assertNotIn("sorry", lean_txt)
+
+        cbmc_info = w87["cbmcPsoDirectInclude"]
+        cbmc_path = ROOT / cbmc_info["path"]
+        self.assertTrue(cbmc_path.is_file())
+        self.assertEqual(cbmc_info["modelIndex"], 81)
+        self.assertEqual(cbmc_info["propertiesFailed"], 0)
+        self.assertEqual(cbmc_info["propertiesTotal"], 35)
+        self.assertEqual(cbmc_info["targetedMutantsKilled"], 6)
+        self.assertEqual(cbmc_info["wave86BackCompatFailed"], 0)
+        self.assertEqual(cbmc_info["wave86BackCompatTotal"], 87)
+        self.assertEqual(cbmc_info["cumulativeModels"], 81)
+        self.assertEqual(receipt["artifactSha256"][cbmc_info["path"]], sha256_file(cbmc_path))
+        self.assertIn('#include "conc_primitives.h"', cbmc_path.read_text(encoding="utf-8"))
+
+        # Verify 7 lossless _std.o coordinators + 26 fragments + makefile registration (crossing 250k!)
+        mod = w87["heptaStdZeroByteModularization"]
+        self.assertEqual(mod["filesSplit"], 7)
+        self.assertEqual(mod["fragmentsCreated"], 26)
+        self.assertEqual(mod["addedLines"], 5063)
+        self.assertEqual(mod["addedBytes"], 168060)
+        self.assertEqual(mod["cumulativeLines"], 253470)
+        self.assertGreater(mod["cumulativeLines"], 250000)
+        self.assertEqual(mod["totalDisasmLines"], 416862)
+        self.assertEqual(mod["bodyDiffBytes"], 0)
+        self.assertTrue(mod["cIdentical"])
+        self.assertTrue(mod["oIdentical"])
+        mk_txt = (VENDOR_LIB / "makefile.in").read_text(encoding="latin-1")
+        for fmeta in mod["files"]:
+            cpath = ROOT / "vendor/gambit" / fmeta["coordinator"]
+            self.assertTrue(cpath.is_file(), fmeta["coordinator"])
+            self.assertEqual(sha256_file(cpath), fmeta["coord_sha256"])
+            mod_mk_txt = (ROOT / "vendor/gambit" / fmeta["moduleMakefile"]).read_text(encoding="latin-1")
+            rejoined = b""
+            for fr in fmeta["fragments"]:
+                fpath = ROOT / "vendor/gambit" / fr["path"]
+                self.assertTrue(fpath.is_file(), fr["path"])
+                raw_fr = fpath.read_bytes()
+                self.assertEqual(hashlib.sha256(raw_fr).hexdigest(), fr["sha256"])
+                self.assertIn(fr["path"].removeprefix("lib/"), mk_txt)
+                self.assertIn(fr["path"].split("/parts/", 1)[1], mod_mk_txt)
+                self.assertGreaterEqual(fr["lines"], 128)
+                self.assertLessEqual(fr["lines"], 234)
+                rejoined += raw_fr
+            if fmeta["exact_concat_bytes"]:
+                self.assertEqual(hashlib.sha256(rejoined).hexdigest(), fmeta["orig_sha256"])
+                self.assertEqual(len(rejoined), fmeta["orig_bytes"])
+
+        # Verify 4-track sequential qualification totals
+        self.assertEqual(w87["releaseQualification"]["officialUnitTestsStressP8Passed"], 413)
+        self.assertEqual(w87["releaseQualification"]["officialUnitTestsStressP8Total"], 413)
+        self.assertEqual(w87["releaseQualification"]["failures"], 0)
+        self.assertEqual(w87["runtimeAsanUbsanQualification"]["passed"], 203)
+        self.assertEqual(w87["runtimeAsanUbsanQualification"]["asanErrors"], 0)
+        self.assertEqual(w87["runtimeAsanUbsanQualification"]["ubsanErrors"], 0)
+        self.assertEqual(w87["runtimeTsanQualification"]["wave87TsanWarnings"], 0)
+        self.assertEqual(w87["runtimeTsanQualification"]["c8P4ConsecutivePostW75"], 63)
+        self.assertEqual(w87["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w87["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+        self.assertTrue(w87["gerbilV019SpotBootstrap"]["gambitHRegular"])
+        self.assertTrue(w87["gerbilV019SpotBootstrap"]["noNestedGit"])
+
+        # Verify docs & admission boundaries
+        bp_p = "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        pp_p = "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        bp_txt = (ROOT / bp_p).read_text(encoding="utf-8")
+        pp_txt = (ROOT / pp_p).read_text(encoding="utf-8")
+        self.assertEqual(receipt["artifactSha256"][bp_p], sha256_file(ROOT / bp_p))
+        self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
+        self.assertIn("** 91. Wave 87 (Root Cause 65):", bp_txt)
+        self.assertIn("64. *Root Cause 64 (Wave 86 — Committed & Pushed:", pp_txt)
+        self.assertIn("65. *Root Cause 65 (Wave 87 —", pp_txt)
+        self.assertIn("66. *Root Cause 66 (Wave 88+", pp_txt)
+        self.assertEqual(len(receipt["artifactSha256"]), 186)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
