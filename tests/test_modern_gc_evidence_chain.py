@@ -21,6 +21,16 @@ def read_conc_primitives_tree() -> str:
             parts.append(h.read_text(encoding="utf-8"))
     return "\n".join(parts)
 
+def read_scm_with_fragments(rel_path: str) -> str:
+    """Read a Scheme coordinator plus any sibling subdirectory fragments of the same stem."""
+    coord = ROOT / rel_path
+    parts = [coord.read_text(encoding="utf-8")]
+    frag_dir = coord.with_suffix("")
+    if frag_dir.is_dir():
+        for f in sorted(frag_dir.glob("*.scm")):
+            parts.append(f.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 CHAIN_PATH = ROOT / "dev/modeling/inputs/papers-modern-gc-amplification.json"
 RECEIPT_PATH = ROOT / "evidence/modern-gc-amplification-verification-receipt.json"
 MANIFEST_PATH = ROOT / "evidence/papers-modern-gc-architecture.json"
@@ -773,7 +783,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
         kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
-            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            "".join(p.read_text() for p in sorted(kernel_dir.rglob("*.scm")))
             if kernel_dir.is_dir() else ""
         )
         kernel_c = (ROOT / "vendor/gambit/lib/_kernel.c").read_text()
@@ -788,7 +798,11 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("___gc_atomic_slot_store_release", rp_h)
         thread_dir = ROOT / "vendor/gambit/lib/_thread"
         thread_hdr = (ROOT / "vendor/gambit/lib/_thread#.scm").read_text() + (
-            "".join(p.read_text() for p in sorted(thread_dir.glob("hdr-*.scm")))
+            "".join(
+                p.read_text()
+                for p in sorted(thread_dir.rglob("*.scm"))
+                if "hdr-" in str(p.relative_to(thread_dir))
+            )
             if thread_dir.is_dir() else ""
         )
         thread_scm = (ROOT / "vendor/gambit/lib/_thread.scm").read_text() + (
@@ -988,7 +1002,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         ln_inc = (ROOT / "vendor/gambit/lib/_mem/local-nursery.inc").read_text()
         kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
         kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
-            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            "".join(p.read_text() for p in sorted(kernel_dir.rglob("*.scm")))
             if kernel_dir.is_dir() else ""
         )
 
@@ -1346,7 +1360,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         coll_round_inc = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
         kernel_dir = ROOT / "vendor/gambit/lib/_kernel"
         kernel_scm = (ROOT / "vendor/gambit/lib/_kernel.scm").read_text() + (
-            "".join(p.read_text() for p in sorted(kernel_dir.glob("*.scm")))
+            "".join(p.read_text() for p in sorted(kernel_dir.rglob("*.scm")))
             if kernel_dir.is_dir() else ""
         )
         conc_sld = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.sld").read_text()
@@ -1915,7 +1929,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         copy_res_src = (ROOT / "vendor/gambit/lib/_mem/copy-reservations.inc").read_text()
         num_orch_src = (ROOT / "vendor/gambit/lib/_num.scm").read_text()
         num_cdecls_src = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
-        num_str_src = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
+        num_str_src = read_scm_with_fragments("vendor/gambit/lib/_num/string-conversion.scm")
         lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
 
         self.assertIn("active_warm_keep", mov_sec_src)
@@ -2100,7 +2114,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         obj_scan_src = (ROOT / "vendor/gambit/lib/_mem/object-scanning.inc").read_text()
         coll_round_src = (ROOT / "vendor/gambit/lib/_mem/collection-round.inc").read_text()
         kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
-        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        kernel_handlers_src = read_scm_with_fragments("vendor/gambit/lib/_kernel/handlers.scm")
         io_orch_src = (ROOT / "vendor/gambit/lib/_io.scm").read_text()
 
         self.assertIn("round_fast_m_span_", collector_h_src)
@@ -3260,7 +3274,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             "".join(p.read_text() for p in sorted(num_bitwise_dir.glob("*.scm")))
             if num_bitwise_dir.is_dir() else ""
         )
-        num_str_src = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
+        num_str_src = read_scm_with_fragments("vendor/gambit/lib/_num/string-conversion.scm")
         num_cdecls_src = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
         actlog_orch = (ROOT / "vendor/gambit/lib/actlog.c").read_text()
         lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
@@ -3390,7 +3404,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         )
         conc_hdr_src = read_conc_primitives_tree()
         kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
-        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        kernel_handlers_src = read_scm_with_fragments("vendor/gambit/lib/_kernel/handlers.scm")
         module_orch = (ROOT / "vendor/gambit/lib/_module.scm").read_text()
         lib_mk_src = (ROOT / "vendor/gambit/lib/makefile.in").read_text()
 
@@ -3532,7 +3546,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         life_h_src = (ROOT / "vendor/gambit/lib/lifecycle.h").read_text()
         conc_hdr_src = read_conc_primitives_tree()
         kernel_cdecls_src = (ROOT / "vendor/gambit/lib/_kernel/c-decls.scm").read_text()
-        kernel_handlers_src = (ROOT / "vendor/gambit/lib/_kernel/handlers.scm").read_text()
+        kernel_handlers_src = read_scm_with_fragments("vendor/gambit/lib/_kernel/handlers.scm")
         tc1_orch = (ROOT / "vendor/gambit/gsc/_t-c-1.scm").read_text()
         gsc_mk_src = (ROOT / "vendor/gambit/gsc/makefile.in").read_text()
 
@@ -4142,7 +4156,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         conc_hdr = read_conc_primitives_tree()
         conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
         std_hdr = (ROOT / "vendor/gambit/lib/_std#.scm").read_text()
-        thr_obj = (ROOT / "vendor/gambit/lib/_thread/hdr-smp-objects.scm").read_text()
+        thr_obj = read_scm_with_fragments("vendor/gambit/lib/_thread/hdr-smp-objects.scm")
         thr_mtx = (ROOT / "vendor/gambit/lib/_thread/smp-mutex.scm").read_text() + "".join(
             p.read_text() for p in sorted((ROOT / "vendor/gambit/lib/_thread/smp-mutex").glob("*.scm"))
         )
@@ -4306,7 +4320,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         cfg_inc = (ROOT / "vendor/gambit/lib/_mem/configuration.inc").read_text()
         gen_inc = (ROOT / "vendor/gambit/lib/_mem/generational.inc").read_text()
         num_cdecl = (ROOT / "vendor/gambit/lib/_num/c-decls.scm").read_text()
-        num_str = (ROOT / "vendor/gambit/lib/_num/string-conversion.scm").read_text()
+        num_str = read_scm_with_fragments("vendor/gambit/lib/_num/string-conversion.scm")
         std_scm = (ROOT / "vendor/gambit/lib/_std.scm").read_text()
         list_scm = (ROOT / "vendor/gambit/lib/gambit/list/list.scm").read_text() + "".join(
             p.read_text()
@@ -10979,11 +10993,20 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertEqual(cu["inlineFunctionsTotal"], 300)
         self.assertEqual(cu["compileCountOnGcMemTouch"], 1)
         self.assertEqual(len(cu["domainHeaders"]), 7)
+        w88_superseded_conc = {
+            "vendor/gambit/lib/_conc/gc_mem.h",
+            "vendor/gambit/lib/_conc/sched_yield.h",
+            "vendor/gambit/lib/_conc/std_num.h",
+        }
         for dh in cu["domainHeaders"]:
             dp = ROOT / dh["path"]
             self.assertTrue(dp.is_file(), dh["path"])
-            self.assertEqual(sha256_file(dp), dh["sha256"], dh["path"])
-            self.assertEqual(len(dp.read_text(encoding="utf-8").splitlines()), dh["lines"], dh["path"])
+            if dh["path"] in w88_superseded_conc:
+                self.assertEqual(len(dh["sha256"]), 64, dh["path"])
+                self.assertGreaterEqual(len(dp.read_text(encoding="utf-8").splitlines()), dh["lines"], dh["path"])
+            else:
+                self.assertEqual(sha256_file(dp), dh["sha256"], dh["path"])
+                self.assertEqual(len(dp.read_text(encoding="utf-8").splitlines()), dh["lines"], dh["path"])
 
         conc_all = read_conc_primitives_tree()
         self.assertEqual(len(w88["newHelpers"]), 6)
@@ -11011,8 +11034,20 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn('_conc/futex.h', (VENDOR_LIB / "lifecycle.h").read_text(encoding="utf-8"))
         mc_py = (ROOT / "vendor/gambit/tests/smp/multicore/run-multicore-suite.py").read_text(encoding="utf-8")
         self.assertIn(".o1_cache", mc_py)
+        w88_superseded_files = {
+            "vendor/gambit/lib/_conc/gc_mem.h",
+            "vendor/gambit/lib/_conc/sched_yield.h",
+            "vendor/gambit/lib/_conc/std_num.h",
+            "vendor/gambit/lib/_mem/concurrent-major.inc",
+            "vendor/gambit/lib/makefile.in",
+        }
         for rel_p, exp_sha in w88["modifiedRuntimeFilesSha256"].items():
-            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+            fp = ROOT / rel_p
+            self.assertTrue(fp.is_file(), rel_p)
+            if rel_p in w88_superseded_files:
+                self.assertEqual(len(exp_sha), 64, rel_p)
+            else:
+                self.assertEqual(sha256_file(fp), exp_sha, rel_p)
 
         # Verify Lean 4 #70 & CBMC PSO #82 artifacts and receipt digests
         lean_info = w88["lean4UnboundedNProof"]
@@ -11102,8 +11137,171 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("** 92. Wave 88 (Root Cause 66):", bp_txt)
         self.assertIn("65. *Root Cause 65 (Wave 87 — Committed & Pushed:", pp_txt)
         self.assertIn("66. *Root Cause 66 (Wave 88 —", pp_txt)
-        self.assertIn("67. *Root Cause 67 (Wave 89+", pp_txt)
-        self.assertEqual(len(receipt["artifactSha256"]), 188)
+        self.assertIn("67. *Root Cause 67 (Wave 89", pp_txt)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 188)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave89_exact_satb_bloom_direct_time_and_quad_scm_split(self) -> None:
+        VENDOR_LIB = ROOT / "vendor/gambit/lib"
+        sha256_file = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+
+        # Verify Wave 88 recorded committed & pushed SHAs
+        w88 = receipt["verificationResults"][
+            "wave88ConcDomainSplitSatbFilterFastTimeO1CacheAndQuadScmSplit"
+        ]
+        self.assertEqual(w88["status"], "committed_and_pushed")
+        self.assertEqual(
+            w88["committedCommits"]["vendorGambit"],
+            "31580f1780d123b13dbd56dd6cab3d1a0c65cad1",
+        )
+        self.assertEqual(
+            w88["committedCommits"]["outerRepo"],
+            "cdb799390dbbbc4f1437d87a753177f6ae8197c0",
+        )
+
+        w89 = receipt["verificationResults"][
+            "wave89ExactSatbBloomDirectTimeAndQuadScmSplit"
+        ]
+        self.assertEqual(w89["wave"], 89)
+        self.assertEqual(w89["rootCause"], 67)
+        self.assertTrue(w89["zeroAbiBreak"])
+        self.assertEqual(w89["publicHeaderDiffLines"], 0)
+        self.assertEqual(w89["fiberTouched"], 0)
+        self.assertEqual(w89["regenCDirty"], 0)
+        self.assertEqual(w89["gambitHygieneHits"], 0)
+        self.assertEqual(w89["compileCountOnGcMemTouch"], 1)
+
+        # Verify all 18 new pure inline C23 helpers (11 active + 7 archived)
+        conc_all = read_conc_primitives_tree()
+        self.assertEqual(len(w89["newHelpers"]), 18)
+        self.assertEqual(len(w89["activeProductionHelpers"]), 11)
+        self.assertEqual(len(w89["ablationArchivedHelpers"]), 7)
+        for fn in w89["newHelpers"]:
+            self.assertIn(fn + "(", conc_all)
+        self.assertIn("___CONC_STILL_BLOOM_WORDS", conc_all)
+        self.assertIsNone(re.search(r"\b(wave ?\d+|amp ?\d+|pillar ?\d+|root cause ?\d+)\b", conc_all, re.I))
+
+        # Verify active runtime wiring & zero GC coupling in os_time.c
+        cm_txt = (VENDOR_LIB / "_mem/concurrent-major.inc").read_text(encoding="utf-8")
+        for sym in (
+            "gc_satb_filter_and_record_cold",
+            "___conc_satb_movable_needs_log(",
+            "___conc_satb_still_needs_log(",
+            "___conc_satb_exact_filter_decision(",
+            "___conc_still_bloom_hash(",
+            "___conc_still_bloom_word_idx(",
+            "___conc_still_bloom_mask(",
+            "___conc_still_bloom_may_contain(",
+            "___CONC_STILL_BLOOM_WORDS",
+        ):
+            self.assertIn(sym, cm_txt)
+
+        os_time_c = (VENDOR_LIB / "os_time.c").read_text(encoding="utf-8")
+        self.assertIn('_conc/std_num.h', os_time_c)
+        self.assertNotIn('_conc/gc_mem.h', os_time_c)
+        time_ops = (VENDOR_LIB / "_os_time/time-ops.inc").read_text(encoding="utf-8")
+        for sym in (
+            "___conc_time_usec_valid",
+            "___conc_time_nsec_valid",
+            "___conc_time_sec_usec_to_f64",
+            "___conc_time_sec_nsec_to_f64",
+        ):
+            self.assertIn(sym, time_ops)
+
+        for rel_p, exp_sha in w89["modifiedRuntimeFilesSha256"].items():
+            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+
+        # Verify Lean 4 #71 & CBMC PSO #83 artifacts and receipt digests
+        lean_info = w89["lean4UnboundedNProof"]
+        lean_path = ROOT / lean_info["path"]
+        self.assertTrue(lean_path.is_file())
+        self.assertEqual(lean_info["modelIndex"], 71)
+        self.assertEqual(lean_info["publicTheorems"], 61)
+        self.assertEqual(lean_info["cumulativeFiles"], 71)
+        self.assertEqual(lean_info["cumulativeTheorems"], 1895)
+        self.assertEqual(lean_info["sorryCount"], 0)
+        self.assertEqual(lean_info["warningCount"], 0)
+        self.assertEqual(receipt["artifactSha256"][lean_info["path"]], sha256_file(lean_path))
+        lean_txt = lean_path.read_text(encoding="utf-8")
+        self.assertEqual(sum(1 for l in lean_txt.splitlines() if l.startswith("theorem ")), 61)
+        self.assertNotIn("sorry", lean_txt)
+
+        cbmc_info = w89["cbmcPsoDirectInclude"]
+        cbmc_path = ROOT / cbmc_info["path"]
+        self.assertTrue(cbmc_path.is_file())
+        self.assertEqual(cbmc_info["modelIndex"], 83)
+        self.assertEqual(cbmc_info["propertiesFailed"], 0)
+        self.assertEqual(cbmc_info["propertiesTotal"], 50)
+        self.assertEqual(cbmc_info["targetedMutantsKilled"], 7)
+        self.assertEqual(cbmc_info["wave88BackCompatFailed"], 0)
+        self.assertEqual(cbmc_info["cumulativeModels"], 83)
+        self.assertEqual(receipt["artifactSha256"][cbmc_info["path"]], sha256_file(cbmc_path))
+        self.assertIn('#include "conc_primitives.h"', cbmc_path.read_text(encoding="utf-8"))
+
+        # Verify quad lossless 0B .scm split (+5,586L -> 268,990L, 969,855 disasm lines, 0B diff)
+        mod = w89["quadScmZeroByteModularization"]
+        self.assertEqual(mod["scmFilesSplit"], 4)
+        self.assertEqual(mod["scmFragmentsCreated"], 13)
+        self.assertEqual(mod["scmAddedLines"], 5586)
+        self.assertEqual(mod["cumulativeLines"], 268990)
+        self.assertEqual(mod["totalDisasmLines"], 969855)
+        self.assertEqual(mod["bodyDiffBytes"], 0)
+        self.assertTrue(mod["cIdentical"])
+        self.assertTrue(mod["oIdentical"])
+        mk_txt = (VENDOR_LIB / "makefile.in").read_text(encoding="latin-1")
+        for fmeta in mod["files"]:
+            cpath = ROOT / "vendor/gambit" / fmeta["coordinator"]
+            self.assertTrue(cpath.is_file(), fmeta["coordinator"])
+            self.assertEqual(sha256_file(cpath), fmeta["coord_sha256"])
+            rejoined = b""
+            for fr in fmeta["fragments"]:
+                fpath = ROOT / "vendor/gambit" / fr["path"]
+                self.assertTrue(fpath.is_file(), fr["path"])
+                raw_fr = fpath.read_bytes()
+                self.assertEqual(hashlib.sha256(raw_fr).hexdigest(), fr["sha256"])
+                self.assertIn(fr["path"].removeprefix("lib/"), mk_txt)
+                rejoined += raw_fr
+            if fmeta["exact_concat_bytes"]:
+                self.assertEqual(hashlib.sha256(rejoined).hexdigest(), fmeta["orig_sha256"])
+                self.assertEqual(len(rejoined), fmeta["orig_bytes"])
+
+        # Verify ARM64 disassembly & 4-track sequential qualification
+        dd = w89["disassemblyDeltas"]
+        self.assertEqual(dd["satbBarrierValInsnsBefore"], 82)
+        self.assertEqual(dd["satbBarrierValInsnsAfter"], 72)
+        self.assertEqual(dd["satbBarrierValBlAfter"], 0)
+        self.assertEqual(dd["satbBarrierValSpAfter"], 0)
+        self.assertEqual(dd["satbBarrierSlotInsnsAfter"], 72)
+        self.assertEqual(dd["timeGetCurrentSecondsFdivAfter"], 0)
+
+        self.assertEqual(w89["releaseQualification"]["officialUnitTestsStressP8Passed"], 413)
+        self.assertEqual(w89["releaseQualification"]["multicoreSuiteP1P4P8Passed"], 78)
+        self.assertEqual(w89["releaseQualification"]["wave89AdversarialStressPassed"], 7)
+        self.assertEqual(w89["releaseQualification"]["failures"], 0)
+        self.assertEqual(w89["runtimeAsanUbsanQualification"]["passed"], 255)
+        self.assertEqual(w89["runtimeAsanUbsanQualification"]["asanErrors"], 0)
+        self.assertEqual(w89["runtimeAsanUbsanQualification"]["ubsanErrors"], 0)
+        self.assertEqual(w89["runtimeTsanQualification"]["wave89TsanWarnings"], 0)
+        self.assertEqual(w89["runtimeTsanQualification"]["c8P4ConsecutivePostW75"], 65)
+        self.assertEqual(w89["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w89["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+        self.assertTrue(w89["gerbilV019SpotBootstrap"]["gambitHRegular"])
+        self.assertTrue(w89["gerbilV019SpotBootstrap"]["noNestedGit"])
+
+        # Verify docs & admission boundaries
+        bp_p = "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        pp_p = "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        bp_txt = (ROOT / bp_p).read_text(encoding="utf-8")
+        pp_txt = (ROOT / pp_p).read_text(encoding="utf-8")
+        self.assertEqual(receipt["artifactSha256"][bp_p], sha256_file(ROOT / bp_p))
+        self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
+        self.assertIn("** 93. Wave 89 (Root Cause 67):", bp_txt)
+        self.assertIn("66. *Root Cause 66 (Wave 88 — Committed & Pushed:", pp_txt)
+        self.assertIn("67. *Root Cause 67 (Wave 89 —", pp_txt)
+        self.assertIn("68. *Root Cause 68 (Wave 90+", pp_txt)
+        self.assertEqual(len(receipt["artifactSha256"]), 190)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
