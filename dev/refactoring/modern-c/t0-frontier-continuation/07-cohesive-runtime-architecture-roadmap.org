@@ -5075,3 +5075,45 @@ Following Program P105's =fiber.c= frame audit, the #1 remaining out-of-line con
   - *N=3 Rust Tokio H2H (18 matched workloads, w=12)*: *=GEOMEAN = 1.3423x (+34.23%)=*, *11/18 wins* (=ht_abort_cancel_sleep= 11.52x, =ht_spawn_blocking_4k= 4.17x, =ht_generator_stream= 2.59x, =ht_async_tcp_fanout_128= 1.71x, =ht_fiber_fanout_100k= 1.69x, =ht_select_4ch_fanin= 1.45x, =ht_async_udp_echo= 1.38x, =ht_async_dns_resolve= 1.37x, =ht_async_unix_echo= 1.09x, =ht_async_tcp_select_mux= 1.08x, =ht_async_tcp_echo= 1.08x).
 - *Gate G7 (Linear Git History & CI)*:
   - =tao3k/gambit@modern-c= pushed linearly (=5a7357baf8a7a3a94316d7c529989959512c7a83=, =PARENTS=1=, =REMOTE_MATCH=1=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=); P105 =Gambit SMP= CI confirmed 100% green (=49121489624=, 9/9 jobs) and =Multicore Formal & Weak-Memory Verification= green (=49121585465=).
+
+
+* Section 216 — Program P107 (Stage M155 / Phase C208): Zero-OFD State-Packed TCP4 Select (=t4ctx=) & Zero-Closure Scatter/Gather Stream Loops
+
+** Scope & Motivation
+
+Following Program P106's =fiber.c= frame audit (=1,600= total =___OFD=s across =281= procedures), the #1 remaining out-of-line continuation frame offender across the entire =lib/gambit/fiber= runtime was =%select-tcp4-fast!= (*=76 ___OFD= up to =29w = 240 B/park=*) paired with #2 =fiber-select-ops= (*=61 ___OFD= up to =20w=*, allocating two =call-with-values= closures and two mutable boxes on every 1..4-arm TCP select call), followed by the byte-stream and scatter/gather loops =%io-stream-write-all!= (*=25 ___OFD, 23w=*), =%io-stream-writev!= (*=21 ___OFD, 20w=*, allocating =call-with-values= closures per advance), =%io-stream-write!= (*=20 ___OFD, 19w=*), =%io-stream-read-exact!= (*=20 ___OFD, 19w=*), =%io-stream-read!= (*=9 ___OFD, 19w=*), and =%io-stream-readv!= (*=9 ___OFD, 16w=*).
+
+** Key Runtime & Library Changes (=tao3k/gambit@c250243bb0aecb5d5149557a2b9571a306da6838=)
+
+- *State-Packed 15-Slot TCP4 Select Descriptor (=select.scm=, =784= lines; =io/tcp.scm=, =573= lines; =_internal-core#.scm=; =_internal-io#.scm=)*:
+  - Replaced separate =io-gens= and =park-args= heap vectors with a single 15-slot =t4ctx= descriptor (=ior pvec k s0..s3 biased? start g0..g3 entry ops=) allocated lazily only when the first immediate non-blocking poll returns =EAGAIN=.
+  - Shared =fiber_io_sel_tcp4_poll_impl= in C across =%io-select-tcp4-poll-c!= and the new 3-arg =%io-select-tcp4-poll-ctx-c! (t4ctx rx-buf rstart)=, writing fresh =r_gen= fixnums directly into =t4ctx[9..12]= (zero Scheme =peer-buf= copies, zero GC write barriers).
+  - Replaced 8-arg =%io-sel-reg-tcp4-c!= and 7-arg =%io-sel-unreg-tcp4-c!= (plus dead Scheme rollback helpers =%select-tcp4-unreg!= / =%select-tcp4-unreg-prefix!=) with 1-arg =%io-sel-reg-tcp4-ctx-c! (t4ctx)= and =%io-sel-unreg-tcp4-ctx-c! (t4ctx)=.
+  - Enforced strict pre-publish linearizability in =%select-tcp4-park-on-sched!=: =t4ctx[13] = entry= and =(set-cdr! entry fk)= are written strictly *before* =%io-sel-reg-tcp4-ctx-c!= executes =est: 0 -> 1= =SEQ_CST= CAS; =ior= is loaded before registration so the parking core performs zero reads/writes on =t4ctx= after =rc == 1=; =t4ctx[13]= is cleared to =#f= with SATB write-barrier protection on wakeup and every rollback/fallback branch (zero zombie retention + fresh =(est . fk)= anti-ABA per round).
+  - Made =fiber-select-ops= direct tail-call =%select-tcp4-fast!= (zero =call-with-values= closures or mutable boxes) and isolated duplicate/fallback paths into =%select-tcp4-slow-loop!= and generic select into =%select-ops-generic!=, shrinking =%select-tcp4-park-loop!= to *=0 ___OFD= (max =8w= IFD)*, =fiber-select-ops= from *=61 -> 4 OFD=*, and =%select-tcp4-park-on-sched!= from *=6 -> 3 OFD=*.
+- *Zero-OFD Zero-Start TCP & Byte-Stream / Scatter-Gather Loops (=io/tcp.scm=, =573= lines; =io/stream.scm=, =959= lines)*:
+  - Extracted cold slow-fallback/error exits =%ftcp-read-exact-0-slow!= and =%ftcp-write-all-0-slow!=, shrinking =%ftcp-read-exact-0-notimeout!= to *=0 ___OFD= (max =8w= IFD)*.
+  - Split cold timed loops and slow fallback exits across =%io-stream-{read,write,read-exact,write-all}!= (=25 -> 3=, =20 -> 3=, =20 -> 3=, =9 -> 3 OFD= on entry dispatchers).
+  - Replaced =call-with-values= in no-timeout =%io-stream-readv!= and =%io-stream-writev!= with zero-allocation inline =iov= cursor advance fast loops plus lazily allocated =vctx= EAGAIN park loops =%io-stream-readv-notimeout!= (*=0 ___OFD, max 8w IFD=*) and =%io-stream-writev-notimeout!= (*=0 ___OFD, max 8w IFD=*) wired directly to 3-arg =%io-wait-fd-edge-fast!=.
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14ao= (4-lane 4-stream TCP =fiber-select-ops= exercising distinct =t4ctx= fast path + duplicate-arm slow fallback + mid-flight =(##gc)= + EOF close + SRFI-226 continuation marks) and =14ap= (4-lane heterogeneous 5-buffer TCP =fiber-tcp-readv!= / =fiber-tcp-writev!= incl. zero-length buffer skip, mixed no-timeout/timed calls, =(##gc)=, byte verification, and SRFI-226 marks).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP107Tcp4CtxStreamZeroOfdProof.lean][FiberP107Tcp4CtxStreamZeroOfdProof.lean]]): *=LEAN4_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=, =2.24s=; 10 Blue unbounded mathematical theorems + 4 Red-Team counterexample witnesses covering =t4ctx= pre-publish safety, anti-ABA round monotonicity, in-place rollback completeness, co-resident =slot[6]= preservation, zero-zombie unreg clear, Dekker no-lost-wakeup over unbounded epochs, fair rotation bijectivity, register-only frame bound, exact =iovAdvance= byte conservation over arbitrary lists, and zero-length element skip termination).
+  - *Quint* ([[file:models/quint/fiber_p107_tcp4_ctx_stream_zero_ofd.qnt][fiber_p107_tcp4_ctx_stream_zero_ofd.qnt]]): *8/8 Red-Blue tests (389ms)* + *Apalache SMT (=--max-steps=6=, unbounded =int=, 90s =killpg= hard timeout): =NoError= (8.74s)* + *20-way Rust MC: 100,000,000 transitions (=20 x 100,000 x 50=), =20/20 PASS=, 0 violations*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p107_tcp4_ctx_stream_zero_ofd_pso.c][fiber_p107_tcp4_ctx_stream_zero_ofd_pso.c]], =--mm pso=, zero =&=-pointer passing): *=VERIFICATION SUCCESSFUL (0/9 failed, RC=0, 0.41s)=* + *8/8 Red-Team mutants killed (=RC=10=)* covering post-publish =t4ctx[13]= write race, missing release/acquire fences, missing Dekker =seq_fence=, missing =slot[8]= rollback, co-resident =slot[6]= waiter drop, reused-entry ABA, and skipped unreg zombie clear.
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=; distinct Mach-O UUID =9E01A463-A302-30FF-A34B-DEC7E9EBFDF1= vs pinned P106 =F5B15F0B-6893-3A34-BD87-F934C5C24C76= (total =fiber.c= OFDs =1,600 -> 1,552=).
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS= in =80.06s=, =SRFI_DIRTY=0=)*:
+  - =fiber/test= (=p=1, 4, 8, 12=, 4,072 assertions each), =oneshot-stack= (=p=1, 4, 8, 12=, incl. =14ao–14ap=), =effect/test= (=p=1, 4, 8, 12=), =srfi/226/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=4, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (Standalone =~~lib= UUID-Isolated Benchmarks, =9E01A463= vs pinned P106 =F5B15F0B= & Rust Tokio)*:
+  - *Deterministic =p1= Allocation Reductions (load-invariant, 0 GCs)*:
+    - =steady_tcp4_select_mux=: =396.2 -> 360.8 B/op= (*=-35.4 B/op [-8.93%]=*, =0 GCs=).
+    - =steady_tcp_readv_writev=: =227.2 -> 131.4 B/op= (*=-95.8 B/op [-42.17%]=*, =0 GCs=).
+    - =steady_tcp_stream_16k=: =482.8 -> 440.0 B/op= (*=-42.8 B/op [-8.86%]=*, =0 GCs=).
+    - *Compiled SRFI-226 Probes*: =prompt_push_pop=, =prompt_nested=, =mark_read_in_prompt=, =mark_push_read_pop= all *=0.0 B/op, 0 GCs=*.
+  - *Focused N=7 Interleaved ABBA (=p12=, under concurrent external host load ~24–26)*: =ht_async_tcp_select_mux= *=209,397 -> 217,067 ops/s (+3.66%)=* with =p99 3,160 -> 2,628 us (-16.84%)= (=0 GCs=), =ht_async_tcp_echo= *=107,442 -> 115,867 ops/s (+7.84%)=* with =p99 936 -> 670 us (-28.42%)=; =N=3= Rust Tokio H2H under heavy external load =24.45= recorded =6/18= wins (=ht_abort_cancel_sleep= 4.39x, =ht_spawn_blocking_4k= 2.23x, =ht_generator_stream= 1.30x, =ht_select_4ch_fanin= 1.26x, =ht_fiber_fanout_100k= 1.17x, =ht_async_tcp_echo= 1.15x).
+- *Gate G7 (Linear Git History & CI)*:
+  - =tao3k/gambit@modern-c= pushed linearly (=c250243bb0aecb5d5149557a2b9571a306da6838=, =PARENTS=1=, =REMOTE_MATCH=1=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=); P106 =Gambit SMP= CI confirmed 100% green (=49127321924=, 9/9 jobs) and =Multicore Formal & Weak-Memory Verification= green (=49127463695=).
