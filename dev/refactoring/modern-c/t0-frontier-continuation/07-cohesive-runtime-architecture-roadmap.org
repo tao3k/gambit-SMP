@@ -4987,3 +4987,49 @@ After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= G
   - *N=3 Interleaved Rust Tokio H2H (18 matched workloads, w=12)*: *=RUST_H2H_GEOMEAN = 1.1954x (+19.54%)=* (wins on =ht_select_4ch_fanin= =1.447x=, =ht_fiber_fanout_100k= =1.414x=, =ht_generator_stream= =1.040x=, =ht_async_dns_resolve= =1.078x=, =ht_spawn_blocking_4k= =3.863x=, =ht_abort_cancel_sleep= =8.400x=, =ht_abort_stages= =8.146x=, plus lower =p50= than Rust on =ht_async_tcp_fanout_128= =823 vs 859.3us=, =ht_async_unix_echo= =89 vs 123.2us=, and =ht_async_tcp_select_mux= =3,790 vs 4,604.2us=).
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =25f442b9fcced9830037d88f4ee563b9c1c99c16= (=PARENTS=1=, =REMOTE_MATCH=1=, pinned at =$SCRATCH/libroot_p104_ref=).
+
+
+* 214. Program P105 (Stage M153 / Phase C206): Register-Only Zero-OFD Leaf Park for UDP Sockets, Buffered Writer Flush, and Fused Stream Copy
+
+** Diagnosis & Architectural Finding
+
+1. *Remaining Hot Out-of-Line Frame Descriptors (=___OFD=) After P104*:
+   Post-P104 inspection of =fiber.c= revealed that the remaining hot-path =___OFD= continuation captures sat in =io/udp.scm= and =io/buf.scm=:
+   - =fiber-buf-flush!= spilled =10= =___OFD= descriptors up to =20= words (=168 B/capture=) because its cached-FD flush loop and timed fallback loop lived in one procedure keeping =timeout-secs=, =timeout-val=, =buf=, =fdc=, =hc=, =sched=, =park-closed=, =ctx0=, =ior0=, and =pvec= live across legacy 6-argument =#!optional= =%io-wait-fd-edge!=.
+   - =fiber-udp-recv-from!= (=17= =___OFD=, up to =19w=), =fiber-udp-send-to!= (=20= =___OFD=, up to =19w=), =fiber-udp-recv!= (=7= =___OFD=, up to =19w=), and =fiber-udp-send!= (=7= =___OFD=, up to =19w=) all held =start=, =timeout-secs=, =timeout-val=, =deadline=, =sched=, =fd=, =closed=, =pbox=, =ior=, and =pvec= live across legacy 6-argument =%io-wait-fd-edge!=.
+   - =%io-fd-copy-fused!= and =%io-fd-bidir-fused!= single-FD parks still called 6-argument =%io-wait-fd-edge!= even though =%io-fd-bidir-fused!= already held the exact bit-packed =fd-dir = (wfd << 1) | wwr= in =state[8]=.
+2. *Strict Acyclic Dispatch & =io/copy.scm= Subsystem Extraction*:
+   Splitting zero-start no-timeout leaf loops (rank 1) and explicit =*-slow!= fallbacks (rank 0) beneath public entry validators (rank 2) eliminates any risk of fast->entry self-recursion while shrinking =fiber-buf-flush!= and =%fbw-flush-notimeout!= to *=0= =___OFD= (=maxRETN = 5w = 48 B=, 3.5x smaller than =168 B=)* and cutting UDP hot-loop =___OFD= counts by =3x–4x= (=17->4=, =20->6=, =max 19w -> 12w=). Extracting unidirectional and bidirectional stream copy into =lib/gambit/fiber/io/copy.scm= (=202= lines) keeps =io/buf.scm= at =806= lines and preserves =FILES_OVER_1000=0=.
+
+** Implementation (7 Files, =gambit@d836720350=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=)
+
+- *Frame-Minimal Zero-Start UDP Leaf Loops (=io/udp.scm=, =616= lines)*:
+  - Added =%fudp-recv-from-0-notimeout!= (=3= live vars =(sock u8 e)=), =%fudp-send-to-0-notimeout!= (=5= live vars =(sock u8 e host port)=), =%fudp-recv-0-notimeout!= (=3= live vars), and =%fudp-send-0-notimeout!= (=3= live vars) wired directly to 3-argument register-only =%io-wait-fd-edge-fast!=, plus strictly acyclic =%fudp-{recv-from,send-to,recv,send}-slow!= fallbacks. Preserves valid 0-byte UDP datagrams (=n = 0= NEVER =#!eof=), single-pointer immutable IPv4 peer-cache coherence, and negative =seen-gen= EAGAIN codec.
+- *Zero-OFD Buffered Writer Flush (=io/buf.scm=, =806= lines)*:
+  - Split 2-live-variable =%fbw-flush-notimeout! (bw len)= (=0= =___OFD=, =maxRETN=5w=) wired to =%io-wait-fd-edge-fast!= with partial-write memmove compaction conservation and acyclic =%fbw-flush-slow!= fallback.
+- *Dedicated Stream Copy Module (=io/copy.scm=, =202= lines; registered in =fiber.scm=, =makefile=, =_internal-io#.scm=)*:
+  - Extracted =%io-fd-copy-fused!=, =fiber-io-copy!=, =%io-fd-bidir-fused!=, and =fiber-io-copy-bidirectional!= into =io/copy.scm= and wired 3-argument =%io-wait-fd-edge-fast!= into both read/write parks of =%io-fd-copy-fused!= and the single-FD park of =%io-fd-bidir-fused!= (passing =state[8]= =fd-dir= directly).
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14aj= (UDP zero-start leaf park + valid 0-byte datagram preservation + non-zero slice & timeout fallbacks + =(##gc)= + SRFI-226 continuation marks), =14ak= (=fiber-buf-flush!= backpressure leaf park + partial-write byte-for-byte conservation + =(##gc)= + SRFI-226 marks), and =14al= (=fiber-io-copy!= over =fiber-pipe-streams= + full-duplex =fiber-io-copy-bidirectional!= proxy with asymmetric EOF shutdown + =(##gc)=).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP105UdpBufLeafParkProof.lean][FiberP105UdpBufLeafParkProof.lean]]): *=LEAN4_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=, =6.82s=; 10 Blue unbounded mathematical theorems + 4 Red-Team counterexample theorems covering =fd_dir= bijection/injectivity, negative =seen_gen= EAGAIN codec, UDP 0-byte datagram vs EOF disjointness, strict acyclic dispatch rank descent, buffered-writer partial-write compaction conservation & strict progress, immutable single-pointer peer-cache coherence, and Dekker zero-lost-wakeup safety).
+  - *Quint* ([[file:models/quint/fiber_p105_udp_buf_leaf_park.qnt][fiber_p105_udp_buf_leaf_park.qnt]]): *8/8 Red-Blue tests (237ms)* + *Apalache SMT (=--max-steps=6=, unbounded =int=, 90s =killpg= hard timeout): =NoError= (7.15s)* + *10-way Rust MC: 100,000,000 transitions (=10 x 200,000 x 50=), =QUINT_FINAL_100M_PASS=10/10=*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p105_udp_buf_leaf_park_pso.c][fiber_p105_udp_buf_leaf_park_pso.c]], =--mm pso --unwind 6=, zero pointer passing): *=VERIFICATION SUCCESSFUL (0/20 failed, RC=0)=* + *8/8 Red-Team mutants killed (=RC=10=)* covering PSO Dekker lost-wakeup, missing write bit in =fd_dir=, 0-byte UDP as EOF, missing partial-write compaction, relaxed peer-cache tear, off-by-one =seen_gen= decode, skipped close check, and silent closed flush data loss.
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=; distinct Mach-O UUID =5CFF4F8F-9C52-33FB-9A56-AA76C4CC7CB3= vs pinned P104 =7993E7DE-50DC-3ABB-A341-D48079AD3978=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =fiber/test= (=p=1, 4, 8, 12=), =oneshot-stack= (=p=1, 4, 8, 12=, incl. =14aj–14al=), =effect/test= (=p=1, 4, 8, 12=), =srfi/226/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=4, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (Standalone =~~lib= UUID-Isolated Benchmarks, =5CFF4F8F= vs pinned P104 =7993E7DE= & Rust Tokio)*:
+  - *Deterministic =p1= Allocation Reductions*:
+    - =steady_udp_recvfrom_10k=: =2,822.2 -> 2,740.2 B/op= (*=-82.0 B/op [-2.91%]=*, =0 GCs=).
+    - =steady_udp_connected_10k=: =1,747.9 -> 1,626.1 B/op= (*=-121.8 B/op [-6.97%]=*, =0 GCs=).
+    - =steady_buf_flush_bp_500=: =286.5 -> 271.0 B/op= (*=-15.5 B/op [-5.41%]=*, =0 GCs=).
+    - =steady_buf_lines_10k=: =1,791.6 -> 1,791.6 B/op= (=0.0%= regression).
+    - *Compiled SRFI-226 Probes*: =prompt_push_pop=, =prompt_nested=, =mark_read_in_prompt=, =mark_push_read_pop= all *=0.0 B/op, 0 GCs=*.
+  - *Focused N=5 Interleaved ABBA (=p12=)*: =ht_async_buf_lines= *=125,339 -> 140,027 ops/s (+11.72%)=*, =ht_async_tcp_stream= *=2.25 -> 2.36 GB/s (+4.89%)=*; =ht_slo_tcp_rpc_100k= =p99 8,392 -> 8,119 us (-3.25%)= (=99,171 ops/s=).
+  - *N=3 Rust Tokio H2H (18 matched workloads, w=12)*: *=RUST_H2H_GEOMEAN = 1.1038x (+10.38%)=* (7/18 wins incl. =ht_abort_cancel_sleep 9.527x=, =ht_spawn_blocking_4k 3.208x=, =ht_select_4ch_fanin 1.330x=, =ht_fiber_fanout_100k 1.235x=, =ht_async_ipv6_tcp_echo 1.190x=, =ht_generator_stream 1.181x=, =ht_async_pipe_pingpong 1.045x=, and =ht_async_tcp_echo 0.998x=).
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =d8367203505b3b2b93fe3b22c22e99fe4a0a7f74= (=PARENTS=1=, =REMOTE_MATCH=1=, pinned at =$SCRATCH/libroot_p105_ref=).
