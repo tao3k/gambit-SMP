@@ -4944,3 +4944,46 @@ After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= G
   - *N=3 Interleaved Rust Tokio H2H (18 matched workloads, w=12)*: *=RUST_H2H_GEOMEAN = 1.0645x (+6.45%)=* (beating Rust on =ht_async_tcp_echo= =1.090x=, =ht_async_dns_resolve= =1.085x=, =ht_generator_stream= =1.162x=, =ht_fiber_fanout_100k= =1.117x=, =ht_spawn_blocking_4k= =5.968x=, =ht_abort_cancel_sleep= =7.140x=, plus lower =p50= on =ht_async_tcp_fanout_128= =783 vs 854.8us=, =ht_async_tcp_select_mux= =1,331 vs 3,048.2us=, and =ht_async_unix_echo= =110 vs 120.8us=).
 - *Gate G7 (Linear GitHub Pushes)*:
   - =tao3k/gambit@modern-c=: =d6d2b8273c9362e58e5e191ec5d10891dd7f9af9= (=PARENTS=1=, =REMOTE_MATCH=1=, pinned at =$SCRATCH/libroot_p103_ref=).
+
+* 213. Program P104 (Stage M152 / Phase C205): Register-Only No-Timeout I/O Park & Frame-Minimal Leaf Continuations Across Byte-Stream, TCP, Unix, Raw FD/Pipe, and Buffered Line Readers
+
+** Diagnosis & Architectural Finding
+
+1. *Continuation Frame Bloat on Hot Edge-Triggered I/O Parks (=19–23= Words =OFD= -> =2–5= Words =IFD=)*:
+   Inspecting compiled =fiber.c= return-label frame descriptors revealed that =%io-stream-read!= (=LBL 10=), =%io-stream-read-exact!= (=LBL 11=), =%io-stream-write!= (=LBL 10=), and =fiber-buf-read-line!= (=LBL 32=) spilled =19=-word out-of-line frame descriptors (=___OFD(___RETI, 19, ...)= = =160 B/frame=) and =%io-stream-write-all!= spilled =23=-word =___OFD= (=192 B/frame=) on every single EAGAIN =##continuation-capture=. Two factors drove this bloat: (a) calling 6-argument =#!optional= =%io-wait-fd-edge!= spilled stack argument slots beyond Gambit's 3-register ABI (=R1..R3=), and (b) the hot loops kept =timeout-secs=, =timeout-val=, =who=, =deadline=, =dl=, =ior=, and unpacked =(sched, fd, closed)= live across every park even when =timeout-secs = #f= and =start = 0=.
+2. *Single-Source C Fast Paths & Zero-Recursion Fallback Contract*:
+   Factoring the 4 byte-stream non-blocking loops (=fiber_stream_{read,write,read_exact,write_all}_nb_c=) into =static inline ___WORD= C helpers in =io/stream.scm= eliminates duplicate C code across timed, no-timeout, TCP, and Unix paths while shrinking =io/stream.scm= cleanly (=779= lines). For raw-FD =fiber-fd-read-exact!=, delegating rare =rc == -1= exclusively to =%ffd-read-exact-slow!= (strict rank descent =2 -> 1 -> 0=, never back into =fiber-fd-read-exact!=) rules out infinite self-recursion on =pos = 0, rc = -1= and on JS fallback builds.
+3. *Ablated Negative Finding — =FIBER_IO_HIGH_FANOUT_FDS = 32= vs =48=*:
+   Testing =FIBER_IO_HIGH_FANOUT_FDS = 32= spilled 16-connection =ht_async_buf_lines= (=33= armed FDs) from Cluster-0 onto Cluster-1 and regressed throughput by =-7.96%= (=132.7k -> 122.1k=, =p99 271 -> 365 us=) due to XNU cross-cluster loopback TCP lock contention. Reverted strictly to =FIBER_IO_HIGH_FANOUT_FDS = 48=, preserving Cluster-0 locality for =<= 33=-FD workloads.
+
+** Implementation (7 Files, =gambit@25f442b9fc=, =FILES_OVER_1000=0=, =DIFF_SCM_HITS=0=)
+
+- *Register-Only 3-Arg No-Timeout Park (=io/park.scm=)*:
+  - Added fixed-arity 3-argument =%io-wait-fd-edge-fast! (fd-dir seen-gen closed-atom)= (all arguments in =R1..R3=, zero optional-arg prologue, zero =deadline= check, zero stack-arg spills, direct tail-capture into =%io-park-edge-cont!=; Gambit inlines it directly into single-site leaf loops).
+- *Single-Source C Byte-Stream Helpers & No-Timeout Loops (=io/stream.scm=)*:
+  - Factored =fiber_stream_{read,write,read_exact,write_all}_nb_c= and added lean =%io-stream-{read,write,read-exact,write-all}-notimeout!= loops.
+- *Frame-Minimal Zero-Start Leaf Loops (=io/tcp.scm=, =io/unix.scm=, =io/fd.scm=, =io/buf.scm=)*:
+  - Added 3/4-live-variable zero-start no-timeout leaf loops =%ftcp-{read,read-exact,write-all}-0-notimeout!=, =%funix-{read,read-exact,write-all}-0-notimeout!=, and =%ffd-read-exact-0-notimeout!= (inline =___IFD= frames, non-recursive slow-fallback delegation), plus 1-live-variable =%fbr-read-line-notimeout!= (only =br= live across park) with deduplicated =%fbr-read-line-c= and =%fbr-eof-tail!= in =io/buf.scm= (=990= lines).
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14ag= (zero-start no-timeout TCP read/read-exact/write-all + non-zero slice & timed fallbacks + mid-flight =(##gc)= + SRFI-226 continuation marks), =14ah= (raw-FD pipe & Unix stream zero-start/non-zero-slice + partial writes + EOF under SMP), and =14ai= (1-live-variable no-timeout =fiber-buf-read-line!= + CRLF + EOF trailing fragment + timeout fallback + =(##gc)=).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP104RegisterOnlyLeafParkProof.lean][FiberP104RegisterOnlyLeafParkProof.lean]]): *=LEAN4_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=; 12 Blue unbounded mathematical theorems + 6 Red-Team counterexample theorems covering =fd_dir= bijection/injectivity, zero-start bounds soundness, =seen_gen= EAGAIN roundtrip, byte-count conservation, fallback partial-progress composition, strict rank-decreasing non-recursive fallback, Dekker zero-lost-wakeup, close-drain termination, and =IFD= frame shrinkage).
+  - *Quint* ([[file:models/quint/fiber_p104_register_only_leaf_park.qnt][fiber_p104_register_only_leaf_park.qnt]]): *8/8 Red-Blue tests (229ms)* + *Apalache SMT (=--max-steps=6=, unbounded integers, 90s =killpg= hard timeout): =NoError= (9.0s)* + *10-way Rust MC: 100,000,000 transitions (=10 x 200,000 x 50=), =QUINT_FINAL_100M_PASS=10/10= (101.0s)*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p104_register_only_leaf_park_pso.c][fiber_p104_register_only_leaf_park_pso.c]], =--mm pso --unwind 10=): *=VERIFICATION SUCCESSFUL (RC=0)=* + *8/8 Red-Team mutants killed (=RC=10=)* covering =fd_dir= parity (=RED_M1=), PSO Dekker lost-wakeup (=RED_M2=), missing close/disarm re-check (=RED_M3=), missing =start == 0= guard (=RED_M4=), recursive =rc == -1= fallback (=RED_M5=), unguarded =clear_ready_at= (=RED_M6=), premature =consume_read= clear (=RED_M7=), and timeout bypass (=RED_M8=).
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =DIFF_SCM_HITS=0=; distinct Mach-O UUID =7993E7DE-50DC-3ABB-A341-D48079AD3978= vs pinned P103 =4D2182D2-27D9-37AE-A8E7-74A0E9E132F2=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =gambit/fiber/test= (=p=1, 4, 12=; 4,057–4,058 assertions/run), =oneshot-stack= (=p=1, 4, 12=, 73/73 tests/run incl. =14ag–14ai=), =gambit/effect/test= (=p=1, 4, 12=, 718/718), =srfi/226/test= (=p=1, 4, 12=, 1,661–1,669), and all 4 external =srfi-oneshot-continuations= suites (=test-native-gambit= 41/41, =test-primitives= 49/49, =test-semantics= 16/16, =test-threading= 7/7/15, =SRFI_DIRTY=0=).
+- *Gate G6 (Standalone =~~lib= UUID-Isolated Benchmarks, =7993E7DE= vs pinned P103 =4D2182D2= & Rust Tokio)*:
+  - *Deterministic Allocation Reductions*:
+    - =steady_tcp_read_rpc_20k= (=p=1=): =1,198.3 -> 1,077.4 B/op= (*=-120.9 B/op [-10.1%]=*, =-2.42 MB= per 20k RPCs).
+    - =steady_buf_lines_10k= (=p=1=): =1,948.0 -> 1,692.1 B/op= (*=-255.9 B/op [-13.1%]=*, =-2.56 MB= per 10k lines; =p=12=: =1,990.8 -> 1,305.8 B/op [-34.4%]=).
+    - *Compiled SRFI-226 Probes*: =prompt_push_pop=, =prompt_nested=, =mark_read_in_prompt=, =mark_push_read_pop= all *=0.0 B/op, 0 GCs=*.
+  - *Focused N=5 UUID-Isolated ABBA (6 touched I/O workloads, host load 14.3)*: *=FOCUSED_6_IO_GEOMEAN = 1.0171x (+1.71%)=*: =ht_async_tcp_fanout_128= =117.6k -> 131.6k (+11.96%, p99 3,593->2,878us -19.9%)=, =ht_async_buf_lines= =114.8k -> 125.3k (+9.13%, p99 368->291us -20.9%)=, =ht_async_unix_echo= =206.4k -> 211.4k (+2.38%, p50 115->111us)=, =ht_async_pipe_pingpong= =p99 178->118us (-33.7%)=, =ht_async_tcp_stream= =4.55 GB/s (p99 2,919->2,910us)=.
+  - *N=5 Interleaved =Q_SLO=*: =ht_slo_tcp_rpc_20k= =p50 131 -> 83 us (-36.6%)=, =p99 22,493 -> 3,450 us (-84.7%)=, =min p99 190 -> 132 us=; =ht_slo_tcp_rpc_50k= =p99 14,995 -> 13,176 us (-12.1%)=, =gcs 5 -> 4=.
+  - *N=3 Interleaved Rust Tokio H2H (18 matched workloads, w=12)*: *=RUST_H2H_GEOMEAN = 1.1954x (+19.54%)=* (wins on =ht_select_4ch_fanin= =1.447x=, =ht_fiber_fanout_100k= =1.414x=, =ht_generator_stream= =1.040x=, =ht_async_dns_resolve= =1.078x=, =ht_spawn_blocking_4k= =3.863x=, =ht_abort_cancel_sleep= =8.400x=, =ht_abort_stages= =8.146x=, plus lower =p50= than Rust on =ht_async_tcp_fanout_128= =823 vs 859.3us=, =ht_async_unix_echo= =89 vs 123.2us=, and =ht_async_tcp_select_mux= =3,790 vs 4,604.2us=).
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =25f442b9fcced9830037d88f4ee563b9c1c99c16= (=PARENTS=1=, =REMOTE_MATCH=1=, pinned at =$SCRATCH/libroot_p104_ref=).
