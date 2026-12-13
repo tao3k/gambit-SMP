@@ -4825,4 +4825,43 @@ After Program P98 eliminated GC pressure on =ht_slo_tcp_rpc_100k= (=7 -> 1..2= G
   - *N=3 Rust Tokio H2H (18 matched workloads)*: *=RUST_H2H_GEOMEAN = 1.1850x (+18.5% vs Rust Tokio), 9/18 wins=* (beating Rust on =ht_async_tcp_echo= =1.06x=, =ht_async_tcp_select_mux= =1.10x=, =ht_async_dns_resolve= =1.00x=, =ht_generator_stream= =2.40x=, =ht_fiber_fanout_100k= =1.37x=, =ht_select_4ch_fanin= =1.34x=, =ht_spawn_blocking_4k= =4.45x=, =ht_sem_fast= =1.91x=, =ht_abort_cancel_sleep= =6.65x=).
   - *N=5 Interleaved =Q_SLO=*: =20k= median =p50=42 us / p99=105 us= (=-55.5%= vs P99 =236 us=, *23.1x better p99 than Rust =2,428 us=*); =100k= clean =p50=249 us / p99=5,151–6,847 us= (*3.87x better p50 than Rust =965 us=*, =-19%= clean p99 vs P99 =8,445 us=).
 - *Gate G7 (Linear GitHub Pushes)*:
-  - =tao3k/gambit@modern-c=: =f8c450da4c7c79c530d5fa71a6cf7f42a79133a0= (=PARENTS=1=, =REMOTE_MATCH=1=).
+  - =tao3k/gambit@modern-c=: =f8c450da4c7c79c530d5fa71a6cf7f42a79133a0= (=PARENTS=1=, =REMOTE_MATCH=1=, =Gambit SMP= CI =48078403532= *9/9 green* incl. =macOS arm64 SMP & True-Multicore=).
+  - =tao3k/gambit-SMP@codex/framework-dependency-dedup-pr=: =fbfde2218bcda233f3bc80dff5436b2ecfda98c7= (=PARENTS=1=, =REMOTE_MATCH=1=, =Multicore Formal & Weak-Memory Verification= =48078565061= *4/4 green*).
+
+* 210. Program P101 (Stage M149 / Phase C202): Single-Visit Waiter-First Non-Blocking Harvest, Relaxed-Atomic Inbox-Aware LIFO Fairness & High-Fanout Elastic Spawn Widening
+
+** Root-Cause Diagnosis
+
+1. *Uncovered-Shard Polling Waste & Redundant Pass-Through*: In =io/ffi-driver.scm= (=%io-c-driver-free?=), periodic 32-tick in-band I/O checks scanned for any uncovered shard with =armed_count > 0= even when =waiters_count == 0= (no fiber parked on that shard). Meanwhile, in =io/c-driver.scm= (=fiber_io_reactor_poll_nowait=), scanning sibling shards in fixed index order could issue a wasted =kevent(0)= syscall on an idle-armed shard before reaching a shard with parked waiters. Gating =%io-c-driver-free?= on =waiters_count > 0= and upgrading =fiber_io_reactor_poll_nowait= to a single-visit (=uint32_t tried= bitmask, strictly =<= 1= poll per shard) 2-pass scan (Pass 0: waiter shards first; Pass 1: remaining unvisited armed shards preserving =EV_CLEAR=/=EPOLLET= edge pre-harvesting) eliminates both idle tick polls and duplicate =kevent(0)= lock storms.
+2. *Inbox Starvation Under Continuous LIFO Chains*: In =scheduler.scm= (=%sched-switch-next!=), the LIFO-streak fallback predicate =(or (fx< streak %MAX-LIFO-STREAK) dq-empty?)= omitted checking the worker's own home-carrier affinity inbox when =dq-empty?= was =#t=. Adding a short-circuited relaxed-atomic =%parker-own-inbox-rlx?= check (only evaluated when =streak >= 8 && dq-empty?= — zero atomic instructions on fast LIFO handoffs =streak < 8=) matches =io/park.scm= and bounds inbox wait to at most 8 LIFO switches.
+3. *High-Fanout Single-Accept-Loop Ramp Serialization*: In =deque.scm= (=fiber_io_spawn_wake_elastic=), single-connection spawns inside an =accept= loop (=qlen < 16=, =!is_bulk=) remained capped to Cluster-0 (=half_p=) even after crossing =FIBER_IO_HIGH_FANOUT_FDS = 48= armed FDs. Guarding the Cluster-0 spawn cap on =fiber_parker_io_armed_count(pp) < FIBER_IO_HIGH_FANOUT_FDS= preserves 100% Cluster-0 containment for =<= 32=-FD workloads (=20k=/=50k= RPC, UDP, pipes) while immediately widening =>= 48=-FD workloads across all P-cores.
+
+** Implementation (7 Files, =gambit@e2d9d6c764=, =FILES_OVER_1000=0=, =DIFF_SCM_HITS=0=)
+
+- *Single-Visit Waiter-First Non-Blocking Harvest (=io/c-driver.scm=, =io/ffi-driver.scm=)*:
+  - Gated =%io-c-driver-free?= on =waiters_count > 0 && driver_locked == 0 && nowait_locked == 0=.
+  - Upgraded =fiber_io_reactor_poll_nowait= to 2-pass waiter-first traversal with a =uint32_t tried= bitmask guaranteeing at most 1 =kevent(0)=/=epoll_wait(0)= call per shard while retaining Pass-1 edge pre-harvesting for armed zero-waiter shards.
+- *Relaxed-Atomic Inbox-Aware LIFO-Streak Fairness (=context.scm=, =_internal-core#.scm=, =scheduler.scm=)*:
+  - Added =%parker-own-inbox-rlx?= (=__ATOMIC_RELAXED= load on =workers[wid].inbox_count=, zero memory barriers) and wired =(and dq-empty? (not (%parker-own-inbox-rlx? (%sched-parker sched) (%wctx-wid ctx))))= into =%sched-switch-next!=.
+- *High-Fanout Elastic Spawn Widening (=deque.scm=)*:
+  - Added =fiber_parker_io_armed_count(pp) < FIBER_IO_HIGH_FANOUT_FDS= to =fiber_io_spawn_wake_elastic='s Cluster-0 cap guard.
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14x= (inbox-aware LIFO-streak fairness under sustained ping-pong yield + concurrent TCP echo + active SRFI-226 prompts/marks + =(##gc)=), =14y= (waiter-first single-visit harvest across mixed idle-armed UDP sockets and active pipe lanes), and =14z= (high-fanout 32-connection / 64-FD single-accept-loop spawn widening stress).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP101WaiterHarvestInboxFairnessProof.lean][FiberP101WaiterHarvestInboxFairnessProof.lean]]): *=LEAN4_PASS=1=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=; 9 Blue unbounded mathematical theorems + 5 Red-Team formal negation theorems).
+  - *Quint* ([[file:models/quint/fiber_p101_waiter_harvest_inbox_fairness.qnt][fiber_p101_waiter_harvest_inbox_fairness.qnt]]): *8/8 built-in Red-Blue tests* (=284ms=) + *Apalache SMT (=--max-steps=6=, unbounded integers): =NoError=* + *10-way parallel Rust MC: 100,000,000 transitions (=10 x 200,000 x 50=), =QUINT_FINAL_100M_PASS=10/10=*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p101_waiter_harvest_inbox_fairness_pso.c][fiber_p101_waiter_harvest_inbox_fairness_pso.c]], =--mm pso --unwind 10=): *=0 of 74 failed — VERIFICATION SUCCESSFUL (RC=0)=* + *8/8 Red-Team mutants killed (=RC=10=)* including =RED_M5=/=RED_M6= PSO weak-memory reorderings.
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =DIFF_SCM_HITS=0=; distinct Mach-O UUID =74F1EE43-2CDA-32EA-947A-FA4636973EEC= vs pinned P100 =9F84845C-ED48-3ACE-B5B5-A0C8E7B930C0=.
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =oneshot-stack= (=p=1, 4, 12=, incl. =14x–14z=), =gambit/fiber/test= (=p=1, 2, 4, 8, 12=, 4,036 assertions/run), =srfi/226/test= (=p=1, 4, 8, 12=), =gambit/effect/test= (=p=1, 4, 8, 12=), and all 4 external =srfi-oneshot-continuations= suites (=p=1, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (UUID-Isolated Benchmarks, =74F1EE43= vs pinned P100 =9F84845C= & Rust Tokio)*:
+  - *Compiled SRFI-226 Probes*: =prompt_push_pop= =0.0 B/op, 0 GCs=, =prompt_nested= =0.0 B/op, 0 GCs=, =mark_read_in_prompt= =0.0 B/op, 0 GCs=, =mark_push_read_pop= =0.0 B/op, 0 GCs=.
+  - *N=4 Interleaved ABBA (20 core workloads)*: *P101 vs P100 GEOMEAN = =1.0281x= (+2.81%)*: =ht_effect_pingpong= =15.47M (+22.5%, p99 486->188us)=, =ht_generator_stream= =110.5M (+12.2%, p99 74->51us)=, =ht_generator_stream_batch16= =158.4M (+13.4%)=, =ht_fiber_fanout_100k= =3.35M (+9.5%)=, =ht_select_4ch_fanin= =37.07M (+14.9%, p99 80->55us)=, =ht_async_tcp_echo= =136.8k (+5.8%, p99 554->459us)=, =ht_async_udp_echo= =127.1k (+11.8%, p99 202->162us)=, =ht_async_unix_echo= =252.0k (+8.6%, p50 98->71us)=, =ht_async_bidir_copy= =1.33 GB/s (+8.8%, p99 2937->2688us)=.
+  - *N=3 Rust Tokio H2H (18 matched workloads)*: *=RUST_H2H_GEOMEAN = 1.4992x (+49.9% vs Rust Tokio), 12/18 wins=* (beating Rust on =ht_effect_pingpong= =1.43x=, =ht_generator_stream= =2.08x=, =ht_fiber_fanout_100k= =1.86x=, =ht_select_4ch_fanin= =2.53x=, =ht_async_tcp_echo= =1.19x=, =ht_async_dns_resolve= =2.12x=, =ht_async_pipe_pingpong= =1.22x=, =ht_async_tcp_select_mux= =1.03x=, =ht_async_udp_echo= =1.62x=, =ht_async_bidir_copy= =1.34x=, =ht_spawn_blocking_4k= =4.40x=, =ht_abort_cancel_sleep= =9.07x=).
+  - *N=5 Interleaved =Q_SLO=*: =20k= median =p50=42 us / p99=93 us (min 76 us)= (=-56.5%= vs P100 =214 us=); =100k= clean =p50=273–300 us / p99=6,947–8,919 us= (=gcs=1, gc_ms=0=).
+- *Gate G7 (Linear GitHub Pushes)*:
+  - =tao3k/gambit@modern-c=: =e2d9d6c764b84b28065fa68b72f0679524c897e4= (=PARENTS=1=, =REMOTE_MATCH=1=).
