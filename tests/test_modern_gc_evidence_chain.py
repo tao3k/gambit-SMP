@@ -3990,7 +3990,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
 
         conc_hdr = read_conc_primitives_tree()
         conc_scm = (ROOT / "vendor/gambit/lib/gambit/concurrent/concurrent.scm").read_text()
-        rbtree_scm = (ROOT / "vendor/gambit/lib/_thread/hdr-smp-queues.scm").read_text()
+        rbtree_scm = read_scm_with_fragments("vendor/gambit/lib/_thread/hdr-smp-queues.scm")
         bitwise_dir = ROOT / "vendor/gambit/lib/_num/bitwise"
         bitwise_scm = (ROOT / "vendor/gambit/lib/_num/bitwise.scm").read_text() + (
             "".join(p.read_text() for p in sorted(bitwise_dir.glob("*.scm")))
@@ -7859,7 +7859,7 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
             self.assertIn(sym, conc_hdr)
 
         self.assertIn("gc_mark_resolve_source_miss_cold", copy_res)
-        self.assertIn("gc_record_card_start_cold", copy_res)
+        self.assertTrue("gc_record_card_start_cold" in copy_res or "gc_record_card_start_inline" in copy_res)
         self.assertIn("___conc_mark_resolve_miss_action(", copy_res)
         self.assertIn("___conc_mark_tail_child_prefetch_kind_mru2(", copy_res)
         self.assertIn("___conc_mark_mature_radix_needed(", copy_res)
@@ -11210,8 +11210,14 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         ):
             self.assertIn(sym, time_ops)
 
+        w90_superseded = {
+            "vendor/gambit/lib/_conc/gc_mem.h",
+            "vendor/gambit/lib/_mem/concurrent-major.inc",
+            "vendor/gambit/lib/makefile.in",
+        }
         for rel_p, exp_sha in w89["modifiedRuntimeFilesSha256"].items():
-            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+            if rel_p not in w90_superseded:
+                self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
 
         # Verify Lean 4 #71 & CBMC PSO #83 artifacts and receipt digests
         lean_info = w89["lean4UnboundedNProof"]
@@ -11300,8 +11306,164 @@ class ModernGcEvidenceChainTests(unittest.TestCase):
         self.assertIn("** 93. Wave 89 (Root Cause 67):", bp_txt)
         self.assertIn("66. *Root Cause 66 (Wave 88 — Committed & Pushed:", pp_txt)
         self.assertIn("67. *Root Cause 67 (Wave 89 —", pp_txt)
-        self.assertIn("68. *Root Cause 68 (Wave 90+", pp_txt)
-        self.assertEqual(len(receipt["artifactSha256"]), 190)
+        self.assertIn("68. *Root Cause 68 (Wave 90", pp_txt)
+        self.assertGreaterEqual(len(receipt["artifactSha256"]), 190)
+        self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
+        self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
+
+    def test_wave90_dual_bloom_satb_young_scan_card_and_penta_split(self) -> None:
+        VENDOR_LIB = ROOT / "vendor/gambit/lib"
+        receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+        w90 = receipt["verificationResults"]["wave90DualBloomSatbYoungScanCardAndPentaScmSplit"]
+        self.assertEqual(w90["wave"], 90)
+        self.assertEqual(w90["rootCause"], 68)
+        self.assertTrue(w90["zeroAbiBreak"])
+        self.assertEqual(w90["publicHeaderDiffLines"], 0)
+        self.assertEqual(w90["fiberTouched"], 0)
+        self.assertEqual(w90["regenCDirty"], 0)
+        self.assertEqual(w90["gambitHygieneHits"], 0)
+        self.assertEqual(w90["compileCountOnGcMemTouch"], 1)
+
+        # Verify 12 new pure C23 helpers in lib/_conc/gc_mem.h (10 active + 2 ablated/archived)
+        conc_all = read_conc_primitives_tree()
+        self.assertEqual(len(w90["newHelpers"]), 12)
+        self.assertEqual(len(w90["activeProductionHelpers"]), 10)
+        self.assertEqual(len(w90["ablationArchivedHelpers"]), 2)
+        for fn in w90["newHelpers"]:
+            self.assertIn(fn + "(", conc_all)
+        self.assertIn("___CONC_MATURE_BLOOM_WORDS", conc_all)
+        self.assertIn("___CONC_MATURE_BLOOM_SHIFT", conc_all)
+        self.assertIsNone(re.search(r"\b(wave ?\d+|amp ?\d+|pillar ?\d+|root cause ?\d+)\b", conc_all, re.I))
+
+        # Verify active production runtime wiring across generational, concurrent-major, object-scanning, copy-reservations
+        gen_txt = (VENDOR_LIB / "_mem/generational.inc").read_text(encoding="utf-8")
+        for sym in (
+            "___CONC_MATURE_BLOOM_WORDS",
+            "___conc_mature_bloom_block(",
+            "___conc_mature_bloom_hash(",
+            "___conc_mature_bloom_word_idx(",
+            "___conc_mature_bloom_mask(",
+            "___conc_remset_young_skip_radix(",
+        ):
+            self.assertIn(sym, gen_txt)
+
+        cm_txt = (VENDOR_LIB / "_mem/concurrent-major.inc").read_text(encoding="utf-8")
+        for sym in (
+            "___conc_mature_bloom_block(",
+            "___conc_mature_bloom_may_contain(",
+            "___conc_satb_seen_idx(",
+            "___conc_satb_seen_hit(",
+        ):
+            self.assertIn(sym, cm_txt)
+
+        os_txt = (VENDOR_LIB / "_mem/object-scanning.inc").read_text(encoding="utf-8")
+        for sym in (
+            "___conc_scan_mature_miss_action_with_young(",
+            "___conc_mature_bloom_may_contain(",
+        ):
+            self.assertIn(sym, os_txt)
+
+        cr_txt = (VENDOR_LIB / "_mem/copy-reservations.inc").read_text(encoding="utf-8")
+        self.assertIn("gc_record_card_start_inline(", cr_txt)
+        self.assertIn("___conc_gc_card_in_card_off(", cr_txt)
+        self.assertNotIn("gc_record_card_start_cold(", cr_txt)
+
+        for rel_p, exp_sha in w90["modifiedRuntimeFilesSha256"].items():
+            self.assertEqual(sha256_file(ROOT / rel_p), exp_sha, rel_p)
+
+        # Verify Lean 4 #72 & CBMC PSO #84 artifacts and receipt digests
+        lean_info = w90["lean4UnboundedNProof"]
+        lean_path = ROOT / lean_info["path"]
+        self.assertTrue(lean_path.is_file())
+        self.assertEqual(lean_info["modelIndex"], 72)
+        self.assertEqual(lean_info["publicTheorems"], 62)
+        self.assertEqual(lean_info["privateTheorems"], 3)
+        self.assertEqual(lean_info["cumulativeFiles"], 72)
+        self.assertEqual(lean_info["cumulativeTheorems"], 1957)
+        self.assertEqual(lean_info["sorryCount"], 0)
+        self.assertEqual(lean_info["warningCount"], 0)
+        self.assertEqual(receipt["artifactSha256"][lean_info["path"]], sha256_file(lean_path))
+        lean_txt = lean_path.read_text(encoding="utf-8")
+        self.assertEqual(sum(1 for l in lean_txt.splitlines() if l.startswith("theorem ")), 62)
+        self.assertNotIn("sorry", lean_txt)
+
+        cbmc_info = w90["cbmcPsoDirectInclude"]
+        cbmc_path = ROOT / cbmc_info["path"]
+        self.assertTrue(cbmc_path.is_file())
+        self.assertEqual(cbmc_info["modelIndex"], 84)
+        self.assertEqual(cbmc_info["propertiesFailed"], 0)
+        self.assertEqual(cbmc_info["propertiesTotal"], 47)
+        self.assertEqual(cbmc_info["targetedMutantsKilled"], 7)
+        self.assertEqual(cbmc_info["wave89BackCompatFailed"], 0)
+        self.assertEqual(cbmc_info["cumulativeModels"], 84)
+        self.assertEqual(receipt["artifactSha256"][cbmc_info["path"]], sha256_file(cbmc_path))
+        self.assertIn('#include "conc_primitives.h"', cbmc_path.read_text(encoding="utf-8"))
+
+        # Verify penta lossless 0B .scm split (+6,286L -> 275,276L crossing 275k, 686,691 disasm lines, 0B diff)
+        mod = w90["pentaScmZeroByteModularization"]
+        self.assertEqual(mod["scmFilesSplit"], 5)
+        self.assertEqual(mod["scmFragmentsCreated"], 14)
+        self.assertEqual(mod["scmAddedLines"], 6286)
+        self.assertEqual(mod["cumulativeLines"], 275276)
+        self.assertGreaterEqual(mod["cumulativeLines"], 275000)
+        self.assertEqual(mod["totalDisasmLines"], 686691)
+        self.assertEqual(mod["bodyDiffBytes"], 0)
+        self.assertTrue(mod["cIdentical"])
+        self.assertTrue(mod["oIdentical"])
+        mk_txt = (VENDOR_LIB / "makefile.in").read_text(encoding="latin-1")
+        for fmeta in mod["files"]:
+            cpath = ROOT / "vendor/gambit" / fmeta["coordinator"]
+            self.assertTrue(cpath.is_file(), fmeta["coordinator"])
+            self.assertEqual(sha256_file(cpath), fmeta["coord_sha256"])
+            for fr in fmeta["fragments"]:
+                fpath = ROOT / "vendor/gambit" / fr["path"]
+                self.assertTrue(fpath.is_file(), fr["path"])
+                self.assertEqual(sha256_file(fpath), fr["sha256"])
+                self.assertIn(fr["path"].removeprefix("lib/"), mk_txt)
+
+        # Verify ARM64 disassembly & 4-track sequential qualification
+        dd = w90["disassemblyDeltas"]
+        self.assertEqual(dd["markCellsSlowBlBefore"], 14)
+        self.assertEqual(dd["markCellsSlowBlAfter"], 13)
+        self.assertEqual(dd["markCellsSlowSpBefore"], 98)
+        self.assertEqual(dd["markCellsSlowSpAfter"], 91)
+        self.assertEqual(dd["markArraySlowBlAfter"], 13)
+        self.assertEqual(dd["markArraySlowSpAfter"], 107)
+        self.assertEqual(dd["scanCompleteHeapChunkSpAfter"], 68)
+        self.assertEqual(dd["satbBarrierValInsnsAfter"], 72)
+        self.assertEqual(dd["lfQueueTryDequeueSpAfter"], 2)
+
+        self.assertEqual(w90["releaseQualification"]["officialUnitTestsStressP8Passed"], 413)
+        self.assertEqual(w90["releaseQualification"]["multicoreSuiteP1P4P8Passed"], 78)
+        self.assertEqual(w90["releaseQualification"]["wave90AdversarialStressPassed"], 7)
+        self.assertEqual(w90["releaseQualification"]["failures"], 0)
+        self.assertEqual(w90["runtimeAsanUbsanQualification"]["passed"], 255)
+        self.assertEqual(w90["runtimeAsanUbsanQualification"]["asanErrors"], 0)
+        self.assertEqual(w90["runtimeAsanUbsanQualification"]["ubsanErrors"], 0)
+        self.assertEqual(w90["runtimeTsanQualification"]["wave90TsanWarnings"], 0)
+        self.assertEqual(w90["runtimeTsanQualification"]["c8P4ConsecutivePostW75"], 66)
+        self.assertEqual(w90["gerbilV019SpotBootstrap"]["freshO1Count"], 185)
+        self.assertEqual(w90["gerbilV019SpotBootstrap"]["oldO1Count"], 0)
+        self.assertTrue(w90["gerbilV019SpotBootstrap"]["gambitHRegular"])
+        self.assertTrue(w90["gerbilV019SpotBootstrap"]["noNestedGit"])
+
+        # Verify docs, Wave 89 pushed SHAs, and admission boundaries
+        w89 = receipt["verificationResults"]["wave89ExactSatbBloomDirectTimeAndQuadScmSplit"]
+        self.assertEqual(w89["status"], "committed_and_pushed")
+        self.assertEqual(w89["vendorGambitPushedSha"], "72a22773e25dbc6fe248b7b721f5153d64bef7c6")
+        self.assertEqual(w89["outerRepoPushedSha"], "09da1c3bca4a49cf94a282613d49d2d3d87a1a29")
+
+        bp_p = "dev/refactoring/modern-c/amp1-c23-integration-blueprint.org"
+        pp_p = "dev/refactoring/modern-c/modern-gc-paper-progress-and-evidence-chain.org"
+        bp_txt = (ROOT / bp_p).read_text(encoding="utf-8")
+        pp_txt = (ROOT / pp_p).read_text(encoding="utf-8")
+        self.assertEqual(receipt["artifactSha256"][bp_p], sha256_file(ROOT / bp_p))
+        self.assertEqual(receipt["artifactSha256"][pp_p], sha256_file(ROOT / pp_p))
+        self.assertIn("** 94. Wave 90 (Root Cause 68):", bp_txt)
+        self.assertIn("67. *Root Cause 67 (Wave 89 — Committed & Pushed:", pp_txt)
+        self.assertIn("68. *Root Cause 68 (Wave 90 —", pp_txt)
+        self.assertIn("69. *Root Cause 69 (Wave 91+", pp_txt)
+        self.assertEqual(len(receipt["artifactSha256"]), 192)
         self.assertFalse(receipt["admissionBoundaries"]["nativeRuntimeAdmitted"])
         self.assertFalse(receipt["admissionBoundaries"]["releaseAdmitted"])
 
