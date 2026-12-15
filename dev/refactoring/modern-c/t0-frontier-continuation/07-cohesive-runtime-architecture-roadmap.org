@@ -5153,3 +5153,38 @@ Following Program P106's =fiber.c= frame audit (=1,600= total =___OFD=s across =
   - *Interleaved ABBA (=N=11=, =p12=, under external load ~12)*: =ht_select_4ch_fanin= *=25,040,756 -> 26,956,827 ops/s (+7.65%, peak 41.63M ops/s)=*; =N=3= Rust Tokio H2H (=w=12=, 18 matched workloads, load ~13) achieved *=9/18 wins, geomean=1.13x=*, highlighted by =ht_select_4ch_fanin= *=39.81M vs 25.60M ops/s (1.55x, p99 40us vs 50us)=*, =ht_abort_cancel_sleep= *=6.35x=*, =ht_spawn_blocking_4k= *=3.57x=*, =ht_fiber_fanout_100k= *=1.32x=*, =ht_generator_stream= *=1.22x=*, =ht_async_unix_echo= *=1.07x=*, =ht_async_tcp_echo= *=1.05x=*, =ht_async_dns_resolve= *=1.05x=*, and =ht_async_tcp_select_mux= *=1.04x (p99 1,620us vs 4,696us)=*.
 - *Gate G7 (Linear Git History & CI)*:
   - =tao3k/gambit@modern-c= pushed linearly (=77b89f201a1a01804424133e2647ef416cf8b05a=, =PARENTS=1=, =REMOTE_MATCH=1=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=); P107 =Multicore Formal & Weak-Memory Verification= CI confirmed green (=49132125778=).
+
+* 218. Program P109 (Stage M157 / Phase C210): Zero-OFD Generic Multi-Endpoint Select, Arm Reg/Unreg & 6-Slot Cyclic Timed Barrier
+
+** Architecture & Implementation (=tao3k/gambit@bc46ad8533=)
+
+- *Zero-OFD Polymorphic Arm Registration & Unregistration (=lib/gambit/fiber/select-arms.scm=, =413= lines <= 1,000, =-103= lines)*:
+  - Split =%select-register-all!= (*=40 -> 4 OFD [-90%]=*) and =%select-unregister-all!= (*=14 -> 0 ___OFD=*) into zero-OFD per-arm dispatchers =%select-reg-one!=, =%select-reg-one-io!=, =%select-reg-one-sync!=, =%select-unreg-one!=, =%select-unreg-one-io!=, and =%select-unreg-one-sync!= (all *=0 ___OFD=*), reusing =%ch-single-unregister!= for both bounded channels and tickers and introducing in-place zero-allocation =%select-unlink-entry=.
+- *State-Packed Generic Select (=lib/gambit/fiber/select.scm=, =795= lines <= 1,000)*:
+  - Introduced reusable 5-slot park context =pctx = #(regs entry deadline tnode io-gens)= (shared across =%select-generic-park-loop!= and =%select-tcp4-slow-loop!=, single extra arg to =##continuation-capture=, fresh =(est . fk)= per round for anti-ABA safety, SATB-safe =entry=/=tnode= clear on abort/wake) and 8-slot =gctx= with zero-allocation =%select-try-poll-into!= payload handoff.
+  - Kept inline ops validation on the fast hit path while tail-calling =%select-ops-generic-wait!= on miss, shrinking =%select-ops-generic!= from *=45 OFD (20w) -> 16 OFD (13w)=* with exact =+0.0 B/op= fast-hit allocation parity and =-63.3 B/op= savings on timed generic select parks.
+- *6-Slot Cyclic Timed Barrier (=lib/gambit/fiber/barrier.scm=, =459= lines <= 1,000, =-42= lines)*:
+  - Folded =entry=, =tbox=, =info=, =(cons bar info)=, and =(cons bar entry)= into a single 6-slot timed-entry vector =#(est fk 'timeout tnode bar deadline)= (eliminating 4 heap allocations per timed barrier park, =-160.0 B/op [-7.48%]=), passed directly as ='barrier-timeout= timer payload to =%bar-timeout-entry!=.
+  - Deduplicated 7 repeated wake loops into =%bar-wake-list!= and leader checks into =%bar-try-leader!=, split =fiber-barrier-wait-timeout!= (*=22 -> 0 ___OFD=*) into =%bar-wait-timeout-fiber!= (*=0 ___OFD=*) and isolated cold =%bar-wait-timeout-os-thread!=, with strict pre-publish =entry[1]/entry[3]= writes before =est: 0 -> 1= CAS.
+- *Dedicated SMP Regression Tests (=lib/gambit/fiber/test/oneshot-stack.scm=)*:
+  - Added =14as= (polymorphic 7-endpoint generic =fiber-select-ops= covering channel recv/send, unbounded, broadcast, watch, notify, oneshot, timeout expiry & pre-deadline wake, =(##gc)=, and SRFI-226 marks) and =14at= (6-slot cyclic timed barrier covering 4-party 25-generation leader/follower conservation, concurrent timeout slot refunds, zero-timeout check, =(##gc)=, SRFI-226 marks, and OS-thread fallback).
+
+** Verification & Benchmark Results (Gates G3–G7)
+
+- *Gate G3 (Three-Layer Red-Blue Formal Verification)*:
+  - *Lean 4* ([[file:models/lean/FiberP109GenericSelectBarrierZeroOfdProof.lean][FiberP109GenericSelectBarrierZeroOfdProof.lean]]): *=LEAN4_RC=0=, 0 errors, 0 warnings, 0 =sorry=* (=-DwarningAsError=true=, =6.07s=; 10 Blue unbounded theorems + 4 Red witnesses covering =pctx= pre-publish linearizability, anti-ABA round isolation, exact prefix-rollback waiter conservation, unlink length safety, fair rotation bijectivity, zero-zombie =gctx[7]= handoff, unbounded barrier participant conservation, no-double-refund, 5-state timed-entry single-wake/clean teardown, and exact =timeout=0= leader semantics).
+  - *Quint* ([[file:models/quint/fiber_p109_generic_select_barrier_zero_ofd.qnt][fiber_p109_generic_select_barrier_zero_ofd.qnt]]): *8/8 Red-Blue tests (3.09s)* + *Apalache SMT (=--max-steps=6=, unbounded =int=): =NoError= (24.50s)* + *40-way Rust MC: 100,000,000 transitions (=40 x 50,000 x 50=), =40/40 PASS=, 0 violations*.
+  - *CBMC 6.11 PSO* ([[file:models/cbmc/fiber_p109_generic_select_barrier_zero_ofd_pso.c][fiber_p109_generic_select_barrier_zero_ofd_pso.c]], =--mm pso=, zero =&=-pointer passing): *=VERIFICATION SUCCESSFUL (0/17 failed, RC=0, 4.31s)=* + *8/8 Red-Team mutants killed (=RC=10=)* covering missing generic select Dekker fence, late =fk= write, reused entry ABA, non-atomic claim, blind barrier refund, late barrier =fk= write, non-atomic leader-vs-timer claim, and leaked =tnode= on abort.
+- *Gate G4 (Build & Hygiene)*:
+  - Clean rebuild =gambit/fiber= (C + JS): *=0 warnings / 0 errors=*, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=; distinct Mach-O UUID =AA768581-5EE1-36B1-844C-CA4F0794FFBB= vs pinned P108 =5C33E1B1-2C82-330C-85C5-0B07BECAFF95= (total =fiber.c= OFDs =1,489 -> 1,409 [-80]=).
+- *Gate G5 (Full 24-Run SMP Regression Matrix — =24/24 PASS=, =SRFI_DIRTY=0=)*:
+  - =fiber/test= (=p=1, 4, 8, 12=), standalone =oneshot-stack= (=p=1, 4, 8, 12=, incl. =14as–14at=), =effect/test= (=p=1, 4, 8, 12=), =srfi/226/test= (=p=1, 4, 8, 12=, =p12= verified 3/3 in =2.19–2.40s=), and all 4 external =srfi-oneshot-continuations= suites (=p=4, 12=, =SRFI_DIRTY=0=).
+- *Gate G6 (Standalone =~~lib= UUID-Isolated Benchmarks, =AA768581= vs pinned P108 =5C33E1B1= & Rust Tokio)*:
+  - *Deterministic =p1= Allocation Reductions (0 GCs)*:
+    - =steady_generic_select_fast_hit=: =319.3 -> 319.3 B/op= (*=+0.0 B/op [0.00%]=*, zero fast-hit regression).
+    - =steady_generic_select_timed_park=: =3,460.4 -> 3,397.1 B/op= (*=-63.3 B/op [-1.83%]=*, =0 GCs=).
+    - =steady_barrier_wait_timeout_park=: =2,139.9 -> 1,979.9 B/op= (*=-160.0 B/op [-7.48%]=*, =0 GCs=).
+    - *Compiled SRFI-226 Probes*: =prompt_push_pop=, =prompt_nested=, =mark_read_in_prompt=, =mark_push_read_pop= all *=0.0 B/op, 0 GCs=*.
+  - *Rust Tokio H2H (=N=3=, =w=12=, 18 matched workloads, host load ~5.6–5.9)*: *=10/18 wins, geomean=1.19x=*, highlighted by =ht_abort_cancel_sleep= *=6.03x=*, =ht_spawn_blocking_4k= *=4.81x=*, =ht_select_4ch_fanin= *=40.13M vs 28.21M ops/s (1.42x, 0 GCs, p99 40us vs 54us)=*, =ht_generator_stream= *=101.78M vs 73.43M ops/s (1.39x, p99 51us vs 99us)=*, =ht_fiber_fanout_100k= *=1.29x=*, =ht_async_tcp_select_mux= *=1.21x (p99 1,438us vs 4,625us, 0 GCs)=*, =ht_sem_fast= *=1.11x (0 GCs)=*, =ht_async_pipe_pingpong= *=1.07x=*, =ht_async_unix_echo= *=1.06x=*, and =ht_async_dns_resolve= *=1.02x=*.
+- *Gate G7 (Linear Git History & CI)*:
+  - =tao3k/gambit@modern-c= pushed linearly (=bc46ad8533e2872cc76be826184c94ec8d3123fc=, =PARENTS=1=, =REMOTE_MATCH=1=, =FILES_OVER_1000=0=, =GIT_DIFF_SCM_HITS=0=); P108 =Multicore Formal & Weak-Memory Verification= CI confirmed green (=49138296060=).
