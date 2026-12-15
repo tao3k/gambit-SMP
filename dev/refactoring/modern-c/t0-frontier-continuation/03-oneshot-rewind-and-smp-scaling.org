@@ -1,0 +1,855 @@
+#+TITLE: T0 Frontier Continuation Architecture — Part 3: One-Shot Rewind, SATB & Multi-Core Scaling (Phases C20–C25)
+#+INDEX: [[file:../t0-frontier-continuation-architecture.org][T0 Frontier Continuation Architecture Index]]
+#+STARTUP: overview
+
+* 23. Open Concurrency Protocol Obligation: Multi-Shot Continuation In-Place Replay vs. Concurrent Downstream Consumer Read-Write Race (Kontinuum Cross-Thread Handoff)
+
+** 23.1 Bug Discovery & Exact Counterexample Trace
+During bounded Quint verification of Kontinuum's unified Scheme Tile Pipeline & SRFI-226
+effect-linearity model (=.data/kontinuum/dev/proofs/quint/tile-task-effect-safety/tile_task_effect_safety.qnt=),
+Quint exposed a genuine multi-shot delimited continuation concurrency race in *84 ms*
+(reproducible seed =0x67ad584bee771187=):
+
+- *Root Cause*: =frontier_continuation_smp.qnt= models the 3-state continuation header
+  (=ONE_SHOT_LIVE -> ONE_SHOT_CONSUMED | MULTISHOT_COW=) and SATB watermark shading,
+  but does *not* constrain mutation of a *shared output buffer / frame snapshot*
+  published by a pure multi-shot continuation once another core, fiber, or device task
+  has already begun consuming that snapshot.
+- *Minimal Counterexample Sequence* (4-task cross-core/cross-device DAG:
+  =task 1 (qkv)= -> =task 2 (linear RDMA/IO)=, independent pure multi-shot
+  =task 3 (pref-norm)=, downstream consumer =task 4 (tree-attn)= depending on ={2, 3}=):
+  1. =startTask(1)= -> =completeTask(1)=; =startTask(2)= -> =completeTask(2)=.
+  2. =startTask(3)= -> =completeTask(3)= publishes =buf[3]= (=taskState[3] = "done"=,
+     =bufWriter[3] = 0=).
+  3. =startTask(4)= verifies dependencies ={2, 3}= are ="done"=, enters ="running"=,
+     and actively reads =buf[3]= (=bufReaders[3] = {4}=).
+  4. *FAULT*: An unguarded multi-shot replay of =task 3= sees only
+     =taskState[3] == "done"= and =bufWriter[3] == 0=, re-enters ="running"=, and
+     mutates =buf[3]= *in-place* while =task 4= is still ="running"= reading =buf[3]=
+     -> *concurrent read-write data race & snapshot corruption* (violates both
+     =invNoReadWriteRace= and =invSnapshotImmutability=).
+
+** 23.2 Companion DEV SMP Quint Model & Negative Controls
+Recorded in =dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt=:
+
+- *Executable Counterexamples (=quint test=)*:
+  1. =inPlaceReplayWhileDownstreamReadingCounterexampleTest= --- deterministic
+     step-by-step reproduction of =seed=0x67ad584bee771187= proving
+     =not(invNoReadWriteRace)= and =not(invSnapshotImmutability)=.
+  2. =linearEffectReplayCounterexampleTest= --- deterministic reproduction of
+     replaying a consumed =ONE_SHOT_CONSUMED= side-effecting task (=task 2=),
+     violating =invNoLinearEffectReplay=.
+- *Randomized Counterexample Generator (=quint run=)*:
+  - =stepBuggyUnprotectedReplay= allows any SMP verification thread to synthesize
+    fresh randomized counterexample traces on demand via:
+    #+begin_src sh
+    quint run --step=stepBuggyUnprotectedReplay --invariant=allInvariants \
+      --max-steps=20 --max-samples=500 \
+      dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt
+    #+end_src
+- *Two Formally Sound Protocol Resolutions (Verified Zero-Violation in Safe =step=)*:
+  1. *Resolution A — Downstream Quiescence / Zero-Active-Readers Guard (=replayPureInPlace=)*:
+     In-place buffer/frame reuse by a =MULTISHOT_COW= replay is admissible *only if*
+     =bufReaders[slot] == {}= and every downstream consumer of that snapshot remains
+     ="pending"=.
+  2. *Resolution B — Immutable Published Snapshot + Fresh COW Fork Slot (=replayPureWithCowFork=)*:
+     When any downstream consumer is actively reading =buf[3]=, a concurrent multi-shot
+     replay *must* allocate a fresh COW output slot (e.g., =buf[5]=) instead of reusing
+     =buf[3]= in-place, preserving snapshot immutability for concurrent readers across
+     SMP cores and accelerator streams.
+
+** 23.3 Open Runtime & Verification Obligations for Sibling SMP Threads
+When resolving this protocol obligation in the core Gambit SMP runtime / =(gambit effect)= /
+=(srfi 226)= continuation & fiber layers:
+1. Enforce that any =MULTISHOT_COW= promoted continuation chunk or published result
+   buffer is *strictly read-only (immutable)* to concurrent readers once published;
+   re-entering a promoted continuation across SMP workers must materialize a private
+   writable frame/buffer copy (Resolution B) unless reader-quiescence is atomically
+   proven (Resolution A).
+2. Add a corresponding Lean 4 refinement theorem (e.g.,
+   =MultishotReplaySnapshotImmutabilityRefinement.lean=) and CBMC =--mm pso= weak-memory
+   C harness with negative mutants =INJECT_BUG_MULTISHOT_INPLACE_WRITE_OVER_ACTIVE_READER=
+   and =INJECT_BUG_MULTISHOT_REPLAY_LINEAR_ONESHOT= mirroring Phases C16--C19.
+3. Keep =dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt=
+   in the standard Quint regression gate:
+   #+begin_src sh
+   quint typecheck dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt
+   quint test dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt
+   quint run --invariant=allInvariants --max-steps=30 --max-samples=10000 \
+     dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt
+   #+end_src
+   - *Verified Receipt (Quint 0.33.0)*: =quint test= *5/5 passing* (=463ms=, both
+     counterexamples & all 3 positive witnesses); safe =step= *10,000 samples x 30 steps*
+     =[ok] No violation found= (*419ms* at =23,866 traces/sec=); buggy
+     =stepBuggyUnprotectedReplay= live counterexample caught in *130ms*
+     (=seed=0x38ea15afbf40a100=, =bufWriter[3]=3= while =bufReaders[3]={4}=,
+     =rwRaceFault=true=).
+
+* 24. Phase C20: One-Shot Fiber Continuation Stack Rewind, 2-Section Parked Recycling, Section 23 Multi-Shot Prefix Freezing & OCaml-5-Style Adversarial SMP Testing
+
+** 24.1 Core Runtime Architecture Upgrades (Upstream-Clean in =vendor/gambit=)
+1. *Exact Live Raw-Span Tracking + 2-Section Lock-Free Stack Recycling*
+   (=include/_gambit/{memory_state,global_state,header_end}.h.in=, =lib/setup.c=,
+   =lib/_mem/{configuration,section-claim,memory-lifecycle,heap-sections,allocation-limits,continuation-roots}.inc=):
+   - Added =raw_live_spans=, =parked_next=, and =parked_words= to =section_claim=, plus a
+     processor-private =parked_stack_list_= in =___pstate_mem_struct=.
+   - Added =___try_return_oneshot_fiber_cont= (exported via =___EXT=) for linear one-shot
+     =(gambit fiber)= continuations:
+     - Enforces pointer-adjacency non-aliasing proof
+       =(___BODY_AS(cont, ___tCONTINUATION) - ___SUBTYPED_BODY) + cont_alloc == top= so aliased
+       captures (=___R0 == handler_break= sharing an outer multi-shot =call/cc= frame) are never
+       reclaimed, and refuses reclamation whenever =satb_active_ != 0= or a deep (> 4 KiB / > 64 frames)
+       span is only partially copied.
+     - *Fast Path A*: zero-copy in-place stack-break rewind when the span sits directly above
+       =stack_break= on the carrier's own active =stack_msection=.
+     - *Fast Path B*: full-span chunk restore onto =stack_break= (or instant top-of-section reset
+       when =raw_live_spans == 1= on own section) + dead-span =raw_marks= clearing &
+       =raw_live_spans--= under =copy_gate=, with full write-barrier no-winding =denv= switch.
+   - Updated =___stack_limit()= Branch A to transfer short unpublished active suffixes (<= 100 words)
+     directly onto the new stack section (=parked_top = 0=), enabling =park_empty_active_stack_section=
+     and =reclaim_drained_parked_stack_section= to recycle drained parked stack sections locally
+     with *zero =ALLOC_MEM_LOCK()= and zero STW GC* once their last one-shot span is consumed.
+   - Replaced the two slow-path =(thread-yield!)= calls inside =%park-send-buf-cont!= and
+     =%park-recv-buf-slow!= in =lib/gambit/fiber/fiber.scm= with =(%os-sched-yield!)= (eliminating
+     any possibility of a nested =##continuation-capture= aliasing a freshly-captured one-shot fiber
+     continuation, a subtlety caught by Quint before writing C code).
+
+2. *Section 23 Multi-Shot Shared Metacontinuation Prefix Race Fix*
+   (=lib/srfi/226/{226#.scm,226.scm}=, =lib/gambit/effect/effect.scm=):
+   - Live audit of Section 23 exposed a genuine multi-shot SMP race in =srfi/226= + =gambit/effect=:
+     capturing a delimited continuation across an inner effect prompt (=handler = #f=) placed that
+     mutable =%mc-frame= into a shared =prefix=; when one concurrent shot exited via =%mc-return1= ->
+     =##continuation-try-rewind-prompt!=, it could rewind and overwrite =pframe->escape-k = #f=
+     in-place while a sibling SMP shot was still actively reading it.
+   - Added =%freeze-mc-prefix!= (promoting any =handler == #f= frame captured into =prefix=, plus
+     the delimiting =pframe= upon =resume-multishot= =MULTISHOT_COW= promotion, to immutable =#t=),
+     strictly enforcing Resolution B (immutable published snapshot + private COW frame restore).
+
+** 24.2 Dual 3-Layer Adversarial Formal Verification (All Kept in =gambit-SMP= Only)
+1. *Phase C20 One-Shot Stack Rewind & 2-Section Recycling*:
+   - *Quint* (=dev/refactoring/modern-c/models/quint/oneshot_fiber_stack_reclaim_smp.qnt=):
+     *10,000 / 10,000 traces x 45 steps, 0 violations* (=7.88s=, 1,269 traces/s; originally caught
+     the aliased-one-shot subtlety on trace #2,700 prior to C coding).
+   - *Lean 4* (=dev/refactoring/modern-c/models/lean/OneshotFiberStackReclaimRefinement.lean=):
+     *4 theorems, 0 =sorry=, 0 warnings* (=fresh_capture_excludes_aliasing=,
+     =oneshot_reclaim_preserves_multishot_and_satb=, =parked_section_recycle_soundness=,
+     =pingpong_two_section_steady_state=).
+   - *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/oneshot-fiber-stack-reclaim-smp/harness.c=):
+     *0 of 34 failed (=VERIFICATION SUCCESSFUL=)* + *4 / 4 PSO negative mutants caught*
+     (=INJECT_BUG_CLEAR_ALIASED_CONT=, =INJECT_BUG_RECLAIM_UNDER_SATB=,
+     =INJECT_BUG_RECYCLE_WITH_PARKED_TOP=, =INJECT_BUG_RECYCLE_WITHOUT_COPY_GATE_OR_PINS=).
+2. *Section 23 Multi-Shot Replay vs. Downstream Consumer R/W Race*:
+   - *Quint* (=dev/refactoring/modern-c/models/quint/multishot_replay_downstream_consumer_smp.qnt=):
+     =typecheck= PASS, =quint test= *5 / 5 passing*, safe =step= *10,000 samples x 30 steps, 0 violations* (=975ms=).
+   - *Lean 4* (=dev/refactoring/modern-c/models/lean/MultishotReplaySnapshotImmutabilityRefinement.lean=):
+     *4 theorems, 0 =sorry=, 0 warnings* (=resolution_a_quiescent_inplace_no_rw_race=,
+     =resolution_b_cow_fork_preserves_active_readers=, =linear_oneshot_exclusivity=,
+     =frozen_mc_prefix_excludes_inplace_rewind=).
+   - *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/multishot-replay-downstream-smp/harness.c=):
+     *0 of 23 failed (=VERIFICATION SUCCESSFUL=)* + *4 / 4 PSO negative mutants caught*
+     (=INJECT_BUG_MULTISHOT_INPLACE_WRITE_OVER_ACTIVE_READER=,
+     =INJECT_BUG_MULTISHOT_REPLAY_LINEAR_ONESHOT=,
+     =INJECT_BUG_NONATOMIC_ONESHOT_CLAIM_SMP=,
+     =INJECT_BUG_COW_FORK_ALIAS_ACTIVE_BUF=).
+
+** 24.3 Closing Gambit-Layer Adversarial SMP Concurrency Test Gaps (CPU-Adaptive, OCaml 5 =multicoretests=-Inspired)
+All concurrency test thread/worker counts were converted from hardcoded 12 to hardware-adaptive
+=(max 4 (min 16 (##current-vm-processor-count)))= / =(max 2 (min 8 (##current-vm-processor-count)))=
+so CI runners (2-core GitHub Actions) and 12--32 core workstations scale cleanly without thrashing:
+- =lib/srfi/226/test/test.scm= (Section 8): multi-core concurrent multi-shot composable replay with
+  frozen nested prompt prefix + active downstream immutable snapshot reader + concurrent =(##gc)=
+  (expanded =122 -> 126= tests per =p=).
+- =lib/gambit/effect/test/test.scm= (Section 9): multi-core linear one-shot =resume= race (strictly 1
+  winner, 0 double side effects) + concurrent multi-shot nested effect handler replay with frozen
+  prefix under concurrent =(##gc)= (expanded =93 -> 188= tests per =p=).
+- =lib/gambit/fiber/test/test.scm= (Section 14a--e): high-volume ping-pong + concurrent =(##gc)=
+  with explicit =##gc-oneshot-continuation-rewinds > 0= check, mixed multi-shot =call/cc= inside
+  yielding/migrating fibers, deep > 4 KiB (140-frame) recursive fiber stacks across channel
+  park/resume, Section 23 4-task multi-shot COW-fork downstream reader DAG, and OCaml-5
+  =QCheck-Lin=/=STM=-style randomized MPMC linearizability & exact single-consumer FIFO check across
+  =cap in {0, 1, 2, 4, 8, 16}= with lock-free =atomic-fxbox= uniqueness verification under =(##gc)=
+  (expanded =35 -> 43= tests per =p=).
+
+** 24.4 Full SMP Gate (1,920 Tests), Endurance & Multi-Core Breakthrough (Even Under Host Load 30--61)
+- Expanded SMP matrix (=p1/p4/p8/p12= across all 5 suites): *1,920 / 1,920 PASS* (+797 new checks vs
+  Phase C19's 1,123, *0 failed, 0 warnings*).
+- 12-core endurance: *15 / 15 x p12 x 100k fibers (1,500,000 fibers)*: *0 errors, 0 warnings*.
+- Multi-core benchmarks (Apple M2 Pro 8P+4E, measured even under heavy host load avg =30.19--61.46=):
+  - *True 12-Core Scaling & Full Tokio Sweep (=m256000=, =w=12=)*:
+    - =ht_effect_pingpong=: *w=8* =9.988M/s= (P99 *198us*, RSS *42.3 MiB* — down *-2.15x* from
+      =90.8 MiB=!) -> *w=12* *10.956M ops/s* (+9.7% true 12-core scaling, *BEATS Rust Tokio 1.54's
+      10.38M/s*, P50 *46us* vs Tokio =53.6us=, P99 *459us* vs Tokio =1.04ms= = *-2.27x* lower!).
+    - =ht_fiber_fanout_100k=: *w=8* =1.919M/s= -> *w=12* *2.687M ops/s* (+40% true 12-core scaling,
+      *1.70x Rust Tokio 1.54's 1.58M/s*, P50 *353us*, P99 = max = *828us* sub-millisecond vs Tokio's
+      =2.47ms= = *-3.0x* lower!).
+    - =ht_generator_stream=: *w=8* =29.19M/s= -> *w=12* *43.05M ops/s* (+47.5% true 12-core scaling,
+      P50 *24us*, P99 *190us*).
+  - *Default Heap GC Plunge*:
+    - =ht_effect_pingpong=: =w=1= dropped =4 -> 1 GC= (*0ms*, =13.4 MiB=, P99 =198--313us=);
+      =w=4= dropped to *1 GC* (*1ms*, *4.314M ops/s*, =19.1 MiB=); =w=8= dropped =14--16 -> 4--9 GCs=;
+      =w=12= dropped =24 GCs (138ms) -> 6--7 GCs (17--21ms)= (*-4.0x* GCs, *-6.6x--8.1x* GC pause time!).
+    - =ht_fiber_fanout_100k= (=w=12= default heap): dropped =21 -> 5--6 GCs= (*1.44M--1.78M ops/s*).
+
+* 25. Phase C21: Single-Section Circular Stack-Wrap Protocol (Default-Heap Zero-Overflow Breakthrough)
+
+** 25.1 Root-Cause Diagnosis of Remaining Default-Heap GCs
+Instrumentation of Phase C20 under default heap (=w=8=) revealed:
+- =reclaim_ok = 94=, =stack_alloc_new = 0=, =reclaim_empty = 32=, =stack_gc = 11=.
+- At startup on default heap, Gambit sizes the initial heap to ~2 msections per processor (1 heap + 1
+  stack), leaving *zero* free spare msections for a 2nd stack section per core. Consequently, whenever
+  any carrier filled its sole 512 KiB =stack_msection= (even with 511.5 KiB of dead reclaimed space
+  above its sole remaining 256-byte live parked fiber span!), =___stack_limit()= found
+  =parked_stack_list == 0= and =compute_free_heap_space_approximately() < ___MSECTION_SIZE=, forcing
+  a full Stop-The-World GC across all 8--12 cores.
+
+** 25.2 Single-Section Circular Stack-Wrap Implementation (Upstream-Clean in =vendor/gambit=)
+4 surgical files in =vendor/gambit/lib/_mem/= (=section-claim.inc=, =heap-sections.inc=,
+=continuation-roots.inc=, =allocation-limits.inc=, zero =gambit.h= ABI change):
+1. *Tight Upper/Lower Span Bounds (=raw_low=, =raw_high=, =raw_wrap_low=)*:
+   - Added =raw_wrap_low= to =section_claim= and centralized 64-bit word-skipping mark reclamation
+     in =raw_stack_reclaim_span_locked=, keeping =raw_high= strictly tight at the highest remaining
+     live span as older spans above it are consumed.
+   - Updated =___publish_raw_stack_span= to validate wrapped disjointness
+     (=top >= alloc_stack_limit= and =brk < claim->raw_wrap_low=).
+2. *In-Place Circular Wrap inside =___stack_limit()=*:
+   - Before requesting a new msection or taking =ALLOC_MEM_LOCK()=, when =stack_msection != heap_msection=,
+     =satb_active_ == 0=, =source_pins == 0=, =FIRST_BREAK_FRAME_STACK_MSECTION == 0=, and the active
+     unpublished suffix is short (=<= 100= words) with ample unmarked headroom above
+     =new_floor = (raw_live_spans == 0) ? base : (raw_high + ___FRAME_ALIGN)=, wraps the active frames
+     directly back to =top_break = alloc_stack_start - ___FIRST_BREAK_FRAME_SPACE= and raises
+     =alloc_stack_limit = new_floor= (sealing and protecting all lower live spans).
+   - Zero extra msections, zero =ALLOC_MEM_LOCK()=, zero STW GC!
+3. *Automatic Floor Restoration*:
+   - As soon as the lower parked span(s) below =alloc_stack_limit= are consumed
+     (=raw_live_spans == 0 || raw_low >= alloc_stack_limit=), =___try_return_oneshot_fiber_cont=
+     restores =alloc_stack_limit = own_base= and =___ps->context->stack_limit = own_base + ___MSECTION_FUDGE=,
+     returning the full 512 KiB half for the next cycle.
+
+** 25.3 3-Layer Adversarial Formal Verification (Phase C21, Kept in =gambit-SMP= Only)
+- *Quint* (=dev/refactoring/modern-c/models/quint/circular_stack_msection_wrap_smp.qnt=):
+  *10,000 / 10,000 traces x 45 steps, 0 violations* (=6,899ms=, 1,449 traces/s; verifies
+  =inv_no_overlap=, =inv_floor_protects_lower_spans=, =inv_active_below_wrap_low=,
+  =inv_live_count_exact=, =inv_satb_pinned_alive=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/CircularStackWrapRefinement.lean=):
+  *4 theorems, 0 =sorry=, 0 warnings* (=wrap_preserves_lower_span_disjointness=,
+  =post_wrap_publish_strictly_disjoint=, =floor_restore_soundness=,
+  =single_section_pingpong_zero_overflow=).
+- *CBMC (=--mm pso --unwind 4=)* (=tests/contracts/modern-c/gc-ffi/circular-stack-wrap-smp/harness.c=):
+  *0 of 14 failed (=VERIFICATION SUCCESSFUL=)* + *4 / 4 PSO negative mutants caught*:
+  =INJECT_BUG_WRAP_WITHOUT_RAISING_FLOOR=, =INJECT_BUG_WRAP_UNDER_SATB=,
+  =INJECT_BUG_WRAP_WITHOUT_PINS_CHECK=, =INJECT_BUG_RESTORE_FLOOR_WITH_LIVE_LOWER_SPAN=.
+
+** 25.4 Full SMP Gate (1,920 Tests), Endurance & Default-Heap Multi-Core Breakthrough
+- Expanded SMP matrix (=p1/p4/p8/p12=, all 5 suites): *1,920 / 1,920 PASS* (*0 failed, 0 warnings*).
+- 12-core endurance: *15 / 15 x p12 x 100k fibers (1,500,000 fibers)*: *0 errors, 0 warnings*.
+- *Default-Heap Multi-Core Results (ZERO =-:m256000= flag, Apple M2 Pro 8P+4E, load avg 13.85--46.82)*:
+  - =ht_effect_pingpong= (true monotonic scaling across =w=1 -> 4 -> 8 -> 12= on default heap!):
+    - =w=1=: *2.360M ops/s*, *0 GCs (0ms)*, P50 *38us*, P99 *65us*, max *67us*, RSS *12.6 MiB*.
+    - =w=4=: *5.300M ops/s*, *1 GC (0ms)*, P50 *53us*, P99 *175us*, max *493us*, RSS *17.5 MiB*.
+    - =w=8=: *8.451M ops/s* (*+6.56x* vs C19 default heap!), *1 GC (1ms)* (down from 14--16 GCs / 42ms!),
+      P50 *52us* (beats Tokio 53.6us), P99 *427us* (*-2.44x* lower than Tokio 1.04ms!), RSS *22.0 MiB*.
+    - =w=12=: *9.369M ops/s*, *2 GCs (1ms)* (down from 24 GCs / 138ms = *-12x* GCs, *-138x* pause!),
+      P99 *816us* (*beats Tokio 1.04ms on default heap!*), RSS *30.8 MiB*.
+  - =ht_fiber_fanout_100k= (default heap, beating Rust Tokio 1.54's =1.58M/s= at EVERY worker count!):
+    - =w=1=: *2.680M ops/s* (P99 *912us* sub-ms, *1.70x* Tokio).
+    - =w=4=: *3.394M ops/s* (P50 *247us*, P99 *1.418ms*, *2.15x* Tokio).
+    - =w=8=: *2.412M ops/s* (5 GCs / 6ms, *32.8 MiB*, *1.53x* Tokio).
+    - =w=12= (cold start, no pre-gc): *2.581M ops/s* (P50 *296us*, *3 GCs / 6ms* — down *-7x* from 21 GCs!,
+      *39.7 MiB*, *1.63x* Tokio).
+  - =ht_generator_stream= (default heap): =w=1= *11.19M/s* (*0 GCs*, max *23us*), =w=4= *34.79M/s*
+    (*1 GC / 0ms*, P99 *78us*), =w=8= *37.45M/s* (*1 GC / 1ms*, P99 *177us*, *23.1 MiB*).
+  - =lexa_cap_tail= (default heap): =w=8= *100.94M/s* (*0 GCs*, P99 *236us*), =w=12= *98.54M/s* (*0 GCs*).
+
+* 26. Open Concurrency Protocol Obligation: Gerbil-SMP =:std/sync/fiber= Lost Cascade Wakeup on Work-Stealing & 12-Core Synchronization with Gambit Phase C18--C21 (Kontinuum 8c vs. 12c Audit)
+
+** 26.1 Empirical Bug Discovery on Real Apple M2 Pro Silicon (=p8= & =p12=)
+During Kontinuum's 8-P-core vs. 12-core (=8P+4E= saturated) real workload audit against
+=.data/worktrees/gerbil-smp/src/std/sync/fiber.ss=, we discovered and 100%-reproduced a
+genuine *work-stealing cascade-wakeup starvation bug* whenever a single fiber wakes from a
+brief serial phase (e.g., Metal GPU prefill / tool I/O wait, >= 20 ms during which idle
+workers park on =park-cv=) and spawns parallel child tasks into its local Chase-Lev =WSDeque=:
+
+- *Live Empirical Reproducer on Apple M2 Pro (=gerbil-smp/build/bin/gxc -O -exe=)*:
+  - =workers=8, sleep=0.0s, tasks=8=: *8/8 workers active* (=68.83 ms=, =dist=#(1 1 1 1 1 1 1 1)=).
+  - =workers=8, sleep=0.02s, tasks=8=: *ONLY 2/8 workers active* (*6 cores permanently parked asleep!*, =101.17 ms=, =dist=#(0 4 0 0 0 0 0 4)=).
+  - =workers=12, sleep=0.0s, tasks=12=: *11/12 workers active* (=37.68 ms=).
+  - =workers=12, sleep=0.02s, tasks=12=: *ONLY 2/12 workers active* (*10 out of 12 cores — 83.3% of the machine — permanently parked asleep!*, =84.12 ms = 2.23x slower=, =dist=#(6 0 0 6 0 0 0 0 0 0 0 0)=).
+  - =workers=12, sleep=0.05s, tasks=64=: *ONLY 4/12 workers active* (=48.98 ms= vs. =19.42 ms = 2.52x slower=, =dist=#(16 17 15 16 0 0 0 0 0 0 0 0)=).
+- *Exact Source Root Cause* (=.data/worktrees/gerbil-smp/src/std/sync/fiber.ss=):
+  - Lines *1113--1120* (main =%worker-loop= spinning->working transition) and lines *1145--1152*
+    (Dekker park double-check =ok2= recovery path): when a woken thief worker (=w1=) steals a
+    task from a peer's deque (=deques[victim]=), the cascade wakeup guard checks *only*:
+    #+begin_src scheme
+    (or (fx> (ws-deque-size local-dq) 0)
+        (not (lf-queue-empty? global-q)))
+    #+end_src
+  - Because =local-dq= is the *thief's own empty deque* and =global-q= is empty (all remaining
+    runnable tasks reside in =deques[victim]=), =%sched-wake-one!= is never called. Once the
+    spawning worker enters =%eff-park-nursery=, =SPIN=0=, =WAKING=0=, and all remaining
+    =W - 2= workers remain asleep until =%sched-shutdown-parkers!=.
+- *Secondary 12-Core Throughput Gap Identified in the Same Audit*:
+  - =gerbil-smp/src/std/sync/fiber.ss= still lacks Gambit Phase C18--C21 upgrades: line =1135=
+    still calls non-yielding =(thread-yield!)= (instead of OS =sched_yield()=), lines =392/262=
+    perform unbatched per-fiber =Nursery.active= atomics (instead of Phase C18 =+32= credits),
+    and lines =1035--1049= lack Phase C19 =num_searching <= W/2= steal throttling. On Kontinuum's
+    =bench-smp-fiber= 100k COW fiber fanout, =gerbil-smp= regressed =-24.2%= from =415.7 k/s=
+    (=p8=) to =315.2 k/s= (=p12=), whereas Gambit Phase C21 native =(gambit fiber)= achieves
+    *2.581M ops/s* on all 12 cores on default heap!
+
+** 26.2 Companion DEV SMP Quint Model, 3 Counterexamples & Rayon/Tokio Theorem
+Recorded in =dev/refactoring/modern-c/models/quint/fiber_steal_cascade_wakeup_smp.qnt=:
+
+- *Executable Counterexamples (=quint test=)*:
+  1. =buggyMainStealDropsCascadeTest= --- reproduces exact =2/W= core starvation at
+     =fiber.ss:1113--1120= (violates =invWorkConservingCascade= and =invNoDroppedCascadeFault=).
+  2. =buggyParkDoubleCheckStealDropsCascadeTest= --- reproduces exact =2/W= starvation on
+     the Dekker double-check steal recovery path at =fiber.ss:1145--1152=.
+  3. =buggyVictimOnlyCheckMissesThirdDequeTest= --- *subtle formal discovery caught by Quint
+     in 329 ms (=seed=0xe19b6f80db078642=)*: even checking =(ws-deque-size victim-dq) > 0=
+     *still fails* across 3 workers! When =deques[0]=1= and =deques[1]=1=, thief =w3= steals
+     the sole task from =deques[1]=, sees =deques[1]==0=, and drops the cascade while =w2=
+     remains parked asleep with =deques[0]=1= unserviced!
+- *Formally Proven Fix (Unconditional Rayon/Tokio Cascade Rule)*:
+  - Whenever the last searching worker transitions =SPIN: 1 -> 0= (or recovers from Dekker
+    double-check =ok2 = #t=) upon claiming a task while =sleepCount > 0=, it *must*
+    unconditionally call =%sched-wake-one!= (without restricting the guard to =local-dq= or
+    =victim-dq= alone). A single unnecessary wakeup on the very last task performs one bounded
+    scan and cleanly re-parks, guaranteeing =invWorkConservingCascade= inductively across all
+    interleavings.
+- *Verified Receipt (Quint 0.33.0)*:
+  - =quint typecheck=: PASS.
+  - =quint test=: *5/5 passing* (=153 ms=, 3 negative counterexamples + 2 positive witnesses).
+  - Safe =step= (=--invariant=allInvariants --max-steps=30 --max-samples=10000=):
+    =[ok] No violation found (4,755 ms at 2,103 traces/sec)=.
+  - Buggy =stepBuggyLocalDequeOnlyCascade= live counterexample caught in *83 ms*
+    (=seed=0x9a6405def75267e8=, =wState={0:BUSY, 1:SLEEPING, 2:SLEEPING, 3:BUSY}=,
+    =deques[0]=1=, =wakingBit=false=, =starvedWakeupFault=true=).
+
+** 26.3 Open Runtime & Verification Obligations for Sibling SMP / Gerbil-SMP Threads
+1. Fix =.data/worktrees/gerbil-smp/src/std/sync/fiber.ss= lines =1113--1120= and =1145--1152=
+   to apply the unconditional Rayon/Tokio steal-cascade wakeup rule (and replace line =1135=
+   =(thread-yield!)= with OS =sched_yield()=), OR delegate Gerbil =:std/sync/fiber='s core
+   work-stealing scheduler directly to Gambit Phase C21 =(gambit fiber)= with the verified
+   adaptive parker.
+2. Add a corresponding Lean 4 theorem (=FiberStealCascadeWakeupRefinement.lean=) and CBMC
+   =--mm pso= weak-memory harness with negative mutants
+   =INJECT_BUG_CASCADE_LOCAL_DQ_ONLY= and =INJECT_BUG_CASCADE_VICTIM_DQ_ONLY=, plus a
+   post-sleep =N=-task regression test asserting all =W/W= workers activate on =p8= and =p12=.
+3. Regression gate command:
+   #+begin_src sh
+   quint typecheck dev/refactoring/modern-c/models/quint/fiber_steal_cascade_wakeup_smp.qnt
+   quint test dev/refactoring/modern-c/models/quint/fiber_steal_cascade_wakeup_smp.qnt
+   quint run --invariant=allInvariants --max-steps=30 --max-samples=10000 \
+     dev/refactoring/modern-c/models/quint/fiber_steal_cascade_wakeup_smp.qnt
+   #+end_src
+
+* 27. Phase C22: SATB Stack-Watermark One-Shot Rewind, Same-Section Fast Path & Fused Zero-Hop Direct Switch (Full Default-Heap Cold-Start Sweep of Rust Tokio 1.54)
+
+** 27.1 Root Causes Eliminated
+1. *Cold-Start Sticky SATB Disabling Stack Recycling*: Loading compiled =.o1= modules on cold start
+   can arm concurrent SATB major marking (=satb_active_ = 1=). Previously both
+   =___try_return_oneshot_fiber_cont= and =___stack_limit()= circular stack wrap aborted whenever
+   =satb_active_ != 0=. Auditing every =satb_buf_= consumer in =vendor/gambit/lib/_mem/= proved
+   that every drain invokes =major_shade_obj_q(..., track_nonstatic = 0)= using address-only mature
+   lookup (never dereferencing young =stack_msection= continuations). The sole SATB soundness
+   requirement is the ZGC Stack Watermark invariant: shading all ordinary root runs of every
+   restored frame plus =cont_denv= before mutator execution resumes.
+2. *Same-Section Fast Path Overhead*: 99.9% of 2-fiber ping-pong switches hit Fast Path B on the
+   carrier's own active =stack_msection=. Previously Fast Path B routed through generic
+   =lock_source_stack_frame= / =read_admitted_stack_frame= and re-verified =raw_stack_mark_at=.
+   Phase C22 adds a direct single-=copy_gate= =same_section= fast path.
+3. *Multi-Hop Scheme<->C Ping-Pong Dispatch*:
+   - =%ch-send-fast-c!= previously returned claimed =rk= back to Scheme to place into =ctx.lifo=.
+     Phase C22 fuses empty-=ctx.lifo= placement directly inside =%ch-send-fast-c!= (returning =#t=).
+   - =%ch-park-recv-and-pop-c!= and =%yield-push-and-pop-c!= previously returned popped =%fiber-k=
+     to Scheme for =%fiber-k?= -> =%free-fk!= -> =%return-oneshot!= (3 separate C-code hops).
+     Phase C22 recycles =%fiber-k= into =ctx.fk-pool= strictly *before* calling
+     =___try_return_oneshot_fiber_cont= and jumps directly via =___JUMPEXTPRM= inside the same
+     single C block (with exact pool rollback if reclaim declines).
+
+** 27.2 3-Layer Adversarial Formal Verification (All Clean)
+- *Quint* (=dev/refactoring/modern-c/models/quint/satb_watermark_fused_direct_switch_smp.qnt=):
+  =10,000= traces, 0 violations (=677 ms= at =14,771= traces/s, =seed=0xfe07131de05c1d90=),
+  verifying =invNoLostMatureObject=, =invNoYoungDerefInSatb=, =invNoDanglingFkPointer=,
+  =invNoDuplicateResume=, and =invNoLostWakeup=.
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/SatbWatermarkFusedSwitchRefinement.lean=):
+  4 machine-checked theorems, *0 =sorry=*, 0 warnings:
+  =address_only_satb_drain_no_young_uaf=, =watermark_shading_preserves_satb_tricolor=,
+  =fused_recycle_before_reclaim_no_dangling=, and =fused_send_lifo_linearizability=.
+- *CBMC* (=tests/contracts/modern-c/gc-ffi/satb-watermark-fused-switch-smp/harness.c=):
+  =--mm pso --unwind 4=: =0 of 15 failed= (=VERIFICATION SUCCESSFUL=) + *4/4 negative PSO mutants
+  caught* (=INJECT_BUG_SKIP_WATERMARK_SHADE=, =INJECT_BUG_RECYCLE_FK_AFTER_RECLAIM=,
+  =INJECT_BUG_CLOBBER_OCCUPIED_LIFO=, =INJECT_BUG_DEREF_YOUNG_IN_SATB=).
+
+** 27.3 Runtime Changes (Zero =gambit.h= ABI Changes)
+- =vendor/gambit/lib/_mem/allocation-limits.inc=: Enable single-section circular stack wrap across
+  concurrent SATB cycles (active unpublished suffix preserves all stack roots verbatim).
+- =vendor/gambit/lib/_mem/continuation-roots.inc=: Add ZGC Stack Watermark shading of restored
+  frame roots + =cont_denv= when =satb_active_ != 0= and direct single-=copy_gate= =same_section=
+  fast path in =___try_return_oneshot_fiber_cont=.
+- =vendor/gambit/lib/gambit/fiber/fiber.scm=: Fuse empty-=ctx.lifo= placement inside
+  =%ch-send-fast-c!= and recycle-before-reclaim + =___JUMPEXTPRM= direct switch inside
+  =%ch-park-recv-and-pop-c!= and =%yield-push-and-pop-c!=.
+
+** 27.4 Verification & Cold-Start Default-Heap Benchmark Results (Zero =-m= Flags, Zero Pre-GC)
+- *Build*: =mem.o=, =libgambit.a=, =gsi=, =gambit/fiber= built with *0 errors, 0 warnings*;
+  upstream hygiene check *0 forbidden matches*.
+- *SMP Test Matrix*: *1,920 / 1,920 PASS* (=p1/p4/p8/p12= across =srfi/230=, =srfi/226=,
+  =gambit/concurrent=, =gambit/effect=, =gambit/fiber=, 0 warnings).
+- *100k-Fiber Endurance*: *15 / 15 x p12 x 100k* (=1,500,000= fibers, 0 errors, 0 warnings).
+- *Explicit SATB-Active Torture (=p12=)*: =SATB_TORTURE=PASS= with =119,974 / 120,000= (99.98%)
+  one-shot continuation rewinds and 0 corrupted mature anchors under heavy concurrent heap churn.
+- *Cold-Start Default-Heap Benchmarks* (Apple M2 Pro 8P+4E, load average =12.42=, ZERO =-:m256000=,
+  ZERO pre-=(##gc)=, best of 3 runs):
+  | Workload | Rust Tokio 1.54 (=w=12=) | Gambit C22 =w=1= | Gambit C22 =w=4= | Gambit C22 =w=8= (default P-cores) | Gambit C22 =w=12= |
+  |---|---:|---:|---:|---:|---:|
+  | =ht_effect_pingpong= | =10.38M/s= (P50 =53.6us=, P99 =1,040us=) | =2.434M/s= (P50 =38us=, P99 =49us=, 0 GC) | =8.489M/s= (P50 =41us=, P99 =60us=, 1 GC/0ms) | *=12.646M/s=* (P50 =43us=, P99 *=163us=*, 22.1 MiB) | *=10.933M/s=* (P50 =47us=, P99 *=303us=*, 25.6 MiB) |
+  | =ht_generator_stream= | =45.35M/s= | =10.803M/s= (P50 =17us=, 0 GC) | =35.211M/s= (P50 =18us=, 1 GC/0ms) | *=57.915M/s=* (P50 =18us=, P99 *=63us=*, 25.8 MiB) | =44.210M/s= (P50 =19us=, P99 =268us=, 30.3 MiB) |
+  | =ht_fiber_fanout_100k= | =1.58M/s= (P50 =468us=, P99 =2,470us=) | =2.679M/s= (P50 =291us=) | *=3.939M/s=* (P50 =218us=) | *=3.421M/s=* (P50 =246us=, P99 *=1,305us=*, 33.1 MiB) | *=2.884M/s=* (P50 =280us=, P99 *=2,397us=*, 42.0 MiB) |
+
+* 28. Phase C23: Heterogeneous P/E Straggler Spill, Adaptive OS Futex/Ulock Parker, Symmetric Lock-Free =tx-fast= & Deep SMP Bug Elimination
+
+** 28.1 Root Causes Eliminated
+1. *Heterogeneous 8P+4E Straggler Trapping*: Per-pair completion profiling on Apple M2 Pro (8P+4E)
+   showed =w=12= ping-pong pairs spreading =34.0--80.2 ms= (=2.36x=) vs =w=8= (=1.53x=): 4 pairs
+   resident on slow E-cores remained permanently trapped inside private non-stealable =ctx.lifo=
+   slots while fast P-cores finished early and spun idle. Phase C23 adds idle-searcher-aware
+   E-core straggler spill (=wid >= pcores=, =(ticks & 63) == 63= when =searching > 0 || waiters > 0=),
+   exposing straggler pairs to =ctx.dq= so idle P-cores steal them within ~30 us while leaving
+   homogeneous P-core runs (=w <= pcores=) at zero overhead.
+2. *Idle Carrier Spin Storm & Oversubscribed Starvation*:
+   - Replaces unbounded idle =sched_yield()= spinning with an off-heap (=calloc='d, GC-immovable)
+     adaptive OS parker (=__ulock_wait=/=__ulock_wake= on macOS, =SYS_futex= on Linux) wrapped in
+     =___BEGIN_BLOCKING_FFI ... ___END_BLOCKING_FFI=, guarded by Go/Tokio =wakep()= (=searching == 0=)
+     throttling, ARMv8-A RCsc =STLR+LDAR= zero-fence wakeups, Section 26 unconditional steal-cascade
+     wakeups, and tiered spin cushions (E-cores =8/16=, P-cores =32/128=).
+   - Inserts a cooperative Gambit =(thread-yield!)= immediately before OS parking so that whenever
+     a Gambit processor runs =device_select_impl/kevent= or =workers > VM processors= (e.g. CI
+     runners), sibling green carrier threads sharing a processor are never starved while holding
+     unflushed =nursery-batch= credits.
+3. *Asymmetric Channel Parking & Three Deep Concurrency Bugs Caught by Adversarial Stress*:
+   - Adds symmetric lock-free single-waiter =tx-fast= slot + fused zero-hop
+     =%ch-park-send-and-pop-c!= (mirroring =rx-fast=).
+   - *Bug A (Pointer-ABA on =tx-fast=/=rx-fast= Dekker Cancel)*: Replaced =CAS(slot, fk -> #f)= +
+     immediate =fk= recycle with ABA-free =___gc_atomic_slot_exchange(slot, #f, 4)= returning
+     =prev= in =ctx.picked-n= to wake safely with =%CH-RETRY= without mutating =prev->raw_k=.
+   - *Bug B (Slow-Path Channel FIFO Bypass, Section 14e)*: In =%park-recv-buf-slow!= and
+     =%park-send-buf-slow!=, direct handoff from =tx-fast=/=swq= or =rx-fast=/=rwq= could bypass
+     items concurrently pushed into the Vyukov ring. Fixed by waking both sides with =%CH-RETRY=
+     so ring order is strictly FIFO-linearizable.
+   - *Bug C (Pre-existing Stale =ctx.lifo= Across =%nursery-flush!= in =%sched-switch-next!=)*:
+     Caught via a 65,536-slot chronological C event ring. =%sched-switch-next!= cached
+     =(lifo (%wctx-lifo ctx))= *before* calling =(%nursery-flush! ctx)=; when =%nursery-flush!=
+     woke a nursery parent onto =ctx.lifo=, the prior =fk= was evicted to stealable =ctx.dq= yet
+     immediately freed by the stale local =lifo= (causing a rare ~1/100 =p=12= use-after-recycle
+     by a thief and dropping the newly woken parent). Fixed by flushing =nursery-batch= *before*
+     reading =ctx.lifo=.
+
+** 28.2 3-Layer Adversarial Formal Verification (All Clean)
+- *Quint* (=dev/refactoring/modern-c/models/quint/hetero_straggler_parker_txfast_smp.qnt=):
+  =10,000= traces, 0 violations (=999 ms=, =seed=0xf672cf59b544c1bc=).
+- *Lean 4* (=dev/refactoring/modern-c/models/lean/HeteroStragglerParkerTxfastRefinement.lean=):
+  4 machine-checked theorems, *0 =sorry=*, 0 warnings.
+- *CBMC* (=tests/contracts/modern-c/gc-ffi/hetero-straggler-parker-txfast-smp/harness.c=):
+  =--mm pso --unwind 4=: =0 of 15 failed= (=VERIFICATION SUCCESSFUL=) + *7/7 negative PSO mutants
+  caught* (=INJECT_BUG_PARKER_NO_DEKKER_FENCE=, =INJECT_BUG_CASCADE_VICTIM_ONLY=,
+  =INJECT_BUG_TXFAST_SKIP_RX_CHECK=, =INJECT_BUG_SPILL_DROPS_LIFO=, =INJECT_BUG_CANCEL_CAS_ABA=,
+  =INJECT_BUG_STALE_LIFO_ACROSS_NURSERY_FLUSH=, =INJECT_BUG_SLOW_RECV_BYPASSES_NONEMPTY_RING=).
+
+** 28.3 Runtime Changes (Zero =gambit.h= ABI Changes)
+- =vendor/gambit/lib/gambit/fiber/fiber.scm=: Single-file runtime upgrade covering off-heap
+  adaptive futex/ulock parker + pre-park =(thread-yield!)=, E-core straggler LIFO-to-DQ spill,
+  unconditional steal-cascade wakeup, symmetric lock-free =tx-fast= + ABA-free exchange cancel,
+  strict-FIFO slow-path =%CH-RETRY=, and =%sched-switch-next!= flush-before-LIFO-load fix.
+
+** 28.4 Verification & Cold-Start Default-Heap Benchmark Results
+- *Build & Hygiene*: =gambit/fiber= built with *0 errors, 0 warnings*; upstream hygiene check *0
+  forbidden matches*.
+- *Stress & Matrix Gates*:
+  - *400 / 400* clean =p=12= =gambit/fiber/test/test.scm= runs (300 + 100 post-tune, 0 crashes,
+    0 hangs, 0 Section 14e FIFO failures).
+  - *80 / 80* SMP matrix runs (=p1/p4/p8/p12= x 5 suites x 4 rounds = 1,920 assertions, 0 warnings).
+  - *15 / 15 x p12 x 100k* endurance (=1,500,000= fibers, 0 errors).
+  - *Explicit SATB-Active Torture (=p12=)*: =SATB_TORTURE=PASS=.
+  - *Oversubscribed Deadlock-Freedom Gate*: =-:p1= with =workers: 8= (=1.545M/s=), =-:p4= with
+    =workers: 12= (=0.990M/s=) --- *PASS, 0 hangs*.
+- *Per-Pair Straggler Spread (=w=12=)*: Reduced from C22's =2.36x= (=34.0--80.2 ms=) down to
+  *=1.38x--1.63x=* (=19.5--31.8 ms=, 2.52x faster wall-clock completion on 12-pair ping-pong).
+- *Cold-Start Default-Heap Benchmarks* (Apple M2 Pro 8P+4E, load average =12.01=, ZERO =-:m=,
+  ZERO pre-=(##gc)=, best of 3 runs):
+  | Workload | Rust Tokio 1.54 (=w=12=) | Gambit C23 =w=1= | Gambit C23 =w=4= | Gambit C23 =w=8= | Gambit C23 =w=12= |
+  |---|---:|---:|---:|---:|---:|
+  | =ht_effect_pingpong= | =10.38M/s= (P99 =1,040us=) | =2.361M/s= (P50 =39us=, P99 =53us=) | =7.958M/s= (P50 =42us=, P99 =136us=) | *=11.157M/s=* (P50 =44us=, P99 *=240us=*) | =8.775M/s= (P50 =49us=, P99 *=632us=*) |
+  | =ht_generator_stream= | =45.35M/s= | =10.490M/s= (P50 =18us=, P99 =22us=) | =34.033M/s= (P50 =18us=, P99 =30us=) | *=44.676M/s=* (P50 =18us=, P99 *=57us=*) | =39.841M/s= (P50 =19us=, P99 *=126us=*) |
+  | =ht_fiber_fanout_100k= | =1.58M/s= (P99 =2,470us=) | =2.624M/s= (P50 =298us=) | *=3.604M/s=* (P50 =251us=, P99 *=1,114us=*) | =2.771M/s= (P50 =221us=) | *=2.897M/s=* (P50 =244us=, P99 *=2,435us=*, *w=12 > w=8*) |
+  | =lexa_cap_tail= | --- | =17.107M/s= | =63.745M/s= | =106.766M/s= (P99 =163us=) | *=110.375M/s=* (P99 =216us=, *w=12 > w=8*) |
+
+* 29. Open Concurrency Protocol Obligation: Parallel STW Remark (=major_remark_phase_a_parallel=) Chez Remote-Inbox Split-Counter Quiescence Livelock (Kontinuum 12-Core 200k-Live-Fiber Stress Audit)
+
+** 29.1 Live Forensic Bug Discovery on Apple M2 Pro (=p12=, =-:p12,max-heap=4G=)
+During Kontinuum's million-scale True-SMP stress suite (=kontinuum-smp-million-bench=, compiled
+against =gerbil-smp/build/bin/gxc= linked to =family7-gambit-opt= =libgambit.dylib=), workloads
+=[1]= (3,000,000 parallel COW fibers), =[2]= (1,000,032 parallel SRFI-226 multi-shot COW forks),
+and =[3]= (1,000,032 parallel Fiber->Actor messages) passed across =p1/p4/p8/p12=, and workload
+=[4]= (=200,000 Simultaneously Live Suspended Fibers, 2x yield=) passed at =p1= (=677.0 ms=),
+=p4= (=439.8 ms=), and =p8= (=884.5 ms=), *but reproducibly hung forever at =p12=* (=6m29s+ at
+227.8% CPU=, live PID =67298=):
+
+- *Live macOS =sample 67298 1= Forensic Stack Trace & ARM64 Disassembly (=otool -tV libgambit.dylib=)*:
+  - *10 / 12 VM processors* (=Thread_36314728=, =Thread_36314730..36314738=): permanently blocked
+    inside =barrier_sync_noop + 216= (=nanosleep= / =__semwait_signal=) at the post-Phase-R-A
+    =BARRIER()= (=lib/_mem/collection-round.inc:769=).
+  - *2 / 12 VM processors* (=Thread_36314727=, =Thread_36314729=): spinning at 100% CPU each
+    (=227.8%= combined) inside =major_remark_phase_a_parallel + 868= (=0x1f114=:
+    =ldapr x0, [major_remark_working_]= -> =ldapr x0, [g->major_remote_pending]= -> =isb=), with
+    saved link register =+1564= (=0x1f3cc=, the return address immediately following
+    =bl _major_remote_flush_one=!).
+- *Exact Source Root Cause* (=.data/worktrees/family7-gambit-opt/lib/_mem/concurrent-major.inc=):
+  - Lines *1510--1511* and *1559--1562* check parallel termination by reading *two separate
+    atomics non-atomically*:
+    #+begin_src c
+    if (lcnt == 0 &&
+        ___WORD_LOAD_ACQUIRE(&vm->mem.major_remark_working_) == 0 &&
+        (!use_chez || ___WORD_LOAD_ACQUIRE(&g->major_remote_pending) == 0))
+      break;
+    #+end_src
+  - Meanwhile, lines *1527--1528* wake an idle worker from its Chez remote inbox via *two separate
+    release RMWs* (=major_remark_working_ += 1=, then =major_remote_pending -= take=), and lines
+    *1548--1549* steal from =major_mark_stack_= by decrementing =major_mark_stack_count_= *before*
+    incrementing =major_remark_working_= (while lines *1559--1562* omit =major_mark_stack_count_=
+    entirely!).
+  - *Exact 4-Step Interleaving (Fails Even Under Sequential Consistency!)*:
+    1. All workers idle with =working == 0=, =inboxes[1].count == 1=, =remote_pending == 1=.
+    2. Worker =w2= executes line =1560= (=major_remark_working_ == 0= -> TRUE) and is preempted
+       before line =1561=.
+    3. Worker =w1= drains =inboxes[1]= at lines =1527--1528= (=working: 0 -> 1=,
+       =remote_pending: 1 -> 0=).
+    4. Worker =w2= resumes at line =1561= (=major_remote_pending == 0= -> TRUE), *breaks out of
+       =major_remark_phase_a_parallel= permanently*, and parks at =BARRIER()= (=barrier_sync_noop=).
+    5. Worker =w1= scans its popped mature object, calls =major_remote_flush_one= (=+1564=!) to
+       route a mature child owned by =w2= into =inboxes[2]= (=remote_pending: 0 -> 1=), finishes
+       (=working: 1 -> 0=), and enters =while (working > 0 || remote_pending > 0)= (=+868=!).
+       Because =w2= already exited to =BARRIER()=, nobody will ever drain =inboxes[2]=, leaving
+       =w1= (and any other non-exited peer) spinning forever!
+- *Secondary Multi-Core Scalability Observation Recorded by the Same Audit*:
+  - In =kontinuum-smp-million-bench=, =[1] Parallel COW Fibers= peaked at =p4= (=1.303M/s=) and
+    regressed to =1.109M/s= (=p8=) / =0.720M/s= (=p12=), =[2] 1M SRFI-226 Multi-Shot COW Forks=
+    peaked at =p4= (=0.698M/s=) -> =0.616M/s= (=p8=) / =0.513M/s= (=p12=), and =[3] 1M Parallel
+    Fiber->Actor One-Way Messages (`->`)= regressed monotonically =566.2 k/s= (=p1=) -> =242.9 k/s=
+    (=p4=) -> =136.8 k/s= (=p8=) -> =142.8 k/s= (=p12=), pointing to global lock / actor-mailbox
+    synchronization overhead under high SMP core counts in =gerbil-smp= =:std/actor= (distinct
+    from Gambit C23 native =(gambit fiber)=).
+
+** 29.2 Companion DEV SMP Quint Model, 2 Counterexamples & Single-Word Atomic Inflight Theorem
+Recorded in =dev/refactoring/modern-c/models/quint/major_remark_chez_quiescence_smp.qnt=:
+
+- *Executable Counterexamples (=quint test=)*:
+  1. =buggySplitReadOrphanedInboxLivelockTest= --- exact deterministic replay of live PID =67298=
+     (=w2= exits to =BARRIER()=, =w1= routes to =inboxes[2]= via =major_remote_flush_one=, permanent
+     livelock violating =invNoPrematureExit=, =invNoOrphanedInboxLivelock=, and =invDrainableProgress=).
+  2. =buggySplitReadMarkStackPrematureExitTest= --- proves premature exit also leaks across
+     global =major_mark_stack_= handoffs when =w2= observes =working == 0= then =remotePending == 0=
+     while =markStack == 1=.
+- *Formally Proven Fix (Single-Word Atomic =g->major_remark_inflight= Quiescence Counter)*:
+  - Replace the split (=major_remark_working_=, =major_remote_pending=) termination check with a
+    *single 64-bit atomic counter* =I = working_workers + sum_d(inboxes[d].count) + mark_stack_count=:
+    - Prepared before Phase R-A =BARRIER()= as =I = w_cnt + major_mark_stack_count_=.
+    - Routing =n= items to =inboxes[dst]= (while WORKING): =___WORD_FETCH_ADD_ACQ_REL(&I, +n)=.
+    - Pushing =n= items to =major_mark_stack_= (while WORKING): =___WORD_FETCH_ADD_ACQ_REL(&I, +n)=.
+    - Draining =take= items from own inbox or =major_mark_stack_= while WORKING:
+      =___WORD_FETCH_ADD_ACQ_REL(&I, -take)=.
+    - Transitioning WORKING -> IDLE (empty local/inbox/stack): =___WORD_FETCH_ADD_ACQ_REL(&I, -1)=.
+    - Transitioning IDLE -> WORKING by draining =take >= 1= items from own inbox or =major_mark_stack_=:
+      *ONE single atomic RMW* =___WORD_FETCH_ADD_ACQ_REL(&I, 1 - take)=! Because =I >= take= prior
+      to the RMW, =I >= 1= holds throughout --- =I= *never visits =0= at any intermediate instant*!
+    - Quiescence exit condition: =___WORD_LOAD_ACQUIRE(&I) == 0= (monotonic zero-latch).
+- *Verified Receipt (Quint 0.33.0)*:
+  - =quint typecheck=: PASS.
+  - =quint test=: *3/3 passing* (=100 ms=, 2 negative counterexamples + 1 positive witness).
+  - Safe =step= (=--invariant=allInvariants --max-steps=30 --max-samples=10000=):
+    =[ok] No violation found (2,350 ms at 4,255 traces/sec, seed=0x649076fa4bf68e60)=.
+  - Buggy =stepBuggySplitRead= live counterexample caught automatically in *369 ms*
+    (=seed=0x24915587b24f3f1a=, =wState={0:EXITED, 1:IDLE, 2:WORKING}=, =inboxes[0]=1=).
+
+** 29.3 Open Runtime & Verification Obligations for Sibling Gambit-SMP Threads
+1. Patch =vendor/gambit/lib/_mem/concurrent-major.inc= (=major_remark_phase_a_prepare=,
+   =major_remote_flush_one=, =major_mark_stack_push_batch_ex= during Remark, and
+   =major_remark_phase_a_parallel=) to use the single-word atomic =g->major_remark_inflight=
+   quiescence counter with =1 - take= atomic handoff.
+2. Add a Lean 4 theorem (=MajorRemarkChezQuiescenceRefinement.lean=) and CBMC =--mm pso= weak-memory
+   harness with negative mutants =INJECT_BUG_SPLIT_WORKING_REMOTE_READ= and
+   =INJECT_BUG_NONATOMIC_IDLE_INBOX_DRAIN=, plus a 12-core 200k-live-suspended-fiber STW Remark
+   regression test (repeated 20x under =-:p12,max-heap=4G=).
+3. Regression gate command:
+   #+begin_src sh
+   quint typecheck dev/refactoring/modern-c/models/quint/major_remark_chez_quiescence_smp.qnt
+   quint test dev/refactoring/modern-c/models/quint/major_remark_chez_quiescence_smp.qnt
+   quint run --invariant=allInvariants --max-steps=30 --max-samples=10000 \
+     dev/refactoring/modern-c/models/quint/major_remark_chez_quiescence_smp.qnt
+   #+end_src
+
+* 30. Phase C24: Section 29 STW Remark Single-Word Atomic Quiescence Fix, Zero-Closure Inline-CAS Algebraic Effects & Symmetric Direct-Style Generators
+
+** 30.1 Parallel STW Remark Phase R-A Single-Word Atomic Quiescence Fix (Closes Section 29.3)
+- *Runtime Change* (=vendor/gambit/lib/_mem/concurrent-major.inc=, zero =gambit.h=/=collector.h= ABI
+  changes):
+  - Replaces the split-counter (=major_remark_working_= + =major_remote_pending=) termination check
+    with a single 64-bit atomic quiescence counter =inflight = working_workers + sum(inboxes) +
+    major_mark_stack_count_= stored in =vm->mem.major_remark_working_=.
+  - =major_remark_phase_a_prepare= initializes =inflight = worker_count + initial_mark_stack_count=.
+  - =major_remote_flush_one= and =major_mark_stack_push_batch_inflight= atomically add =+n= under
+    lock when queuing items; WORKING drains subtract =-take=; WORKING->IDLE subtracts =-1=;
+    IDLE->WORKING drains execute ONE single =acq_rel= RMW =1 - take= so =inflight= never visits =0=
+    while any work exists. Quiescence exit is a single monotonic zero-latch =LOAD_ACQUIRE(inflight) == 0=.
+- *3-Layer Formal Verification*:
+  - *Quint* (=dev/refactoring/modern-c/models/quint/major_remark_chez_quiescence_smp.qnt=):
+    =3/3= tests passing (=216 ms=), =10,000= traces 0 violations (=seed=0x74034267104dc6b2=).
+  - *Lean 4* (=dev/refactoring/modern-c/models/lean/MajorRemarkChezQuiescenceRefinement.lean=):
+    4 theorems, *0 =sorry=*, 0 warnings (=inflight_conservation_route_remote=,
+    =inflight_idle_drain_never_visits_zero=, =inflight_zero_implies_global_quiescence=,
+    =inflight_zero_is_monotonic_latch=).
+  - *CBMC* (=tests/contracts/modern-c/gc-ffi/major-remark-chez-quiescence-smp/harness.c=):
+    =--mm pso --unwind 4=: =0 of 18 failed= + *3/3 negative mutants caught*
+    (=INJECT_BUG_SPLIT_WORKING_REMOTE_READ=, =INJECT_BUG_NONATOMIC_IDLE_INBOX_DRAIN=,
+    =INJECT_BUG_OMIT_MARK_STACK_FROM_INFLIGHT=).
+- *20x 200k-Live-Fiber Regression*: =20 / 20= runs of 200,000 simultaneously live suspended fibers
+  with cross-core mature anchor graphs and explicit STW Remark (=-:p12,h4096000=) passed with *0
+  livelocks*.
+
+** 30.2 Phase C24: Zero-Closure Inline-CAS Algebraic Effects & 4-State Symmetric Generators
+- *Runtime Changes* (=vendor/gambit/lib/gambit/effect/effect.scm=, zero ABI changes):
+  1. *Inline Thread Control-State & =(not safe)= Koka Fast Path*: Direct =macro-thread-control-state=
+     + inline =##unchecked-structure-ref/set!= eliminates cross-module =srfi/226= lookups on every
+     =perform= and =resume=.
+  2. *Inline Atomic State Word + Zero-Closure Multi-Arg =##continuation-capture=*: Eliminates
+     per-=perform= closure allocation and =make-atomic-fxbox= allocation via inline C23 =seq_cst=
+     CAS on field 7 of =effect-continuation= (never recycling escaped =ek= handles).
+  3. *SATB-Safe Direct =___try_return_oneshot_fiber_cont= with =denv= Guard & Write-Group Commit*:
+     Both tail and non-tail one-shot =resume= reclaim spans via =___try_return_oneshot_fiber_cont=
+     when =cur_denv == target_denv= (declining to winding =##continuation-return= on =dynamic-wind=),
+     guarded with =(declare (inlining-limit 0))= at call sites so Gambit commits every
+     =___group_demand_enter= write-group strictly before =___JUMPEXTPRM=.
+  4. *Zero-Allocation 4-State Atomic Direct-Style Generators (=make-generator= / =yield=)*:
+     Atomic =INIT(0)/RUNNING(1)/SUSPENDED(2)/DONE(3)= transitions, reusable unfrozen =pframe= +
+     cons cells (COW-reallocated if frozen by nested multi-shot), release-ordering =SUSPENDED=
+     strictly after =pframe= pop/clear, and Yield #1 ='init= base-anchor preservation (keeping
+     =caller_k_0= alive as =sub_k='s =next_break_link= anchor while Yields #2..N reclaim in O(1)).
+- *3-Layer Formal Verification*:
+  - *Quint* (=dev/refactoring/modern-c/models/quint/effect_zeroclosure_generator_smp.qnt=):
+    =10,000= traces, 0 violations (=954 ms=, =seed=0x60e62e332a9bc5d7=).
+  - *Lean 4* (=dev/refactoring/modern-c/models/lean/EffectZeroClosureGeneratorRefinement.lean=):
+    4 theorems, *0 =sorry=*, 0 warnings.
+  - *CBMC* (=tests/contracts/modern-c/gc-ffi/effect-zeroclosure-generator-smp/harness.c=):
+    =--mm pso --unwind 4=: =0 of 18 failed= + *7/7 negative mutants caught*
+    (=INJECT_BUG_NONATOMIC_EC_STATE=, =INJECT_BUG_RECYCLE_ESCAPED_EK=,
+    =INJECT_BUG_GEN_NO_RUNNING_CAS=, =INJECT_BUG_MUTATE_FROZEN_PFRAME=,
+    =INJECT_BUG_SKIP_DENV_CHECK=, =INJECT_BUG_GEN_PUBLISH_BEFORE_PFRAME_POP=,
+    =INJECT_BUG_GEN_RECLAIM_INIT_ANCHOR=).
+
+** 30.3 Comprehensive CPU-Adaptive Concurrency Test-Gap Closure & Benchmarks
+- *Test Suites Upgraded* (0 hardcoded thread counts across all 5 suites):
+  - =vendor/gambit/lib/gambit/effect/test/test.scm=: Made 5a/6 CPU-adaptive and added *10a--10e*
+    (=dynamic-wind= inside generator, nested multi-shot COW freeze inside generator, adaptive-P
+    concurrent race on the same generator, SATB-active rewind+generator torture, and multi-thread
+    sequential generator Yield #1 base-anchor stress).
+  - =vendor/gambit/lib/gambit/fiber/test/test.scm=: Added *14f--14j* (=cap=1/2= =tx-fast=/=rx-fast=
+    cancel ABA & slow-path FIFO torture, rapid nested nursery flush vs stolen-LIFO regression,
+    oversubscribed =W = 3*P= deadlock-freedom gate, =(3000*P)= live suspended fibers STW Remark
+    quiescence regression, and cross-module =(gambit effect)= x =(gambit fiber)= work-stealing
+    carrier migration).
+- *Verification*:
+  - =mem.o=, =libgambit.a=, =gsi=, =gambit/effect=: *0 errors, 0 warnings*; upstream hygiene *0
+    forbidden matches*.
+  - *80 / 80* enhanced SMP matrix runs (=p1/p4/p8/p12= x 5 suites x 4 rounds, 0 warnings).
+  - *30 x 2* parallel =p=12= enhanced stress runs + *20 x =w=12=* =gambit_continuation_bench= stress
+    (0 stack-overflows, 0 hangs, 0 errors).
+- *Algebraic Effect Benchmarks* (=benchmarks/rust-smp/gambit_continuation_bench.scm=, before vs.
+  Phase C24):
+  | Workload | Baseline =w=1= | C24 =w=1= | Speedup | Baseline =w=4= | C24 =w=4= | C24 =w=12= |
+  |---|---:|---:|---:|---:|---:|---:|
+  | =effect_tail_resumptive= | =6.88M/s= (=140us=) | *=17.46M/s=* (=55us=) | *2.54x* | =27.67M/s= | *=49.56M/s=* | *=90.40M/s=* |
+  | =effect_oneshot_suspend= | =1.11M/s= (=81us=) | *=3.74M/s=* (=22us=) | *3.37x* | =3.83M/s= | *=10.57M/s=* | *=7.09M/s=* (P50 =32us=) |
+  | =effect_generator_yield= | =0.78M/s= (=116us=) | *=3.04M/s=* (=28us=) | *3.92x* | =1.83M/s= | *=10.05M/s=* (*5.50x*) | *=4.78M/s=* (P50 =33us=) |
+  | =effect_multishot_cow= | =183k/s= (=101us=) | *=388k/s=* (=45us=) | *2.12x* | =469k/s= | *=796k/s=* | =592k/s= (=w=8=) / =462k/s= (=w=12=) |
+
+* 31. Multi-Core Scaling Wall Audit & Formal Models: Unlocking Single-Core Speed Across 4/8/12 Cores (Kontinuum Hardware Profile & A/B Proof)
+
+** 31.1 Problem Statement (Why =p=1= Was Faster Than =p=8=/=p=12= on Kontinuum's 4 Stress Workloads)
+Kontinuum's 4-workload multi-core sweep (=p=1, 4, 8, 12=) exposed severe sub-linear scaling and
+multi-core regression relative to Gambit/Gerbil's strong single-core baseline:
+- =COW Fibers=: =4c= achieved only =1.67x= of =1c=, and =12c= (=0.720M/s=) dropped *below* =1c= (=0.780M/s=).
+- =Multi-Shot COW Forks=: =4c= achieved only =1.25x= of =1c=, and =12c= (=0.513M/s=) dropped *below* =1c=.
+- =Fiber->Actor Messages (`->`)=: =8c= (=136.8 k/s=) collapsed *-76%* vs =1c= (=566.2 k/s=).
+- =200k Suspended Fibers=: =8c= regressed =-50%= vs =4c=, and =12c= hit Section 29's GC Remark livelock (fixed in Section 30.1).
+
+** 31.2 Quantitative Hardware Profiling & Controlled A/B Proof (Apple M2 Pro =p=1, 4, 8=)
+Using Gambit =(##process-statistics)= (=gc_real=, =gc_user=, =nb_gc=, =sys=) + macOS hardware
+=sample= traces, we isolated *three exact root causes* and verified them with a controlled A/B
+experiment (default initial nursery vs. =-:m256000= 256 MB min-heap floor):
+
+| Workload | Default =p=1= | Default =p=8= (=gc_real= share) | =-:m256000= =p=1= | =-:m256000= =p=8= (=gc_real= share) | A/B Speedup on =p=8= |
+|----------+---------------+---------------------------------+-------------------+-------------------------------------+----------------------|
+| =1-COW-Fibers= (=100k/core=) | =158 ms= (=0.633M/s=, =gc=44ms=) | =2,274 ms= (=0.352M/s=, *=gc=1,625ms = 71.5%=*, =229= GCs) | =83 ms= (=1.205M/s=) | *=233 ms= (=3.433M/s=, =2.85x= vs =p1=, =gc=52ms=)* | *=+9.76x=* |
+| =2-Multishot-800k-Forks= | =4,879 ms= (=0.164M/s=, =1,222= GCs) | =3,086 ms= (=0.259M/s=, *=gc=2,110ms = 68.4%=*, =409= GCs) | =1,023 ms= (=0.782M/s=) | *=300 ms= (=2.667M/s=, =3.41x= vs =p1=, =gc=54ms=)* | *=+10.29x=* |
+| =3-Actor-400k-Msgs= (`->`) | =1,867 ms= (=214k/s=, =sys=29ms=) | =5,595 ms= (=71k/s=, *=sys=1,218ms=*) | =512 ms= (=781k/s=, =sys=56ms=) | *=2,281 ms= (=175k/s=, -78% vs p1, =gc=24ms=, =sys=2,865ms=!)* | *Exposed 100% Lock Convoy!* |
+
+** 31.3 Exact Three Upstream Root Causes & Hardware Stack Traces
+1. *Root Cause A --- =barrier_sync_noop= XNU =swtch_pri= Priority-Decay Trap (=lib/setup.c:984--1008=)*:
+   - Hardware =sample= on =p=8= showed *=67.5%= of all CPU samples* (=534/791= samples per worker
+     thread!) inside =barrier_sync_noop + 172 -> cthread_yield -> swtch_pri= plus another =8.2%=
+     in =mark_reachable_from_marked + 2748 -> cthread_yield -> swtch_pri=.
+   - In =lib/setup.c:987--1007=, early-arriving workers spin only =256= =___CPU_RELAX()= (~2--3 us),
+     then stampede into =64x ___THREAD_YIELD()= (=swtch_pri= on XNU Mach, triggering priority decay
+     and multi-millisecond preemption!) followed by blind =nanosleep(50us)= polling.
+   - Result: a =0.13--0.21 ms/core= Minor GC inflates *19x--40x* into a *5.16--7.10 ms* STW pause on
+     =p=8=!
+   - *Fix A*: Replace =barrier_sync_noop='s =___THREAD_YIELD()= / =nanosleep(50us)= loop with a
+     *single-word packed =(gen << 1) | has_waiters= CAS Futex / Darwin =__ulock_wait=/=__ulock_wake(ULF_WAKE_ALL)=
+     Generation Barrier* (extended short spin ~2,048 pauses -> CAS =(my_gen << 1) -> (my_gen << 1) | 1= ->
+     =__ulock_wait(UL_COMPARE_AND_WAIT, &word, (my_gen << 1) | 1, 0)=; last arriver atomically exchanges
+     =word = ((my_gen + 1) << 1)= and wakes all iff old bit 0 =has_waiters == 1=), and remove
+     =sched_yield()= from =mark_reachable_from_marked=. Packing =gen= and =has_waiters= into one
+     atomic word eliminates the cross-generation waiter-stealing race caught by Quint on a naive
+     separate-counter Futex barrier (=seed=0x15d2fde21c82b3e2=).
+2. *Root Cause B --- Unscaled Tiny Default Young Nursery Under Multi-Core Allocation*:
+   - Under =-:p8,max-heap=2G= (without explicit =-:m=), 8--12 cores share a tiny default young
+     nursery (~2--4 MB), triggering =229--1,222= STW GCs in 2--4 seconds straight into Root Cause A.
+   - *Fix B*: Scale the default young nursery floor proportionally to =processor_count=
+     (=min_young >= 4--8 MB * processor_count=, capped at =min(max_heap/4, 256 MB)=) so multi-core
+     runs amortize Minor GC barriers at the same per-core allocation cadence as =p=1=.
+3. *Root Cause C --- Global =__thread-locals-mutex= Lock Convoy on Fiber->Actor =->= (=gerbil-smp=)*:
+   - Even with =gc_real=24 ms= (=m256000=), =Fiber->Actor= collapsed *-78%* from =p=1= (=781 k/s=)
+     to =p=8= (=175 k/s=) while =sys= exploded *51x* (=56 ms -> 2,865 ms=)!
+   - Exact call path: =std/actor/interaction.ss:92= =(-> ...)= calls =(actor-local-peer)= ->
+     =std/actor/state.ss:26,35= checks =(actor-thread? thread)= (FALSE for =:std/sync/fiber=
+     carrier threads!) -> falls back to =(thread-local-get 'actor-state)= ->
+     =gerbil/runtime/thread.ss:116= acquires *ONE process-wide global mutex*
+     =(with-lock __thread-locals-mutex (hash-get __thread-locals thr))= on *every single =->= send*!
+   - Hardware =sample= on =MODE=3 p=8= confirmed =##mutex-wait-register!= (70) + =mutex-lock!= (53)
+     + =mutex-unlock!= (47) all spinning in =cthread_yield -> swtch_pri= plus =___H_thread-local-table=.
+   - *Fix C*: Add a direct per-carrier =actor-state= field on =%WorkerCtx= (or a lock-free
+     per-thread =##thread-actor-state= slot parallel to =##thread-control-state=) so Fiber->Actor
+     =(-> ...)= resolves =(actor-local-peer)= in *1 pointer load with 0 global mutex locks*!
+
+** 31.4 Companion Formal Quint Model (=gc_barrier_ulock_and_actor_tls_smp.qnt=)
+Recorded in =dev/refactoring/modern-c/models/quint/gc_barrier_ulock_and_actor_tls_smp.qnt=:
+- Formally verifies BOTH:
+  1. Single-word packed =(gen << 1) | has_waiters= CAS Futex/Ulock Generation Barrier
+     (=invNoLostBarrierWakeup=, =invBoundedRoundSkew=, =invHasWaitersCoversCurrentGenSleepers=) +
+     negative counterexample =buggyMissingDekkerBarrierLostWakeupTest= catching lost wakeups when
+     =barGen= is checked before publishing =has_waiters=.
+  2. Zero-global-mutex per-carrier =actor-state= ownership (=invZeroGlobalMutexActorTls=).
+- *Verified Receipt (Quint 0.33.0)*:
+  - =quint typecheck=: PASS.
+  - =quint test=: *2/2 passing* (=205 ms=, =buggyMissingDekkerBarrierLostWakeupTest= +
+    =safePackedUlockCrossGenAndActorTlsTest=).
+  - Safe =step= (=--invariant=allInvariants --max-steps=30 --max-samples=10000=):
+    =[ok] No violation found (1,966 ms at 5,086 traces/sec, seed=0x4995eb022d3d99cd)=.
+  - Buggy =stepBuggyMissingDekker= counterexample caught automatically in *87 ms*
+    (=seed=0xfe5c359146e89118=, =lostWakeupFault=true= at State 5).
+  - *Design Discovery Receipt*: Quint also caught a real cross-generation waiter-stealing race on
+    the initial separate-counter draft (=137 ms=, =seed=0x15d2fde21c82b3e2=), proving why the
+    production C implementation MUST pack =(gen << 1) | has_waiters= in a single 32-bit ulock/futex word.
+- Regression gate command:
+  #+begin_src sh
+  quint typecheck dev/refactoring/modern-c/models/quint/gc_barrier_ulock_and_actor_tls_smp.qnt
+  quint test dev/refactoring/modern-c/models/quint/gc_barrier_ulock_and_actor_tls_smp.qnt
+  quint run --invariant=allInvariants --max-steps=30 --max-samples=10000 \
+    dev/refactoring/modern-c/models/quint/gc_barrier_ulock_and_actor_tls_smp.qnt
+  #+end_src
+
+
+
+
+
+
+
+* 31. Phase C25: Single-Word Packed =(gen << 1) | has_waiters= Futex/Ulock Barrier, Active Multi-Core Young-Nursery Scaling & Lock-Free Closure-Code =(srfi 226)=
+
+** 31.1 Downstream Scaling Root Causes A & B Closed in Gambit Runtime (Zero ABI Changes)
+1. *Root Cause A --- Single-Word Packed =(gen << 1) | has_waiters= Futex/Ulock Generation Barrier*
+   (=vendor/gambit/lib/setup.c=: =barrier_sync_noop= & =barrier_sync_op_ex=):
+   - Packs the 31-bit generation counter and waiter bit into the existing 32-bit =fast_bar_gen= /
+     =sync_bar_gen= word (zero =lifecycle.h= / =gambit.h= ABI edits), eliminating separate
+     =fast_bar_waiters= / =sync_bar_waiters= atomic bounces and per-barrier =SEQ_CST= fences.
+   - Last arriver executes a single =__atomic_exchange_n(&word, (my_gen + 1u) << 1, __ATOMIC_ACQ_REL)=
+     and calls =___gc_futex_wake_all_u32= iff =(old_word & 1u) != 0=.
+   - Non-last spinners spin 2,048 pauses checking =(LOAD_ACQUIRE(word) >> 1) == my_gen=, then
+     execute atomic CAS =(my_gen << 1) -> ((my_gen << 1) | 1u)= and park via kernel-atomic
+     =___gc_futex_wait_u32(&word, waiter_word)=; on EAGAIN/advance, zero shared state is mutated,
+     eliminating cross-generation waiter-bit clobbering.
+2. *Root Cause B --- Active Multi-Core Young-Nursery Scaling*
+   (=vendor/gambit/lib/_mem/capacity-resize.inc=: =gc_smp_active_young_sections=):
+   - Eliminates the =max_heap == 0= exclusion that previously disabled both =keep_nb= and SMP nursery
+     headroom under bounded multi-core heaps (e.g., =-:p8,h2048000=).
+   - Grants an active non-contracting Minor-GC young-nursery floor of =8 MiB / core= strictly capped
+     by =min(max_heap / 4, phys_mem / 32, 256 MiB)=, preserving =p=1= behavior, idle-VM startup RSS
+     (=memory-lifecycle.inc= untouched), and explicit =(##gc)= contraction (=force_contract=).
+
+** 31.2 Lock-Free Closure-Code =(srfi 226)= & Frozen Replay Underflow Invariant
+- *Runtime Changes* (=vendor/gambit/lib/srfi/226/226.scm=, =vendor/gambit/lib/gambit/effect/effect.scm=):
+  1. *Eliminates 64-Shard Weak-Table Mutex & 8-Core =___gc_hash_table_ref= Livelock*:
+     Replaces =%one-shot-tables= / =%one-shot-mutexes= / =eq?-hash= / =make-atomic-fxbox= with
+     =%one-shot-cell= (inline C23 =seq_cst= CAS on field 1) wrapped in a single-free-variable closure
+     identified in O(1) via unforgeable module-private =##closure-code= sentinel
+     =%one-shot-closure-code= (zero mutex locks, zero weak hash tables, zero false positives).
+  2. *Zero-Closure <=4-Arg =##continuation-capture= + Sentinel =%DEFAULT-PROMPT-HANDLER=*:
+     Eliminates per-prompt handler and capture closure allocations, inlines
+     =macro-thread-control-state= + =##unchecked-structure-ref/set!= under =(not safe)=
+     =(inlining-limit 400)=, and upgrades =%mc-return1= to SATB-safe
+     =___try_return_oneshot_fiber_cont= with =denv= guard and non-inlined write-group commit boundary.
+  3. *Frozen Replay Underflow/Prompt Frame Invariant*:
+     Proved via =lldb= root-cause capture (=##continuation-return-aux + 248=, =EXC_BAD_ACCESS 0x25=)
+     that replay frames created right before =(##continuation-return sub-k ...)= in
+     =%composable-replay-1!= / =%invoke-composable-cell= (=226.scm=) and =%resume-checked-1!= /
+     =%resume-checked= (=effect.scm=) MUST be created frozen (=handler = #t=) so in-place stack
+     reclamation never overwrites an enclosing prompt's stack continuation (=denv=), and delimited
+     captures freeze both =prefix= and the delimiting =pframe=.
+
+** 31.3 3-Layer Formal Verification, CPU-Adaptive Adversarial Tests & Benchmarks
+- *3-Layer Formal Proof Receipts*:
+  - *Quint*:
+    - =gc_barrier_ulock_and_actor_tls_smp.qnt=: =2/2= tests passing (=122 ms=), =10,000= traces 0
+      violations (=1,594 ms=, =seed=0xb8c923ef776e7584=).
+    - =srfi226_lockfree_oneshot_smp.qnt=: =10,000= traces 0 violations (=688 ms=,
+      =seed=0xf1bc66850f2f03e1=).
+  - *Lean 4* (*0 =sorry=, 0 warnings* across all 3 files):
+    - =GcBarrierPackedUlockRefinement.lean=: 6 theorems (31-bit wrap-safe distinctness, stale-gen
+      CAS non-interference, last-arriver wake coverage, ulock sleep invariant, single-core zero
+      active nursery, strict =min(256, mh/4, pm/32)= active nursery bounds).
+    - =Srfi226LockFreeOneShotRefinement.lean=: 5 theorems (linearizable CAS, absorbing =consumed=,
+      capture-freeze blocks aliased reclaim, =denv= guard).
+    - =AdaptiveHeapScalingRefinement.lean=: unchanged & passing.
+  - *CBMC =--mm pso=* (*9 / 9 negative mutants caught*):
+    - =gc-barrier-packed-ulock-smp/harness.c=: =0 of 15 failed= + *3/3 mutants caught*
+      (=INJECT_BUG_CHECK_BEFORE_SET_WAITER=, =INJECT_BUG_CLEAR_NEXT_GEN_WAITER_BIT=,
+      =INJECT_BUG_NONATOMIC_GEN_RELEASE_AND_WAITER_READ=).
+    - =srfi226-lockfree-oneshot-smp/harness.c=: =0 of 23 failed= + *6/6 mutants caught*
+      (=INJECT_BUG_NONATOMIC_ONESHOT_STATE=, =INJECT_BUG_PROMOTE_AFTER_CONSUMED=,
+      =INJECT_BUG_SKIP_PFRAME_FREEZE_ON_CAPTURE=, =INJECT_BUG_SKIP_DENV_GUARD_MC_RETURN1=,
+      =INJECT_BUG_CLEAR_ESCAPEK_ON_RECLAIM_FAIL=, =INJECT_BUG_UNFROZEN_REPLAY_UFRAME=).
+- *CPU-Adaptive Adversarial Tests Added* (=vendor/gambit/lib/srfi/226/test/test.scm= *9a--9e*,
+  =134/134= assertions):
+  - *9a*: Adaptive-P =call/1cc= high-throughput stress + non-one-shot false-positive rejection.
+  - *9b*: Adaptive-P =shift=/=reset= GC-crossing replay stress (regression for frozen replay uframe).
+  - *9c*: Adaptive-P concurrent =invoke= vs. =promote-one-shot-continuation!= linearizability race.
+  - *9d*: =dynamic-wind= =denv= preservation across default prompt return under concurrent GC.
+  - *9e*: Adaptive-P packed-ulock STW Minor GC barrier + active nursery churn + explicit =(##gc)=
+    contraction stress.
+- *Verification Gates*:
+  - =mem.o=, =setup.o=, =c_intf.o=, =libgambit.a=, =gsi=, =gsc=, =226.o1=, =effect.o1=: *0 errors, 0
+    warnings*; upstream hygiene *0 forbidden matches*.
+  - *80 / 80* full SMP matrix (=p1/p4/p8/p12= x 5 suites x 4 rounds, 0 warnings, 0 errors).
+  - *40 / 40* (=20x2=) =p=12= parallel stress (=srfi/226= + =gambit/effect=, 0 hangs, 0 crashes).
+- *Compiled Benchmarks (Apple M2 Pro 12c, default heap & bounded =max-heap=2G=)*:
+  | Workload | Baseline =w=1= | C25 =w=1= | Baseline =w=8= | C25 =w=8= | C25 =w=12= |
+  |---|---:|---:|---:|---:|---:|
+  | =effect_oneshot_suspend= | =3.13M/s= | *=3.80M/s=* | =5.96M/s= | *=15.05M/s=* (*+2.52x*) | *=12.64M/s=* (P99 =204us=) |
+  | =effect_generator_yield= | =2.17M/s= | *=3.04M/s=* | =3.86M/s= | *=11.45M/s=* (=2G=, *+2.97x*) | *=11.02M/s=* (=2G=, P99 =322us=) |
+  | =effect_multishot_cow= | =220k/s= | *=477k/s=* (*+2.17x*) | =840k/s= | *=2.04M/s=* (*+2.43x*) | *=1.58M/s=* (=2G=) |
+  | =s226_call_1cc= | =370k/s= | *=2.65M/s=* (*+7.16x*) | *7+ min livelock* | *=7.24M/s=* | *=10.29M/s=* (=w=12>w=8=) |
+  | =s226_prompt_noop= | =3.06M/s= | *=6.49M/s=* (*+2.12x*) | =12.64M/s= | *=25.88M/s=* (*+2.05x*) | *=24.70M/s=* |
+  | =s226_shift_reset_1shot= | =539k/s= | *=1.22M/s=* (*+2.26x*) | =1.26M/s= | *=2.47M/s=* (*+1.96x*) | *=2.54M/s=* (=w=12>w=8=) |
+  | =s226_1shot_composable= | --- | *=1.62M/s=* | --- | *=4.06M/s=* | *=4.10M/s=* (=w=12>w=8=) |
+  | =s226_tail_mark= | --- | *=15.79M/s=* | --- | *=28.93M/s=* (=w=4: 38.47M/s=) | *=28.88M/s=* |
+

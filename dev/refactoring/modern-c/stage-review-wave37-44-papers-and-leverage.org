@@ -1,0 +1,112 @@
+#+TITLE: Modern GC & SMP Runtime Stage Review 2 (Waves 37-44)
+#+SUBTITLE: Progress Synthesis, Deepened Systems Literature Research, Formal Verification Critique, and Architectural Leverage Roadmap
+#+DATE: 2026-12-02
+
+* 1. Executive Progress Summary (Waves 37-44 Cumulative State)
+
+Between Stage Review 1 (=stage-review-wave22-36.org=, Wave 36) and Wave 44, eight consecutive zero-hardcode waves (Waves 37-44) advanced the Gambit SMP runtime, C23 generational/concurrent-SATB Immix collector, formal verification chain, and lossless runtime modularization to a new structural milestone:
+
+- *Formal Verification Scale (Zero Hardcoding, Unbounded =N=)*:
+  - *26* Modern-GC Lean 4 proof files totaling *613 theorems* with *0 =sorry=* and *0 warnings* under =lean -DwarningAsError=true= (up from 18 files / 369 theorems at Wave 36: +8 files, +244 theorems).
+  - *38* CBMC =--mm pso= weak-memory C models (Waves 37-44 all dynamically sweep =-DMODEL_MAX_WORKERS ∈ {4, HOST_CPUS=12, 16}= with =12/12 SAFE= and =5/5= or =6/6 KILLED MUTANTS= per wave).
+  - *300* Quint specs, =sysml -strict -validate dev= zero errors, and *100* live SHA-256 artifact digests verified in =evidence/modern-gc-amplification-verification-receipt.json=.
+- *Lossless 0-Byte-Diff Runtime Modularization (99,733 Lines — 100% of >1,200-Line C Runtime Files Completed)*:
+  - Waves 32-36 modularized =_num.scm= (13,706), =_io.scm= (15,953), =_eval.scm= (6,519), and =_repl.scm= (5,447) = 41,625 Scheme lines.
+  - Waves 37-44 retired *58,108 additional lines* across *11* runtime monoliths with mathematically verified *0-byte compiled ARM64 disassembly diff* (or 0-byte generated C diff for Scheme):
+    - =lib/_system.scm= (4,704, Wave 37), =lib/_nonstd.scm= (4,112, Wave 38),
+    - =lib/setup.c= (6,482, Wave 39), =lib/c_intf.c= (8,320, Wave 40), =lib/os_tty.c= (8,907, Wave 41), =lib/os_io.c= (14,509, Wave 42), =lib/os_setup.c= (3,332, Wave 43), =lib/os_files.c= (2,638, Wave 43),
+    - =lib/os_base.c= (1,994 -> 46-line coord + 5 fragments, Wave 44), =lib/os_time.c= (1,726 -> 40-line coord + 4 fragments, Wave 44), and =lib/main.c= (1,384 -> 23-line coord + 2 fragments, Wave 44).
+  - *Milestone*: Cumulative modularized runtime source reaches *99,733 lines*; *every* hand-written C file >1,200 lines in =vendor/gambit/lib/= is now decomposed into cohesive domain fragments with zero ABI change and zero compiled instruction drift.
+- *Key Architectural Transformations (Waves 37-44)*:
+  - *Wave 37*: VM-wide =___wctx= context caching (=___END_COD=/=___W_ALL=/=___ST_ARG_REGS=), =end_heap_chunk= active-worker wakeup guard (eliminating 12-core MESI storms), inline =___PERM=/=___FORW= fast-skip, and immediate-slot SATB suppression.
+  - *Wave 38*: Word-batched =scan_bits= atomic =ldsetal=, single-load census elision, cooperative yield shaping, and =_nonstd.scm= modularization.
+  - *Wave 39*: Indirect 64-slot =pending_cells= -> =mark_cells_slow= batching, concurrent-major admission stability, and =setup.c= modularization.
+  - *Wave 40*: GC futex wake reduction, coalesced card-run batching, work-stealing dequeue tightening, and =c_intf.c= modularization.
+  - *Wave 41*: Per-half physical page residency (=pages_dirty_mask= in 0-byte padding), 128B barrier cache-line isolation + zero-RMW Dekker =SYNC_SEND_MSG=, closed-tail single-transaction FAA MPMC =lf-queue=, and =os_tty.c= modularization.
+  - *Wave 42*: Fused register-resident in-arena copy (=___gc_arena_fast_state= + outlined =copy_movable_slow=), exhaustive 32-subtype =scan_mature_object_fast=, certified 45-host =procedure-host= =(gambit concurrent)= + nursery-allocated =%try-values-ok=, and =os_io.c= modularization.
+  - *Wave 43*: Zero-dereference 2-entry MRU + radix mature-skip, leaf-elided =census_array=, mature-first zero-header-load write barrier, private-chunk zero-atomic =scan_bits= + monotonic =last_card=, and =os_setup.c=/=os_files.c= modularization.
+  - *Wave 44*: Major-aware zero-dereference bitmap-black skip (=major_mature_already_black_ro= + outlined =scan_major_mature_is_black_cold=), single-pass batched small-object (=<=32=-word) remembered-set filter + direct =mark_array= for large spanning/still strips + =noclone= 4-ahead =mark_cells_slow=, 2-entry cached-base MRU + single-compare leaf-skip + hoisted-range container fast path in =major_scan_object_q= (=633 -> 358= ARM64 insns, =-43.4%=) + 4-ahead SATB flush + =___THREAD_YIELD()= replacing =nanosleep(5us)= in parallel STW Remark (=MEM_NANOSLEEP_RELOCS=0=, =__semwait_signal=0=), auto-remark =active_young= nursery preservation (eliminating =__munmap=/=mmap= thrash while preserving explicit =(##gc)= contraction), C23 DRF-0 fix on =occupied_words_still_= (=___bytes_allocated= vs =___alloc_scmobj= caught live by Wave 44 TSan!), and =os_base.c=/=os_time.c=/=main.c= 0-byte-diff modularization.
+- *4-Track Native + Gerbil v0.19 Qualification (Wave 44)*:
+  - Track A (Release =gcc-16=): *100/100* multicore + *159/160* adversarial (with =wave9[p1]= proven as an identical pre-existing single-core quantum race in archived =wave9.scm=: Wave 43 =24/30= vs Wave 44 =25/30=; =wave9[p4,p8,p12]= all PASS) + *180/180* stress (32 buckets) + *8/8* official stdlib + *4/4* =local-nursery-still-escape.scm=.
+  - Track B (ASan+UBSan Clang, genuine relocs: =ASAN_RELOC_MEM=39044=): *78/78* + *4/4* official stdlib (*0* ASan / *0* UBSan).
+  - Track C (TSan Clang, genuine relocs: =TSAN_RELOC_MEM=12860=): *78/78* + *4/4* official stdlib + =c8[p4]= (*0* TSan warnings after fixing =occupied_words_still_= DRF-0 race).
+  - Track D (Gerbil v0.19 =1cfb032c=, zero =./configure=): =prepare / boot-gxi / stage0= (*185* =.o1= modules) + =boot-gxi -:p4/p12= PASS, =GERBIL_AUDIT_DIRTY=0=.
+  - *Honest Admission Boundary*: Both =nativeRuntimeAdmitted= and =releaseAdmitted= remain strictly =false= pending an upstream macOS-clean Gerbil tree completing full recursive =gxtest ./...= with =OK=.
+
+* 2. Deepened Systems Literature Research (16 Locked PDFs + 9 Backlog + 5 New 2019-2026 Advances)
+
+Auditing our 16 locked PDFs (=evidence/papers-modern-gc-architecture.json=, =dev/modeling/inputs/papers-modern-gc-amplification.json=) alongside 5 major 2019-2026 GC, concurrency, and formal verification advances clarifies which techniques are *already captured*, which are *rejected by hardware evidence*, and which unlock *order-of-magnitude (2x-10x) leverage* for Waves 45+.
+
+** 2.1 Audit of Existing 16 Locked PDFs & 9 Literature Backlog Entries
+- *Substantially Adopted (High Realized Return)*:
+  - *Chez Scheme Parallel Sweep & Creator-Owned Segment Routing* (Dybvig / Keep): realized via creator-owned parallel STW Remark inboxes, zero-RMW owner-local bitmap marking, and parallel Phase R-C Immix free-line computation.
+  - *Immix / RC Immix / LXR* (Blackburn & McKinley PLDI'08, Shahriyar OOPSLA'13, Zhao PLDI'22): realized via non-moving mature sections with 512-line bitmaps, multi-hole bump recycling, 2-bit LXR side-table DRC, SATB-with-interruptions unmarked-delete prohibition, and explicit rejection of LVB/Brooks read barriers.
+  - *LBO Cost Distillation* (Cai et al. ISPASS'22): realized via our paired wall-clock + multi-core CPU-cycle + RSS + p99.9 interleaved A/B LBO methodology.
+  - *OCaml 5 Multicore* (Sivaramakrishnan ICFP'20 / PLDI'21) & *GHC Parallel Local Heaps* (Marlow ICFP'08 / ISMM'11): realized via per-processor local movable nurseries, local young-still reclamation, and C23 acquire/release memory discipline.
+  - *Chase-Lev Work-Stealing* (SPAA'05 / Lê PPoPP'13): realized via C23 weak-memory =ws-deque= in =(gambit concurrent)= verified under Lean 4 + CBMC PSO.
+- *High-Value Unmined Items in Our Own Backlog*:
+  - *MemBalancer* (ISMM'22): principled heap-sizing feedback control minimizing =CPU_GC * Memory= instead of static live-percent heuristics.
+  - *Mark-Region / Opportunistic Evacuation Tuning* (Immix §3.1.1): dedicated overflow mature section for medium objects that miss recycled line holes.
+  - *Dynamic Granularity & Work-Stealing Parking* (Acar/Westrick; BWoS/Tokio/Go): directly targets the =ht_workstealing_dag= and =ht_mpmc_pipeline= structural gaps.
+
+** 2.2 Five New 2019-2026 Advances Mapped Directly to Gambit SMP
+
+| Advance / Paper / JEP | Core Mechanism | Direct Mapping to Gambit SMP (Waves 45+) | Expected Architectural Leverage |
+|---|---|---|---|
+| *1. OpenJDK JEP 475 (JDK 24, 2025) & JEP 522 (JDK 26, 2026)* + Zhao & Blackburn *Deconstructing G1* (VEE'20) | *Late Barrier Expansion* shrinks JIT write-barrier footprint (=~50 -> ~12= insns, -10-20% C2 compile time) and *Two Card Tables* decouple mutator card marking from concurrent refinement so mutators never take card-table locks or store-load fences on the fast write barrier. | Gambit's =___GC_WRITE_BARRIER= already uses a single relaxed card-byte store (no =dmb ish= on the hot path) and Wave 43's mature-first filter eliminated header loads. Next lever: *compiler-level barrier elision* in =gsc= (=_gvm.scm= / =c-backend=) for freshly allocated objects in the same basic block before any safepoint (zero barrier on initialization stores!) and *double-buffered card tables* or coarse-summary card-word skipping during remembered-set scanning. | Eliminates 40-70% of write-barrier checks on newly constructed trees/vectors in compiled Scheme/Gerbil code. |
+| *2. Morrison & Afek LCRQ (PPoPP'13) & Nikolaev SCQ (DISC'19, "A Scalable, Portable, and Memory-Efficient Lock-Free FIFO Queue")* | Bounded FAA circular ring buffers using *only single-word FAA + CAS* (no =CAS2=/128-bit =CASP=, no hazard pointers/epoch SMR overhead) with cache-line-strided slot indexing (=remap=) to eliminate false sharing between adjacent enqueue/dequeue tickets. | Gambit's =lf-queue= in =(gambit concurrent)= already uses closed-tail single-transaction FAA (Wave 41), yet =ht_mpmc_pipeline= still pays GC allocation for linked segments + 12-core cache-line bouncing on adjacent array slots (8 bytes/slot = 16 tickets per 128B Apple Silicon cache line!). Adopting *SCQ cache-line-strided slot remapping* + *bounded zero-allocation reusable ring channels* removes BOTH GC allocation and 16-way slot false sharing in MPMC transport. | *2x-5x* throughput on =ht_mpmc_pipeline= and native =(gambit fiber)= multi-producer channels. |
+| *3. Westrick, Arora, & Acar *MaPLe / MPL* (PLDI'20 *Disentanglement*, ICFP'22 *Entanglement Detection*, POPL'24 *Automatic Granularity Control*)* | Fork-join tasks allocate into *tree-structured disentangled local heaps*; as long as sibling tasks remain disentangled (detected cheaply via read/write-set checks), each subtree performs *independent local parallel GC* without any global STW barrier. | Gambit SMP already has per-processor local movable nurseries (=local-nursery.inc=) and local young-still GC (=try_local_young_still_gc=). Extending local nurseries with *disentanglement/escape bit tracking* so pure fork-join tasks (e.g., =ht_workstealing_dag=, =par_compute_fib=, Gerbil parallel compiler passes) reclaim nursery garbage *100% locally without triggering VM-wide STW barriers* directly attacks the Amdahl STW scaling wall at =p12..p64=. | Eliminates STW synchronization entirely on disentangled parallel workloads; unlocks near-linear scaling past 12-64 cores. |
+| *4. BWoS (Block-based Work-Stealing, PPoPP'23) + Tokio / Rayon / Go Futex Thief Parking* | Replace single-item CAS steals + busy-yield (=swtch_pri=) loops with: (a) *batch/half-range work stealing* (amortizing atomic steals by 16x-64x), (b) *sleepy/notified thief parking* on a single packed futex word (=active | sleepers | pending_work=, waking *exactly one* sleeper on push via Dekker ordering rather than waking all or spinning in =sched_yield=/=swtch_pri=). | Directly eliminates the *2,761* =swtch_pri= kernel-trap samples in =ht_workstealing_dag [p12]= and *12,229* =__ulock_wait2= samples in =ht_mpmc_pipeline [p12]=. Aligns seamlessly with native =(gambit fiber)= scheduler parking (=lifecycle.h= =___gc_futex_*=). | *2x-4x* speedup on =ht_workstealing_dag= and drastic reduction in idle-core CPU/energy burn. |
+| *5. Iris / iGPS / iRC11 / Cosmo (POPL'20) / Iris-Lean (2024-2025) / Diaframe* | Modern mechanized weak-memory concurrent separation logic (release/acquire + relaxed views, ghost state, invariants) — increasingly ported to Lean 4 (=iris-lean=) and automated via =Diaframe= — enabling compositional proofs of *concurrent GC + mutator* interleavings under C11/ARMv8 (not just PSO!). | Bridges the single biggest theoretical gap in our current verification stack (see Section 3 below): moving from standalone abstract Lean 4 state-machine refinement + bounded CBMC PSO checks toward *ARMv8-exact weak-memory concurrency proofs* (e.g., load-buffering, release-sequence, and =SATB + RemSet + concurrent sweep= composition). | Eliminates the PSO-vs-ARMv8 memory-model soundness gap for concurrent GC protocols. |
+
+* 3. Formal Verification Architecture Critique & Next-Tier Strategy
+
+Our 26 Lean 4 files (613 theorems, 0 =sorry=) + 38 CBMC =--mm pso= models + 300 Quint specs + SysML validation represent an unusually strong formal backbone for a C runtime. An honest adversarial audit, however, exposes *four structural limitations* that must be addressed deliberately rather than masked by theorem counts:
+
+1. *The C-to-Model Fidelity Gap (Biggest Real Risk)*:
+   - Lean 4 proofs operate on hand-transcribed mathematical models of the C algorithms; CBMC models extract simplified C harnesses of 150-350 lines rather than verifying =lib/_mem/*.inc= directly.
+   - *Wave 44 Concrete Case Study*: Neither Lean 4 nor CBMC caught the pre-existing C23 data race on =occupied_words_still_= (=___bytes_allocated= vs =___alloc_scmobj=), nor the ARM64 stack-spill regression in =_scan_complete_heap_chunk= (=sub sp, #0x580=) or the 4096-slot still-vector batching regression — *TSan + ARM64 =objdump= + 15-pair A/B ablation* caught all three!
+   - *Mitigation Strategy*: Treat Formal Proofs (Lean 4 / CBMC), Dynamic Sanitizers (ASan+UBSan / TSan), and Hardware Inspection (=objdump= / =sample= / 15-pair LBO) as *orthogonal non-substitutable gates*. For Waves 45+, introduce *C-header shared pure logic* (=static inline= helpers compiled directly into BOTH =mem.c= and the CBMC =--mm pso= harness via =#include=) so CBMC verifies the *exact production C expressions* (address math, bit-packing, Dekker ordering, state transitions) rather than a manually re-typed replica.
+2. *PSO vs ARMv8-A Weak Memory Gap*:
+   - CBMC's =--mm pso= relaxes Store->Load and Store->Store reordering (stronger than ARMv8-A, which also permits Load->Load, Load->Store, and non-multi-copy-atomic behaviors on older microarchitectures, though ARMv8.4+ is multi-copy atomic).
+   - *Mitigation Strategy*: For any new lock-free protocol using relaxed atomics or Dekker handshakes (Wave 45+ futex thief parking, SCQ bounded channels, concurrent card-table handoff), add explicit *herd7 / cat ARMv8 litmus tests* (or explicit load-reordering nondeterminism in CBMC + Lean 4 view-based weak-memory operational semantics inspired by =iRC11=/=Cosmo=) alongside =--mm pso=.
+3. *Compositionality Across Protocols*:
+   - Individual waves prove P1, P2, P3 independently and conjoin them (=wave44_combined_invariant=), whereas real bugs often hide at *cross-protocol boundaries* (e.g., selective Immix evacuation + concurrent SATB marking + Minor GC dirty-card scanning + concurrent =___bytes_allocated=).
+   - *Wave 44 Validation*: Writing =wave44_major_remset_mru_remark_resize_adversarial.scm= to exercise all four subsystems *simultaneously* under TSan immediately uncovered the cross-subsystem =occupied_words_still_= race. Continue designing *cross-subsystem adversarial compositions* in both CBMC and TSan.
+4. *Honest Gerbil Admission Boundary*:
+   - Keeping =nativeRuntimeAdmitted=false= and =releaseAdmitted=false= until an upstream macOS-clean Gerbil tree passes full recursive =gxtest ./...= prevents premature victory declarations and preserves audit credibility.
+
+* 4. Honest Rust-vs-Gambit Architectural Gap Taxonomy (Wave 44, =w12, r5=)
+
+Paired 10-workload evaluation at =p12= (=.cache/tasks/wave44-profile/rust-vs-gambit-wave44/comparison_w12.json=) yields a *0.799x geomean* of Rust (up from =0.793x= in Wave 43), with Gambit SMP *beating Rust on 4/10 workloads* and matching/beating Rust on p99.9 tail latency in 2/4 high-throughput workloads:
+
+| Workload (=p12, w12, r5=) | Rust (ms) | Gambit W44 (ms) | Gambit Speed vs Rust | Structural Root Cause of Current Position |
+|---|---:|---:|---:|---|
+| =par_sync_mailbox_cas= | 15.20 | *8.30* | *1.83x faster* | Lock-free CAS + lightweight native Gambit threads beat Tokio task overhead. |
+| =par_compute_fib= | 246.30 | *147.60* | *1.67x faster* | Zero-allocation pure numeric recursion + GCC 16 =-O3= + 12-core linear scaling. |
+| =ht_graph_bfs_churn= | 30.70 | *21.50* | *1.43x faster* | Bump-pointer nursery allocation + fast parallel minor GC beat Rust heap =malloc=/=free= (p99.9 =6837us= vs Rust =7000us=). |
+| =ht_concurrent_kv_ycsb= | 23.70 | *21.00* | *1.13x faster* | Sharded concurrent table + 45-host =procedure-host= =concurrent.o1=. |
+| =par_alloc_gc_m65536= | 13.30 | 15.00 | 0.89x | Near parity; remaining ~11% is STW minor-GC coordination + discrete GC boundary. |
+| =par_gc_pause_live_heap= | 16.50 | 23.10 | 0.71x | Live-heap tracing pause vs deterministic Rust drop; improvable via disentangled local nurseries. |
+| =ht_workstealing_dag= | 24.30 | 35.00 | 0.69x | *Algorithmic + Compiler ABI gap* (up from 0.18x W43; p99.9 =6177us= beats Rust =6398us=): Rust uses Rayon binary-tree range splitting (~12 steals/wave), whereas Gambit pushes 512 single tasks into 1 deque with 512 CAS steals, 1 atomic done-counter, 2,761 =swtch_pri= samples, and 160B cross-host =br x16= trampolines. |
+| =par_rest_alloc_m65536= | 20.90 | 33.50 | 0.62x | Rest-list / keyword heap allocation overhead inside =_kernel= / =_std= (=5,082= samples). |
+| =par_oldgen_churn_live= | 10.30 | 22.30 | 0.46x | Rust performs deterministic zero-GC =Vec= slot overwrite + drop; Gambit traces 12 × 4096-entry old-gen rings via Concurrent SATB Major + Minor GC (Wave 44 cut 15-pair p12 GC *-16.4%* and sustained 15-GC major time *-5.4%*). |
+| =ht_mpmc_pipeline= | 4.70 | 27.60 | 0.17x | *Benchmark topology + Transport gap*: Rust uses 6 sharded 1-to-1 =tokio::sync::mpsc::unbounded_channel= pairs (zero cross-lane contention), whereas Gambit pushes all 12 cores through 2 shared global MPMC =lf-queue=s (cache-line contention + segment allocation + =12,229= =__ulock_wait2=). |
+
+* 5. Finding Bigger Architectural Leverage (Waves 45+ Strategic Roadmap)
+
+Waves 37-44 largely exhausted single-function C runtime micro-optimizations inside =mem.c= (copy/scan/remset/major-mark are now heavily register-packed, zero-deref filtered, and L1 I-cache tuned). Achieving the *next 2x-5x structural leap* requires pivoting from local micro-tuning to *five system-level multipliers*:
+
+1. *Multiplier 1 — Compiler-Level Cross-Host & Write-Barrier Elision (=gsc= / =c-backend=, Highest VM-Wide ROI)*:
+   - *Evidence*: =ht_loop_bench.o1 +18944= (3,413 samples in Wave 43/44 profiling) is the *160-byte 13-register cross-host trampoline epilogue (=ldp x30, x19, [sp], #0xa0; br x16=)* under =--enable-single-host=0=, and =par_rest_alloc_m65536= spends >50% of CPU in =___H___kernel= / =___H___std= host transitions.
+   - *Action*: (a) Enable safe intra-module =single-host= or *callee-clobber-minimal host calling convention* / =block= intra-module direct jumps for hot standard libraries (=concurrent.scm=, =fiber/*.scm=, =_kernel= hot paths) without breaking multi-host linkability; (b) Implement JEP-475-style *initializing-store write-barrier elision* in =gsc= (when the target object was allocated in the same basic block with no intervening GC safepoint, it is guaranteed young and needs *zero* write barrier!).
+2. *Multiplier 2 — Cooperative Futex Thief Parking + Batch/Range Work-Stealing (BWoS / Tokio / Rayon, Wave 45 Target)*:
+   - *Evidence*: =ht_workstealing_dag [p12]= spends *2,761* samples in =swtch_pri= and =ht_mpmc_pipeline [p12]= spends *12,229* samples in =__ulock_wait2=.
+   - *Action*: Build a formally verified (Lean 4 + CBMC PSO + ARMv8 litmus) *single-word futex thief-parking latch* aligned with =(gambit fiber)= wakeup, paired with *batch/half-deque stealing* (BWoS) and *SCQ cache-line-strided bounded lock-free ring channels* (zero-allocation MPMC transport) in =(gambit concurrent)=.
+3. *Multiplier 3 — Disentangled Local Nurseries & Thread-Local Parallel Minor GC (MaPLe/MPL + OCaml 5)*:
+   - *Evidence*: =par_oldgen_churn_live= and =par_gc_pause_live_heap= still enter VM-wide STW barriers (=__ulock_wait2 = 12,451= at =p12=) even when per-core nursery allocations never escape to other processors.
+   - *Action*: Track nursery escape / disentanglement cleanly on cross-core stores (reusing our existing write-barrier slow path!) so non-escaped local nurseries collect *100% independently* without global STW barriers or =barrier_sync_op_ex= overhead.
+4. *Multiplier 4 — Shared Production-C Headers Inside CBMC + ARMv8 Litmus Verification*:
+   - *Action*: Extract pure C inline primitives (e.g., =major_mature_already_black_ro=, =pages_dirty_mask= transitions, Dekker futex state machines, SCQ ticket math) into standalone =#include=-able headers compiled directly by BOTH =mem.c=/=lifecycle.h= and CBMC/herd7 harnesses — closing the C-to-model fidelity gap permanently.
+5. *Multiplier 5 — Upstream macOS-Clean Gerbil Full =gxtest ./...= Admission*:
+   - *Action*: Once a macOS-clean upstream Gerbil v0.19+ tree is available, run full recursive =gxtest ./...= across =p1/p4/p8/p12= on our modularized, sanitizer-verified Gambit SMP runtime to formally evaluate lifting =nativeRuntimeAdmitted= and =releaseAdmitted=.

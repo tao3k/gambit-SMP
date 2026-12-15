@@ -1,0 +1,44 @@
+#+TITLE: D7 — Gerbil Scheme Complete Formal Verification & Red-Team Registry (Models 1–38)
+#+SETUPFILE: ../../modeling/org/setup.org
+#+CATEGORY: gerbil
+
+* RESEARCH Complete Gerbil Formal Verification Gates :gerbil:verification:redteam:
+:PROPERTIES:
+:CUSTOM_ID: gerbil-d7-verification
+:OWNER: gerbil-verification
+:STATUS: m0-verified-38-models-189-controls
+:END:
+
+Authoritative registry mapping every Gerbil architectural domain (D1–D6) to
+parameterized Quint/TLC models (=dev/gerbil/verification/models/*.qnt=),
+adversarial Red-Team negative controls, large-scale randomized
+2x-oversubscription simulations, and static C/Scheme invariant gates
+(=dev/gerbil/verification/check-smp-static-invariants.py=).
+
+** Verification Gate Definitions
+1. *Gate 0 (Structural SysML v2)*: =sysml -strict -validate dev= = 0 errors + native D2 projections (=gerbil-organization.d2=, =gerbil-build-test-system.d2=) clean.
+2. *Gate 1 (Formal Behavioral & Red-Team — =dev/gerbil/verification/verify-smp-models.py=)*:
+   - Models 1–32: 159 Red-Team controls + CI4/Host exhaustive TLC + 2x-oversub sim (verified at Gerbil baseline).
+   - Models 33–38 (Frontier Unified Build & Test System): **6/6 exhaustive TLC =[POS-PROVEN]=** + **30/30 Red-Team =[NEG-CAUGHT]=** + **6×50,000 = 300,000 deep 2x-oversub (24w) traces =[SIM-OK]=** (=ALL_6_M0_BUILD_TEST_MODELS_30_REDTEAM_CONTROLS_AND_300K_TRACES_PASSED=).
+3. *Gate 2 (Static Invariants & 3 Engineering Iron Laws — =etc/check-smp-static-invariants.py=)*:
+   - Static C lock/GC-safepoint scan + Rules 4a (Zero Hardcoding), 4b (Zero Extra =GERBIL_BUILD_*= Env Vars beyond =GERBIL_BUILD_CORES=), 4c (Zero AI Defensive Bloat).
+4. *Gate 3 (Native SMP Acceptance & Determinism)*:
+   - 8-core full stdlib A/B bit-exact determinism (0 real diffs across 1,397 artifacts) + =gxtest --no-cache= SMP test suites.
+
+** Models 33–38 (Frontier Unified Build & Test System — M0 Active)
+| Model # | Quint File (=etc/models/=) | Domain | Subsystems | Red-Team Controls | Deep Sim Bar |
+|---+---|---+---|---+---|
+| 33 | =memo_dice_epoch_invalidation.qnt= | D6 | B1_SnapshotVFS, B2_EffectMemoEngine, B5 | 5 | Exhaustive TLC + 50,000 traces |
+| 34 | =oneshot_effect_fiber_scheduler.qnt= | D2 / D6 | B2_EffectMemoEngine, =:std/control= | 5 | Exhaustive TLC + 50,000 traces |
+| 35 | =cas_atomic_commit_and_gc.qnt= | D6 | B3_ContentAddressedStore | 5 | Exhaustive TLC + 50,000 traces |
+| 36 | =unified_resource_broker_pipeline.qnt= | D4 / D6 | B4_SMPResourceBroker, B5_MultiPhaseCompilerGraph | 5 | Exhaustive TLC + 50,000 traces |
+| 37 | =hermetic_test_action_and_sandbox.qnt= | D3 / D6 | B6_HermeticTestEngine, =:std/actor/nursery= | 5 | Exhaustive TLC + 50,000 traces |
+| 38 | =daemon_watch_coalescing_and_drop_recovery.qnt= | D5 / D6 | B7_WorkspaceDaemon, B1_SnapshotVFS (=kqueue=/=inotify=) | 5 | Exhaustive TLC + 50,000 traces |
+
+** Historical & Active Baseline Models 1–32 (Verified at =4a85e4ce2=)
+- *D1 Runtime (4 models)*: Models 9, 10, 17, 18 (14 Red-Team controls) — see [[file:../runtime/index.org][runtime/index.org]].
+- *D3 Concurrency & SMP Actor (8 models)*: Models 1, 3, 4, 5, 6, 7, 8, 28 (30 Red-Team controls) — see [[file:../concurrency/index.org][concurrency/index.org]].
+- *D4 Expander & Compiler (7 models)*: Models 13, 20, 21, 23, 27, 30, 32 (37 Red-Team controls) — see [[file:../expander-compiler/index.org][expander-compiler/index.org]].
+- *D5 OS/IO/FFI/Net (7 models)*: Models 2, 11, 12, 14, 15, 16, 19 (28 Red-Team controls) — see [[file:../io-ffi-net/index.org][io-ffi-net/index.org]].
+- *D6 Build/Test Incremental Baseline (6 models)*: Models 22 (=make_early_cutoff_pipeline=), 24 (=incremental_source_invalidation=), 25 (=incremental_test_cache=), 26 (=incremental_fastpath_and_bundle_cutoff=), 29 (=merkle_singleflight_cache_and_make_nursery=), 31 (=dune_stat_digest_db_and_lang_fastpath=) (36 Red-Team controls).
+- *Total*: **38 formal models**, **189 Red-Team adversarial negative controls**.

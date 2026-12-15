@@ -1,0 +1,142 @@
+#+TITLE: Frontier Gerbil Scheme Unified Build and Test System Architecture
+#+SETUPFILE: ../../modeling/org/setup.org
+#+CATEGORY: toolchain
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never
+
+* RESEARCH Whole-system unified build and test architecture :modern_c:incremental:smp:
+:PROPERTIES:
+:ID: 8f4e2a19-6c3b-5d71-a9e4-3b2c1d0f9a77
+:CUSTOM_ID: gerbil-build-test-system
+:OWNER: toolchain
+:AUTHORITY: GerbilBuildTestSystem
+:STATUS: m0-verified-awaiting-m1-signoff
+:EVIDENCE_CLASS: sysml-strict-validated-and-qnt-300k-explored
+:END:
+
+This design defines a single, unified, incremental, multi-core build and test
+kernel for Gerbil Scheme on Gambit Modern-C SMP, replacing six disconnected
+engines (=build.sh=, =std/make.ss=, monolithic =compiler/driver.ss=,
+=build-libgerbil.ss=, =build-bundle.ss=, =gxpkg.ss=, and =gxtest.ss=; 9,342 LOC
+and three duplicate dependency parsers).
+
+Authoritative structural ownership lives in the
+[[file:models/sysml/gerbil-build-test-system.sysml][SysML v2 model]], with
+its native D2 projection in
+[[file:diagrams/gerbil-build-test-system.d2][gerbil-build-test-system.d2]] and
+quantified correspondence matrix in
+[[file:matrix.org][matrix.org]].
+Executable formal models (Quint Models 33–38 + Red-Team negative controls) live
+under =dev/gerbil/verification/models/=, native =:std/build/*= code lives in the
+Gerbil worktree (=src/std/build/=), and upstream Markdown documentation updates
+belong in =doc/reference/dev/build.md= and =doc/reference/dev/test.md= as each
+milestone lands.
+
+** Locked Architectural Decisions (M0 Sign-Off)
+:PROPERTIES:
+:CUSTOM_ID: locked-decisions
+:END:
+
+1. *Authority split*: Authoritative SysML v2 + D2 + Org design/matrix live under
+   =gambit-SMP/dev/gerbil/build-test-system/=; concise upstream Markdown guide,
+   Quint Models 33–38, and =:std/build/*= implementation live in the Gerbil
+   worktree, cross-linked by exact file and commit identity.
+2. *Unified dual-mode execution*: One-shot =gerbil build= / =gerbil test= runs
+   standalone with zero background processes (CI-clean, reading persistent VFS
+   =digest-db= + CAS); =gerbil build -w= / =gerbil test -w= (and opt-in resident
+   daemon) keeps VFS, Memo DAG, =gsc -i= pool, and Actor workers hot in RAM for
+   sub-100 ms edit-to-test feedback.
+3. *Native =:std/control= direct-style algebraic-effect Memo engine*:
+   =B2_EffectMemoEngine= uses Koka ICFP '21 tail-resumptive handlers on cache
+   hit (zero stack capture) and OCaml-5 atomic one-shot =EffectContinuation=
+   suspension on miss/in-flight with immediate CPU-credit delegation to
+   =B4_SMPResourceBroker=.
+4. *Effect-mediated in-VM expander with fail-closed provenance*: Expander
+   =import=, =include=, =#lang=, and VFS reads hook into =B2= =VfsObserve= /
+   =MemoNeed= effects with per-action isolated expander/optimizer state; custom
+   macros reading external files declare =dep-files:= or call =VfsObserve=;
+   actions marked =impure:= bypass CAS (never silently serve stale cache).
+5. *Full 7-action compilation graph (=A1..A7=) + lazy =~1= + convergence*:
+   Decouple =phi=0= interface readiness (=A2= =.ssi=/=.ssxi.ss=) from native C
+   compilation (=A5= =gsc=, =A6= =cc=); compile =~1= natively on-demand when
+   imported at =phi>=1= (or for full release installs); unify =std/make=,
+   =build-libgerbil=, =build-bundle=, and =gxpkg= onto one target graph.
+6. *Shared CAS under =$GERBIL_PATH/cache/cas=*: Zero new =GERBIL_BUILD_*=
+   environment variables (regulated solely by =GERBIL_BUILD_CORES=); atomic
+   APFS =clonefile= / hardlink materialization into target =libdir= with
+   profile-isolated staging, lease-safe LRU GC, and remote-cache-ready digests.
+7. *Hermetic test engine with automatic capability-based isolation*: Pure tests
+   run in warm supervised =:std/actor/nursery= workers by default; tests
+   declaring =isolation: 'process= OR transitively importing a module exporting
+   an OS-process-global capability tag run in isolated subprocesses (zero
+   hardcoded test-name allowlists); non-passing verdicts are never cached.
+8. *Formal verification gate bar*: =sysml -strict -validate= clean + exhaustive
+   bounded TLC state-space verification + all Red-Team negative controls via TLC
+   + 50,000-trace deep randomized 2x-oversubscription simulation per model
+   (300,000 traces across Models 33–38) before M1 Scheme implementation starts.
+
+* RESEARCH Acyclic Subsystem Relations and Red-Team Counterexample Ledger
+:PROPERTIES:
+:CUSTOM_ID: relation-ledger
+:OWNER: toolchain
+:STATUS: qnt-models-33-38-in-progress
+:EVIDENCE_CLASS: assume-guarantee-and-red-team-contract
+:END:
+
+Per [[file:../../modeling/standards.org][Model Ownership and Relation Standard]],
+every inter-part interface declares explicit domains, atomicity boundaries,
+assumptions, guarantees, and Red-Team counterexamples explaining why tempting
+shortcuts are unsound. The assume/guarantee graph is strictly acyclic:
+=B7 -> B2 -> {B1, B3, B4, B5, B6}=, =B5/B6 -> {B3, B4}=, and =B1 -> B7= watch
+events occur exclusively across epoch boundaries.
+
+#+NAME: build-test-relations
+| Relation | Producer -> Consumer | Domains & Epoch Boundary | Assumptions | Guarantee | Red-Team Mismatch / Counterexample | Formal Owner |
+|---+---|---+---|---+---|---+---|
+| REL-01 | B1_SnapshotVFS -> B2_EffectMemoEngine | =PathKey x EpochId -> FileObservation(kind,stat,sha256)=; immutable per epoch; 1.0s mtime race guard | POSIX =stat=/=open= atomic per inode; =digest-db= published via =tmp+rename= | Repeated reads of =(p,E)= return identical observation; negative =ENOENT= tracked | Trusting =(size,mtime)= inside same second misses same-size edit; ignoring =ENOENT= misses new shadowed file | Model 33, Model 38 |
+| REL-02 | B2_EffectMemoEngine -> B5/B6 | =MemoKey x EpochId -> ActionManifest=; single-flight per =(K,E)=; atomic CAS =LIVE->CONSUMED= on =EffectContinuation= | All FS and child lookups pass through =VfsObserve=/=MemoNeed= effects | Acyclic dependency trace; exact-once single-flight; Early Cutoff iff all trace digests match | Direct =file-exists?= / =import-module= bypassing =B2= creates unrecorded ghost deps and silent stale cutoff | Model 33, Model 34 |
+| REL-03 | B3_ContentAddressedStore -> B2/B5/B6 | =ActionKey(sha256) -> OutputManifest= + immutable blobs; =tmp.<pid>.<seq>+rename=; active-epoch lease pins | Pure deterministic actions (=REQ_02=); POSIX rename atomicity | Readers never see partial writes or GC-deleted blobs; instant branch switch rehydration | Overwriting build files in place causes torn reads; running GC without active epoch leases deletes live blobs | Model 35 |
+| REL-04 | B4_SMPResourceBroker -> B2/B5/B6 | =Tier x (cpu,mem) -> ResourceGrant(leaseId)=; credit released before suspend, held until child =waitpid= | =GERBIL_BUILD_CORES >= 1=; max single action <= total budget | Active CPU <= =GERBIL_BUILD_CORES=; zero nested-wait deadlock; zero NxN oversubscription | Holding worker semaphore slot across child =Completion= wait causes classic N-way thread-pool deadlock | Model 36 |
+| REL-05 | B5_MultiPhaseCompilerGraph -> B2/B3 | =ModuleId -> A1..A7= pure actions + =PhaseReadiness= | Expander records =include=, =#lang=, and =phi>=1= imports in =B2=; isolated session state | =phi=0= unblocks on =A2= (=.ssi=/=.ssxi=); =phi>=1= waits on executable =~1= closure; unused =~1= skipped | Unblocking macro consumer on =.ssi= alone crashes when =.ssi= executes =(load-module "...~1")= before =~1.o1= exists | Model 33, Model 36 |
+| REL-06 | B6_HermeticTestEngine -> B2/B3/B7 | =TestTarget x InputMerkle -> TestVerdict=; =:std/actor/nursery= or isolated subprocess; only =pass= enters =B3= | Capability-tagged OS-global modules force subprocess isolation; fixtures observed via =B1= | Editing module =X= runs ONLY tests whose transitive post-cutoff digest changed; crashes isolated | Running =signal=/=fork=/=ffi= tests in shared warm VM poisons sibling suites; caching failures hides fixes | Model 37 |
+| REL-07 | B7_WorkspaceDaemon -> B1/B2 | =WatchEvent* -> EpochId++= + Nursery cancel + physical drain | =kqueue=/=inotify= delivers events or explicit overflow flag; =flock= single owner | Zero cross-epoch torn views; queue overflow forces atomic full stat rescan | Starting =E+1= before draining =E= child =gsc=/=cc= processes allows stale writes to race new epoch outputs | Model 38 |
+
+* RESEARCH Native SysML v2 Model and Views
+:PROPERTIES:
+:CUSTOM_ID: sysml-views
+:END:
+
+- [[file:models/sysml/gerbil-build-test-system.sysml][Authoritative SysML v2 package GerbilBuildTestSystem]]
+- [[file:diagrams/gerbil-build-test-system.d2][Native SysML-rendered D2 interconnection view]]
+- [[file:matrix.org][Quantified benefit, cost, and Quint correspondence matrix]]
+
+#+NAME: sysml-validation-commands
+#+BEGIN_SRC sh :eval never
+sysml -strict -validate dev/gerbil/build-test-system/models/sysml/gerbil-build-test-system.sysml
+sysml -strict -render '#interconnection:GerbilBuildTestSystem::UnifiedBuildTestArchitecture' \
+  -render-form d2 -o dev/gerbil/build-test-system/diagrams/gerbil-build-test-system.d2 \
+  dev/gerbil/build-test-system/models/sysml/gerbil-build-test-system.sysml
+#+END_SRC
+
+* OPEN Proof and Implementation Obligations (M0 -> M5)
+:PROPERTIES:
+:ID: 2d91f7a3-48e1-5c4b-9e6a-0a1b2c3d4e5f
+:CUSTOM_ID: open-obligations
+:STATUS: open
+:END:
+
+- *M0 (Active)*: Validate SysML v2 + Org + Quint Models 33–38 (exhaustive TLC +
+  all Red-Team negative controls + 50,000-trace deep randomized 2x-oversub
+  simulation per model). Pause for sign-off before M1.
+- *M1*: Implement =:std/build/vfs= and =:std/build/memo= over =:std/control=
+  one-shot algebraic effects.
+- *M2*: Implement =:std/build/cas= and =:std/build/broker=.
+- *M3*: Converge =driver.ss=, =std/make.ss=, =build-libgerbil.ss=,
+  =build-bundle.ss=, and =gxpkg.ss= onto 7-action =A1..A7= + lazy =~1=.
+- *M4*: Converge =gxtest.ss= onto =:std/build/test= (warm =:std/actor/nursery=
+  + automatic capability-tag subprocess isolation).
+- *M5*: Implement =:std/build/daemon= (=gerbil build -w= / =gerbil test -w= over
+  =:std/os/kqueue= & =:std/os/inotify=).
+
+#+BEGIN: columnview :id local :format "%ITEM %OWNER %STATUS %EVIDENCE_CLASS"
+#+END:
